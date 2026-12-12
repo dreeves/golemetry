@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Quals (see blog.beeminder.com/quals) for usage_dashboard.py. Run: python3 quals.py
+
+Each qual's docstring frames it as a bug report: replicata, expectata, resultata-if-red.
+No qual touches the network or a real account: fetch_json is replaced by fixtures,
+and a fake `codex` program stands in for the real one.
+"""
+import contextlib
+import datetime as dt
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import usage_dashboard as ud  # noqa: E402
+
+UTC = dt.timezone.utc
+NOW = dt.datetime.now(UTC)
+
+
+def iso(hours):
+    return (NOW + dt.timedelta(hours=hours)).isoformat()
+
+
+def epoch(hours):
+    return int((NOW + dt.timedelta(hours=hours)).timestamp())
+
+
+CLAUDE_FIXTURE = {
+    "five_hour": {"utilization": 31.0, "resets_at": iso(2)},
+    "seven_day": {"utilization": 58.0, "resets_at": iso(70)},
+    "seven_day_opus": None,
+    "extra_usage": {"is_enabled": False, "monthly_limit": None, "used_credits": None},
+    "limits": [
+        {"group": "weekly", "percent": 58, "resets_at": iso(70)},
+        {"group": "weekly", "percent": 72, "resets_at": iso(70), "scope": {"model": {"display_name": "Fable"}}},
+    ],
+}
+
+CODEX_FIXTURE = {
+    "ordinaryUsageAllowed": True,
+    "rateLimits": {
+        "limitId": "codex",
+        "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": epoch(3)},
+        "secondary": {"usedPercent": 44, "windowDurationMins": 10080, "resetsAt": epoch(100)},
+        "credits": {"hasCredits": False, "unlimited": False, "balance": "0"},
+        "planType": "pro",
+    },
+    "rateLimitsByLimitId": None,
+    "rateLimitResetCredits": {"availableCount": 1},
+}
+
+GEMINI_LOAD_FIXTURE = {"paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+                       "cloudaicompanionProject": "proj-123"}
+GEMINI_QUOTA_FIXTURE = {"buckets": [
+    {"modelId": "gemini-3-pro", "remainingFraction": 0.75, "resetTime": iso(9), "tokenType": "REQUESTS"},
+    {"modelId": "gemini-3-flash"},
+]}
+
+FAKE_CODEX = r'''#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:] == ["app-server"], sys.argv
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        print(json.dumps({"id": m["id"], "result": {"userAgent": "fake"}}), flush=True)
+    if m.get("method") == "account/rateLimits/read":
+        print(json.dumps({"method": "account/rateLimits/updated", "params": {}}), flush=True)
+        print(json.dumps({"id": m["id"], "result": RESULT}), flush=True)
+'''
+
+
+class Home:
+    """A throwaway HOME with whichever login files a qual asks for."""
+
+    def __init__(self, claude=True, gemini_expiry_hours=1.0, codex=True, duet=None):
+        self.dir = tempfile.mkdtemp()
+        self.bin = os.path.join(self.dir, "bin")
+        os.makedirs(self.bin)
+        if claude:
+            os.makedirs(os.path.join(self.dir, ".claude"))
+            with open(os.path.join(self.dir, ".claude", ".credentials.json"), "w") as f:
+                json.dump({"claudeAiOauth": {"accessToken": "FAKE-CLAUDE"}}, f)
+        if gemini_expiry_hours is not None:
+            os.makedirs(os.path.join(self.dir, ".gemini"))
+            with open(os.path.join(self.dir, ".gemini", "oauth_creds.json"), "w") as f:
+                json.dump({"access_token": "FAKE-GEMINI", "expiry_date": epoch(gemini_expiry_hours) * 1000}, f)
+        if codex:
+            p = os.path.join(self.bin, "codex")
+            with open(p, "w") as f:
+                f.write(FAKE_CODEX.replace("RESULT", repr(CODEX_FIXTURE)))
+            os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+        if duet:
+            os.makedirs(os.path.join(self.dir, ".config", "usage-dashboard"))
+            with open(os.path.join(self.dir, ".config", "usage-dashboard", "duet.json"), "w") as f:
+                json.dump(duet, f)
+
+    @contextlib.contextmanager
+    def env(self):
+        """HOME and PATH point here, and the platform reads as Linux so no qual touches a macOS Keychain."""
+        with mock.patch.dict(os.environ, {"HOME": self.dir, "PATH": self.bin + os.pathsep + "/usr/bin:/bin"}), \
+                mock.patch("platform.system", return_value="Linux"):
+            yield
+
+
+def fake_fetch(url, headers, body=None):
+    """Stands in for the network. Asserts each request is the one the real service expects."""
+    if url == ud.CLAUDE_USAGE_URL:
+        assert headers["Authorization"] == "Bearer FAKE-CLAUDE", headers
+        assert headers["anthropic-beta"] == "oauth-2025-04-20", headers
+        assert body is None
+        return CLAUDE_FIXTURE
+    assert headers["Authorization"] == "Bearer FAKE-GEMINI", headers
+    if url == ud.GEMINI_BASE + ":loadCodeAssist":
+        return GEMINI_LOAD_FIXTURE
+    if url == ud.GEMINI_BASE + ":retrieveUserQuota":
+        assert body == {"project": "proj-123"}, body
+        return GEMINI_QUOTA_FIXTURE
+    raise AssertionError(url)
+
+
+def by_name(card):
+    return {w.name: w for w in card.windows}
+
+
+class ClaudeQuals(unittest.TestCase):
+    def test_windows_from_usage_payload(self):
+        """Replicata: parse the Claude fixture. Expectata: one window per top-level usage object
+        (named by its API key) plus one per model-scoped entry in `limits`; null and non-usage
+        fields contribute none."""
+        windows, _ = ud.parse_claude(CLAUDE_FIXTURE)
+        names = [w.name for w in windows]
+        self.assertEqual(names, ["five_hour", "seven_day", "Fable weekly"])
+        self.assertEqual(windows[0].used_pct, 31.0)
+        self.assertEqual(windows[2].used_pct, 72.0)
+        self.assertEqual(windows[1].resets_at, dt.datetime.fromisoformat(iso(70)))
+
+    def test_malformed_utilization_fails_loudly(self):
+        """Replicata: utilization is a string. Expectata: AssertionError, not a guessed number."""
+        with self.assertRaises(AssertionError):
+            ud.parse_claude({"five_hour": {"utilization": "31", "resets_at": iso(1)}})
+
+    def test_missing_login_is_an_error_card(self):
+        """Replicata: no Claude Code credentials. Expectata: the card has an error and no windows."""
+        with Home(claude=False).env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            c = ud.claude_card()
+        self.assertTrue(c.error)
+        self.assertEqual(c.windows, [])
+
+
+class CodexQuals(unittest.TestCase):
+    def test_windows_from_app_server_result(self):
+        """Replicata: parse the Codex fixture. Expectata: primary and secondary windows named by
+        their length in hours, plus raw notes for plan and credit balance."""
+        windows, notes = ud.parse_codex(CODEX_FIXTURE)
+        self.assertEqual([(w.name, w.used_pct) for w in windows], [("5h", 12), ("168h", 44)])
+        self.assertIn("planType: pro", notes)
+        self.assertIn("credits.balance: 0", notes)
+
+    def test_fake_app_server_end_to_end(self):
+        """Replicata: a fake `codex app-server` on PATH. Expectata: the card shows its windows and no error."""
+        with Home().env():
+            c = ud.codex_card()
+        self.assertIsNone(c.error)
+        self.assertEqual(by_name(c)["168h"].used_pct, 44)
+
+    def test_no_silent_fallback_to_session_logs(self):
+        """Replicata: no codex on PATH, but an old session log with rate limits exists.
+        Expectata: an error card, not numbers from the stale log."""
+        h = Home(codex=False)
+        d = os.path.join(h.dir, ".codex", "sessions", "2026", "12", "11")
+        os.makedirs(d)
+        with open(os.path.join(d, "rollout-x.jsonl"), "w") as f:
+            f.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+                "primary": {"used_percent": 9.0, "window_minutes": 300, "resets_at": epoch(1)}}}}) + "\n")
+        with h.env():
+            c = ud.codex_card()
+        self.assertTrue(c.error)
+        self.assertEqual(c.windows, [])
+
+
+class GeminiQuals(unittest.TestCase):
+    def test_quota_buckets(self):
+        """Replicata: fixture with one full bucket and one lacking remainingFraction.
+        Expectata: 25% used for the first; the second still shown, with unknown usage (grayed,
+        not suppressed)."""
+        with Home().env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            c = ud.gemini_card()
+        self.assertIsNone(c.error)
+        w = by_name(c)
+        self.assertAlmostEqual(w["gemini-3-pro"].used_pct, 25.0)
+        self.assertIsNone(w["gemini-3-flash"].used_pct)
+        self.assertIn("paidTier.name: Google AI Ultra", c.notes)
+
+    def test_expired_token_is_an_error_card(self):
+        """Replicata: Gemini token expired an hour ago. Expectata: error card, no request sent."""
+        def no_fetch(*a, **k):
+            raise AssertionError("must not call the network with an expired token")
+        with Home(gemini_expiry_hours=-1).env(), mock.patch.object(ud, "fetch_json", no_fetch):
+            c = ud.gemini_card()
+        self.assertTrue(c.error)
+        self.assertNotIn("must not call", c.error)
+
+
+class DuetQuals(unittest.TestCase):
+    def test_missing_file_is_an_error_card(self):
+        with Home().env():
+            c = ud.duet_card()
+        self.assertTrue(c.error)
+
+    def test_set_duet_then_read(self):
+        """Replicata: --set-duet 219 500, then build the card. Expectata: 43.8% used, as-of set."""
+        h = Home()
+        with h.env():
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ud.main(["--set-duet", "219", "500"]), 0)
+            c = ud.duet_card()
+        self.assertIsNone(c.error)
+        self.assertAlmostEqual(c.windows[0].used_pct, 43.8)
+        self.assertIsNotNone(c.as_of)
+
+    def test_set_duet_requires_limit(self):
+        """Replicata: --set-duet 219 with no limit. Expectata: refused, not defaulted."""
+        with Home().env(), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            ud.main(["--set-duet", "219"])
+
+
+class OutputQuals(unittest.TestCase):
+    def all_cards(self, **home):
+        with Home(**home).env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            return ud.all_cards()
+
+    def test_summary_line_has_every_service_and_its_max(self):
+        """Expectata: line 1 names all four services, each with its highest used percent."""
+        cards = self.all_cards(duet={"used_usd": 219, "limit_usd": 500, "updated": NOW.isoformat()})
+        line = ud.text_report(cards).splitlines()[0]
+        for c in cards:
+            self.assertIn(c.service, line)
+        self.assertIn("72%", line)  # Claude's highest window
+        self.assertIn("44%", line)  # Codex's highest window
+
+    def test_every_card_shows_as_of(self):
+        cards = self.all_cards()
+        page = ud.html_page(cards)
+        for c in cards:
+            self.assertIn(ud.local(c.as_of), page)
+
+    def test_times_in_pacific(self):
+        t = dt.datetime(2026, 12, 12, 2, 0, tzinfo=UTC)
+        self.assertIn("6:00 PM", ud.local(t))  # 02:00 UTC = 18:00 PST the day before
+        self.assertIn("Fri Dec 11", ud.local(t))
+
+    def test_bar_color_is_continuous(self):
+        """Expectata: color is a function of percent with no thresholds: 0% and 100% differ,
+        and 69% and 71% differ only slightly."""
+        self.assertNotEqual(ud.bar_hue(0), ud.bar_hue(100))
+        self.assertLess(abs(ud.bar_hue(69) - ud.bar_hue(71)), 5)
+
+    def test_exit_code_nonzero_when_any_card_errors(self):
+        """Replicata: no Duet file. Expectata: main returns nonzero so cron and scripts notice."""
+        h = Home()
+        with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = ud.main([])
+            self.assertNotEqual(code, 0)
+            self.assertTrue(os.path.exists(ud.html_path()))
+
+    def test_exit_code_zero_when_all_cards_ok(self):
+        h = Home(duet={"used_usd": 1, "limit_usd": 500, "updated": NOW.isoformat()})
+        with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ud.main([]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
