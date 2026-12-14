@@ -6,5 +6,6 @@ python3 usage_dashboard.py
 ## Possible Next Tasks
 
 
-- [HOV] Give the day and time of the reset as the hovertext for the countdowns.
-- [REF] I think each usage bar should have its own refresh aka refetch button. And the freshness could just be like "1m 3s" and so down-popped as to be barely readable
+- [LNK] Favicon and link preview.
+- [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
+- [DEV] Make it so I don't have to restart the python script to see the latest changes (maybe a wrapper script?).

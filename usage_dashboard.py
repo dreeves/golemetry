@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from zoneinfo import ZoneInfo
@@ -104,8 +105,10 @@ L = {
     "off": "inactivum",
     # TODO: Fable share of weekly limit, "{used:g}% of weekly (up to {cap:g}%)"
     "scoped_share": "{used:g}% hebdomadis (usque ad {cap:g}%)",
-    # TODO: Fable quota forfeited to Opus, for the hatched part of the bar.
-    "lost": "Opus {pct} partis Fable consumpsit.",
+    # TODO: Fable quota used by other models, for the hatched part of the bar.
+    "lost": "Cetera exemplaria {pct} partis Fable consumpserunt.",
+    # TODO: total Claude usage as a percentage of the shared weekly quota.
+    "weekly_total": "Claude · {total:g}% hebdomadis",
     # TODO: the weekly total and the Fable allowance must describe a shared 50/50 budget.
     "bad_split": "Fable dimidiam partem limitis hebdomadalis habere debet.",
     # TODO: Copilot remaining count, "{rem} / {total} remaining"
@@ -149,7 +152,7 @@ L = {
 # Exact display names and color tokens for each quota bar in the HTML UI (SPOT).
 BAR_META = {
     ("Claude plan", "Fable weekly"): ("Claude Fable", "--c-orange"),
-    ("Claude plan", "seven_day"): ("Claude Opus", "--c-pink"),
+    ("Claude plan", "seven_day"): ("Claude non-Fable", "--c-pink"),
     ("OpenAI Codex", "168h"): ("Codex", "--c-blue"),
     ("Antigravity", "Gemini Models weekly"): ("Gemini", "--c-green"),
     ("Antigravity", "Claude and GPT models weekly"): ("Antigravity Opus/GPT", "--c-purple"),
@@ -168,7 +171,8 @@ class Window:
     burst: bool = False
     subbars: list = dataclasses.field(default_factory=list)
     edit_value: str = ""
-    lost_pct: float = 0.0  # Fable budget taken by Opus, separate from actual Fable usage
+    lost_pct: float = 0.0  # Fable budget taken by other models, separate from actual Fable usage
+    budget_hint: str = ""
 
     @property
     def exhausted(self):
@@ -445,12 +449,18 @@ def dashboard_card(card):
         return card
     windows = {w.name: dataclasses.replace(w) for w in card.windows}
     if "Fable weekly" in windows:
-        opus, fable = windows["seven_day"], windows["Fable weekly"]
+        other, fable = windows["seven_day"], windows["Fable weekly"]
+        total = other.used_pct
         # Each budget is half the pool. A weekly point is two points on either bar.
-        shared_left = 2 * max(0.0, 100 - opus.used_pct)
+        shared_left = 2 * max(0.0, 100 - total)
         # The provider rounds the two percentages independently.
-        opus.used_pct = max(0.0, 2 * opus.used_pct - fable.used_pct)
+        other.used_pct = max(0.0, 2 * total - fable.used_pct)
         fable.lost_pct = max(0.0, 100 - fable.used_pct - shared_left)
+        lines = [L["weekly_total"].format(total=total)]
+        for w in (other, fable):
+            label, _ = bar_meta(card, w.name)
+            lines.append(f"{label} · {w.used_pct / 2:g}% ÷ 50% → {format_pct(w.used_pct)}")
+        other.budget_hint = fable.budget_hint = "\n".join(lines)
     return dataclasses.replace(card, windows=list(windows.values()))
 
 
@@ -652,8 +662,17 @@ def duet_card():
     return make_card("Claude Duet", duet_path(), "manual", read)
 
 
+def readers():
+    return {"Claude Duet": duet_card, "Claude plan": claude_card, "OpenAI Codex": codex_card,
+            "Antigravity": antigravity_card, "GitHub Copilot": copilot_card}
+
+
 def all_cards():
-    return [duet_card(), claude_card(), codex_card(), antigravity_card(), copilot_card()]
+    return [read() for read in readers().values()]
+
+
+def refresh_path(service):
+    return "/refresh/" + urllib.parse.quote(service, safe="")
 
 
 # ------------------------------------------------------------------ pace & priority
@@ -771,36 +790,52 @@ def text_report(cards, at=None):
     return "\n".join(lines)
 
 
-def bar_meta(service, win_name):
-    return BAR_META.get((service, win_name), (win_name, "--text-muted"))
+def bar_meta(card, win_name):
+    key = card.service, win_name
+    label, color = BAR_META.get(key, (win_name, "--text-muted"))
+    if key == ("Claude plan", "seven_day") and not any(w.name == "Fable weekly" for w in card.windows):
+        label = "Claude"
+    return label, color
 
 
 def error_bars(service):
     return [meta for (svc, _), meta in BAR_META.items() if svc == service] or [(service, "--text-muted")]
 
 
-def html_page(cards, at=None):
+def html_page(cards, at=None, fetched_at=None):
     e = html.escape
     at = now() if at is None else at
+    fetched_at = at if fetched_at is None else fetched_at
     ranked, unranked = priority_rows(map(dashboard_card, cards), at)
 
-    def render_row(label, color_var, w, ideal=None, pace=None, error=None):
+    def refresh_button(path, label=""):
+        aria = f'{L["refresh_aria"]} {label}'.strip()
+        return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}" aria-label="{e(aria)}">'
+                '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" '
+                'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+                '<path d="M19.08 15.15A7.75 7.75 0 1 1 18.57 7.89"/>'
+                '<polyline points="18.57 3.29 18.57 7.89 13.97 7.89"/></svg></button>')
+
+    def render_row(card, label, color_var, w, pace=None):
         used_pct = w.used_pct
         is_error = used_pct is None
         cls = "row is-error" if is_error else ("row is-exhausted" if w.exhausted else "row")
-        err_attr = f' data-error="{e(error)}"' if error else ""
+        err_attr = f' data-error="{e(card.error)}"' if card.error else ""
         reset_el = ("" if is_error or w.resets_at is None else
-                    f'<span class="reset" data-resets-at="{int(w.resets_at.timestamp() * 1000)}">'
+                    f'<span class="reset" data-resets-at="{int(w.resets_at.timestamp() * 1000)}" '
+                    f'title="{e(local(w.resets_at))}">'
                     f'{e(f"Resets in {format_hms(diff_s(w.resets_at, at))}")}</span>')
         fill_el = "" if is_error else f'<div class="fill" style="width:{clamp(used_1dp(used_pct)):.1f}%"></div>'
         lost_title = f' title="{e(L["lost"].format(pct=format_pct(w.lost_pct)))}"' if w.lost_pct else ""
         # TODO: required pace relative to normal and the percentage to use per day.
         pace_title = f' title="{pace[1]:.2f}× · {pace[0]:.1f}%/d"' if pace else ""
+        ideal = ideal_pct(w, card.as_of)
         now_el = ("" if is_error or ideal is None else
                   f'<div class="now" style="left:{ideal}%"></div>'
                   f'<div class="ghost" data-reset-ms="{int(w.resets_at.timestamp() * 1000)}" '
                   f'data-duration-ms="{int(w.duration_s * 1000)}"></div>')
         pct_txt = "—" if is_error else format_pct(used_pct)
+        hint = e(w.budget_hint).replace("\n", "&#10;")
         duet_aria = f"{pct_txt}, {L['duet_aria']}"
         pct_el = (
             f'<button type="button" class="pct duet-btn" data-duet="{e(w.edit_value)}" '
@@ -810,8 +845,11 @@ def html_page(cards, at=None):
         return (
             f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
             f'<div class="row-head">'
-            f'<span class="name"><span class="dot" aria-hidden="true"></span>{e(label)}</span>'
-            f'{reset_el}</div>'
+            f'<span class="name" title="{hint}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>'
+            f'{reset_el}<span class="status">'
+            f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" title="{e(local(card.as_of))}">'
+            f'{format_hms(diff_s(at, card.as_of))}</time>'
+            f'{refresh_button(refresh_path(card.service), label)}</span></div>'
             f'<div class="row-meter"{pace_title}><div class="track"><div class="clip" style="--lost:{w.lost_pct:.1f}%"{lost_title}>'
             f'{fill_el}</div>{now_el}</div>'
             f'{pct_el}</div></div>'
@@ -819,17 +857,17 @@ def html_page(cards, at=None):
 
     rows_html = []
     for r in ranked:
-        label, color_var = bar_meta(r.card.service, r.window.name)
-        rows_html.append(render_row(label, color_var, r.window, r.ideal, r.pace))
+        label, color_var = bar_meta(r.card, r.window.name)
+        rows_html.append(render_row(r.card, label, color_var, r.window, r.pace))
     for c, w in unranked:
-        label, color_var = bar_meta(c.service, w.name)
-        rows_html.append(render_row(label, color_var, w))
+        label, color_var = bar_meta(c, w.name)
+        rows_html.append(render_row(c, label, color_var, w))
     for c in cards:
         if c.error:
             for label, color_var in error_bars(c.service):
-                rows_html.append(render_row(label, color_var, Window(label, None, None), error=c.error))
+                rows_html.append(render_row(c, label, color_var, Window(label, None, None)))
 
-    fetched_ms = int(at.timestamp() * 1000)
+    fetched_ms = int(fetched_at.timestamp() * 1000)
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>quotidian</title><style>
 :root {{
@@ -901,11 +939,11 @@ html, body {{
   gap: 22px;
 }}
 .row-head {{
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto minmax(8ch, max-content);
+  font-size: 14px;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 4px 12px;
-  flex-wrap: wrap;
+  gap: 3px 14px;
   margin-bottom: 9px;
 }}
 .name {{
@@ -1064,23 +1102,34 @@ html, body {{
 .row.is-error .clip::after {{ display: none; }}
 .row.is-error .pct {{ color: var(--err); }}
 .status {{
-  margin-top: 28px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 3px;
 }}
-.fetched {{
-  font-size: 12px;
+footer.status {{ margin-top: 24px; }}
+.row-head .status {{
+  grid-column: 3;
+  align-self: center;
+  height: 18px;
+}}
+.age, .fetched {{
+  font-size: 10.5px;
   font-weight: 400;
   line-height: 1.3;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
   white-space: nowrap;
-  transition: color 0.25s ease;
+  opacity: 0.58;
 }}
-.fetched.is-stale {{ color: var(--stale); }}
+.status:is(:hover, :focus-within) :is(.age, .fetched) {{ opacity: 1; }}
+.fetched.is-stale {{ color: var(--stale); opacity: 1; }}
+@media (max-width: 520px) {{
+  .row-head {{ grid-template-columns: 1fr auto; }}
+  .row-head .status {{ grid-column: 2; grid-row: 1; }}
+  .reset {{ grid-column: 1 / -1; margin-left: 16px; }}
+}}
 .refresh-btn {{
   width: 26px;
   height: 26px;
@@ -1131,6 +1180,7 @@ html, body {{
   @keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.35; }} }}
 }}
 @media (forced-colors: active) {{
+  .age, .fetched {{ opacity: 1; }}
   .dot {{ forced-color-adjust: none; background: CanvasText; box-shadow: none; }}
   .row.is-error .dot {{ background: Canvas; box-shadow: inset 0 0 0 2px CanvasText; }}
   .clip {{ border: 1px solid CanvasText; }}
@@ -1144,8 +1194,8 @@ html, body {{
   .duet-input.is-duet-error, .status.is-refresh-error .refresh-btn {{ border-style: dashed; }}
 }}
 </style></head><body><main class="wrap"><div class="rows">{"".join(rows_html)}</div>
-<footer class="status"><span class="fetched" data-fetched-at="{fetched_ms}">Fetched 0s ago</span>
-<button type="button" class="refresh-btn" aria-label="{e(L["refresh_aria"])}"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.08 15.15A7.75 7.75 0 1 1 18.57 7.89"/><polyline points="18.57 3.29 18.57 7.89 13.97 7.89"/></svg></button></footer></main>
+<footer class="status"><span class="fetched" data-fetched-at="{fetched_ms}">Fetched {format_hms(diff_s(at, fetched_at))} ago</span>
+{refresh_button("/refresh")}</footer></main>
 <script>
 (() => {{
   const THIN = "\\u2009";
@@ -1173,19 +1223,22 @@ html, body {{
       const left = (Number(el.dataset.resetMs) - now) / Number(el.dataset.durationMs);
       el.style.left = Math.max(0, Math.min(100, 100 * (1 - left))) + "%";
     }});
+    document.querySelectorAll("[data-as-of]").forEach(el => {{
+      el.textContent = fmtHms((now - Number(el.dataset.asOf)) / 1000);
+    }});
     const age = (now - fetchedAt) / 1000;
     fetched.textContent = "Fetched " + fmtHms(age) + " ago";
     fetched.classList.toggle("is-stale", age >= STALE_S);
-    if (now >= nextPoll && !document.hidden) refresh("/poll");
+    if (now >= nextPoll && !document.hidden) refresh(pollButton, "/poll");
   }}
-  const status = document.querySelector(".status");
-  const btn = document.querySelector(".refresh-btn");
+  const pollButton = document.querySelector("footer .refresh-btn");
   function disableButtons(disabled) {{
     document.querySelectorAll("button").forEach(button => button.disabled = disabled);
   }}
   disableButtons(location.protocol === "file:");
-  async function refresh(path) {{
+  async function refresh(btn, path) {{
     if (btn.disabled || document.querySelector(".duet-input")) return;
+    const status = btn.closest(".status");
     disableButtons(true);
     btn.classList.add("is-loading");
     status.classList.remove("is-refresh-error");
@@ -1194,14 +1247,16 @@ html, body {{
       if (!res.ok) throw new Error(String(res.status));
       location.reload();
     }} catch {{
-      nextPoll = Date.now() + POLL_MS;
+      if (btn === pollButton) nextPoll = Date.now() + POLL_MS;
       disableButtons(false);
       btn.classList.remove("is-loading");
       void status.offsetWidth;
       status.classList.add("is-refresh-error");
     }}
   }}
-  btn.addEventListener("click", () => refresh("/refresh"));
+  document.querySelectorAll("[data-refresh]").forEach(btn => {{
+    btn.addEventListener("click", () => refresh(btn, btn.dataset.refresh));
+  }});
   tick();
   setInterval(tick, 1000);
   document.addEventListener("visibilitychange", () => {{ if (!document.hidden) tick(); }});
@@ -1255,10 +1310,10 @@ html, body {{
 </script></body></html>"""
 
 
-def write_dashboard(cards=None):
+def write_dashboard(cards=None, fetched_at=None):
     cards = all_cards() if cards is None else cards
     at = max([now(), *(c.as_of for c in cards)])
-    atomic_write(html_path(), html_page(cards, at=at))
+    atomic_write(html_path(), html_page(cards, at=at, fetched_at=fetched_at))
     return cards, at
 
 
@@ -1270,9 +1325,9 @@ class DashboardServer(http.server.ThreadingHTTPServer):
 LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$")
 
 
-def make_handler():
+def make_handler(cards=(), fetched_at=None):
     lock = threading.Lock()
-    fetched_at = None
+    routes = {refresh_path(service): read for service, read in readers().items()}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -1308,10 +1363,11 @@ def make_handler():
             self.wfile.write(body)
 
         def do_POST(self):
-            nonlocal fetched_at
+            nonlocal cards, fetched_at
             if not self._allow_host():
                 return
-            if self.path not in ("/refresh", "/poll", "/duet"):
+            read = routes.get(self.path)
+            if read is None and self.path not in ("/refresh", "/poll", "/duet"):
                 self.send_error(404)
                 return
             if self.headers.get("X-Refresh") != "1":
@@ -1334,9 +1390,16 @@ def make_handler():
                 with lock:
                     if duet_pair is not None:
                         set_duet(*duet_pair)
+                    if read is not None:
+                        # Replace the raw card so paired bars come from the same snapshot.
+                        fresh = read()
+                        updated = {c.service: c for c in cards}
+                        assert fresh.service in updated
+                        updated[fresh.service] = fresh
+                        cards, _ = write_dashboard(list(updated.values()), fetched_at=fetched_at)
                     # Tabs that become visible together share the first tab's new snapshot.
-                    if self.path != "/poll" or fetched_at is None or diff_s(now(), fetched_at) >= POLL_S:
-                        _, fetched_at = write_dashboard()
+                    elif self.path != "/poll" or fetched_at is None or diff_s(now(), fetched_at) >= POLL_S:
+                        cards, fetched_at = write_dashboard()
             except Exception:
                 self.send_error(500)
                 return
@@ -1347,8 +1410,8 @@ def make_handler():
     return Handler
 
 
-def make_server(host="127.0.0.1", port=DEFAULT_PORT):
-    return DashboardServer((host, port), make_handler())
+def make_server(host="127.0.0.1", port=DEFAULT_PORT, *, cards=(), fetched_at=None):
+    return DashboardServer((host, port), make_handler(cards, fetched_at))
 
 
 def main(argv):
@@ -1357,7 +1420,7 @@ def main(argv):
     cards, at = write_dashboard()
     print(text_report(cards, at))
     print(L["wrote"].format(path=html_path()))
-    srv = make_server()
+    srv = make_server(cards=cards, fetched_at=at)
     try:
         print(L["serving"].format(url=url), flush=True)
         webbrowser.open(url)
