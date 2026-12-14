@@ -26,7 +26,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import usage_dashboard as ud  # noqa: E402
 
 UTC = dt.timezone.utc
-NOW = dt.datetime.now(UTC)
+# A fixed instant keeps the monthly countdown from incidentally containing "5h" (e.g. 15h).
+NOW = dt.datetime(2026, 12, 14, 8, tzinfo=UTC)
 
 
 def iso(hours):
@@ -338,6 +339,17 @@ class ClaudeQuals(unittest.TestCase):
         """Replicata: Claude payload has limits: null. Expectata: top-level windows still parse."""
         windows, _ = ud.parse_claude({"seven_day": {"utilization": 5.0, "resets_at": None}, "limits": None})
         self.assertEqual([(w.name, w.used_pct, w.resets_at) for w in windows], [("seven_day", 5.0, None)])
+
+    def test_fable_requires_shared_week_and_half_allowance(self):
+        """Replicata: Fable appears without its parent or with a different cap.
+        Expectata: reject the inconsistent plan at the Claude reader boundary.
+        Resultata if red: rendering fails for all providers or silently misstates the budget."""
+        with self.assertRaises(AssertionError):
+            ud.parse_claude({"limits": CLAUDE_FIXTURE["limits"]})
+        with self.assertRaises(AssertionError):
+            ud.parse_claude(dict(CLAUDE_FIXTURE, weekly_scoped_shares=[
+                {"limit_index": 1, "used_percent_of_weekly": 18, "allowance_percent_of_weekly": 25},
+            ]))
 
     def test_empty_resets_at_fails_loudly(self):
         """Replicata: resets_at is empty string "". Expectata: ValueError, never leaked to renderer."""
@@ -687,6 +699,72 @@ class OutputQuals(unittest.TestCase):
         with Home(**home).env(), mock.patch.object(ud, "fetch_json", fake_fetch):
             return ud.all_cards()
 
+    def claude_rows(self, total, fable):
+        """Render a weekly snapshot alongside Codex, all with the same pace tick."""
+        payload = {
+            "seven_day": {"utilization": total, "resets_at": iso(84)},
+            "limits": [{"group": "weekly", "percent": fable, "resets_at": iso(84),
+                        "scope": {"model": {"display_name": "Fable"}}}],
+            "weekly_scoped_shares": [
+                {"limit_index": 0, "used_percent_of_weekly": fable / 2, "allowance_percent_of_weekly": 50},
+            ],
+        }
+        windows, notes = ud.parse_claude(payload)
+        claude = ud.Card("Claude plan", "src", "unofficial", windows, notes, None, NOW)
+        codex = ud.Card("OpenAI Codex", "src", "official", [
+            ud.Window("168h", 6, NOW + dt.timedelta(hours=84), duration_s=7 * 86400),
+        ], [], None, NOW)
+        page = ud.html_page([claude, codex], at=NOW)
+        self.assertEqual(by_name(claude)["seven_day"].used_pct, total)
+        body = page[page.index("<body>"):page.index("<footer")]
+        return {re.search(r'</span>([^<]+)</span>', row)[1]: row
+                for row in re.split(r'<div class="row(?=[ "])', body)[1:]}
+
+    def test_claude_separate_budgets_and_order(self):
+        """Replicata: 9 weekly points spent, including 8 on Fable. Codex is at 6%.
+        Expectata: Opus at 2% ranks before Codex, Fable at 16% after it.
+        Resultata if red: the combined 9% makes Opus rank after Codex."""
+        rows = self.claude_rows(9, 16)
+        self.assertEqual(list(rows), ["Claude Opus", "Codex", "Claude Fable"])
+        for model, pct in [("Claude Opus", 2), ("Claude Fable", 16)]:
+            self.assertIn(f'>{pct}%<', rows[model])
+            self.assertIn(f'class="fill" style="width:{pct}.0%"', rows[model])
+            self.assertIn('class="now" style="left:50.0%"', rows[model])
+
+    def test_opus_at_budget_and_beyond(self):
+        """Replicata: Fable has spent 20 points and Opus has spent 50, then 60.
+        Expectata: only the 10 excess points hatch the rightmost 20% of Fable.
+        Resultata if red: lost quota appears spendable or counts as orange usage."""
+        for total, opus, lost in [(70, 100, 0), (80, 120, 20)]:
+            with self.subTest(total=total):
+                rows = self.claude_rows(total, 40)
+                pink, orange = rows["Claude Opus"], rows["Claude Fable"]
+                self.assertIn(f'>{opus}%<', pink)
+                self.assertIn('is-exhausted', pink)
+                self.assertNotIn('is-exhausted', orange)
+                self.assertIn('>40%<', orange)
+                self.assertIn('class="fill" style="width:40.0%"', orange)
+                self.assertIn(f'--lost:{lost}.0%', orange)
+
+    def test_no_fable_left_when_shared_quota_runs_out(self):
+        """Replicata: the last weekly point goes to Opus with Fable only 4% used.
+        Expectata: Fable falls behind usable Codex, with 4% orange and 96% hatched.
+        Resultata if red: an unavailable model is the first recommendation."""
+        rows = self.claude_rows(100, 4)
+        self.assertEqual(next(iter(rows)), "Codex")
+        self.assertIn('is-exhausted', rows["Claude Opus"])
+        self.assertIn('is-exhausted', rows["Claude Fable"])
+        self.assertIn('>4%<', rows["Claude Fable"])
+        self.assertIn('--lost:96.0%', rows["Claude Fable"])
+
+    def test_fractional_fable_at_exhaustion(self):
+        """Replicata: Fable has used 0.3% of its half when Claude runs out.
+        Expectata: 99.7% hatched and no available Fable.
+        Resultata if red: subtraction leaves a tiny positive balance and ranks Fable first."""
+        rows = self.claude_rows(100, 0.3)
+        self.assertIn('is-exhausted', rows["Claude Fable"])
+        self.assertIn('--lost:99.7%', rows["Claude Fable"])
+
     def test_paths_live_in_project_directory(self):
         """Replicata: query html_path and duet_path unpatched.
         Expectata: both live beside usage_dashboard.py, not under ~/.config/usage-dashboard."""
@@ -707,9 +785,9 @@ class OutputQuals(unittest.TestCase):
         self.assertIn("Antigravity 75%", line)
         self.assertIn("GitHub Copilot 1%", line)
 
-    def test_priority_ranking_orders_by_waste_gap_and_excludes_burst(self):
+    def test_priority_includes_long_windows_and_excludes_burst(self):
         """Replicata: compute priority_rows across all 5 services.
-        Expectata: ordered by (elapsed% - used%) descending; excludes 5h burst caps;
+        Expectata: ordered by required pace, fastest first; excludes 5h burst caps;
         includes both Claude seven_day and Fable weekly, plus both Antigravity weekly groups;
         puts Duet (no resets_at) in unranked."""
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
@@ -728,13 +806,82 @@ class OutputQuals(unittest.TestCase):
         ], [], None, at)
         ranked, unranked = ud.priority_rows([c_claude, c_agy, c_duet], at)
         names = [(r.card.service, r.window.name) for r in ranked]
-        self.assertEqual(names, [
+        self.assertCountEqual(names, [
             ("Antigravity", "Claude and GPT models weekly"),
             ("Claude plan", "seven_day"),
             ("Antigravity", "Gemini Models weekly"),
             ("Claude plan", "Fable weekly"),
         ])
+        rates = [ud.required_pace(r.window, at)[1] for r in ranked]
+        self.assertEqual(rates, sorted(rates, reverse=True))
         self.assertEqual([(c.service, w.name) for c, w in unranked], [("Claude Duet", "credit")])
+
+    def test_deadline_pressure(self):
+        """Replicata: 10% left in the last 1% of a month vs 70% left halfway through a week.
+        Expectata: the 10× deadline takes precedence over the 1.4× one.
+        Resultata if red: a larger gap in percentage points masks the imminent reset."""
+        week = ud.Window("week", 30, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)
+        month = ud.Window("month", 90, NOW + dt.timedelta(days=0.3), duration_s=30 * 86400)
+        card = ud.Card("plan", "src", "official", [week, month], [], None, NOW)
+        ranked, _ = ud.priority_rows([card], NOW)
+        self.assertEqual(ranked[0].window.name, month.name)
+        self.assertAlmostEqual(ud.required_pace(month, NOW)[1], 10)
+
+    def test_compare_different_window_lengths(self):
+        """Replicata: two half-finished windows, with 60% of a month and 50% of a week to spend.
+        Expectata: a month needing 1.2× outranks an on-pace week.
+        Resultata if red: the week wins only because a weekly percentage point is smaller in time."""
+        week = ud.Window("week", 50, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)
+        month = ud.Window("month", 40, NOW + dt.timedelta(days=15), duration_s=30 * 86400)
+        card = ud.Card("plan", "src", "official", [week, month], [], None, NOW)
+        ranked, _ = ud.priority_rows([card], NOW)
+        self.assertEqual(ranked[0].window.name, month.name)
+
+    def test_same_pace_prefers_nearer_reset(self):
+        """Replicata: a week and a month are both 70% spent and 70% elapsed.
+        Expectata: both need exactly 1× and the week resets sooner.
+        Resultata if red: a rounding error in the conversion to days puts the month first."""
+        week = ud.Window("week", 70, NOW + dt.timedelta(days=2.1), duration_s=7 * 86400)
+        month = ud.Window("month", 70, NOW + dt.timedelta(days=9), duration_s=30 * 86400)
+        card = ud.Card("plan", "src", "official", [month, week], [], None, NOW)
+        ranked, _ = ud.priority_rows([card], NOW)
+        self.assertEqual(ranked[0].window.name, week.name)
+
+    def test_only_spendable_quota_contributes_to_pace(self):
+        """Replicata: halfway through the week, Fable is 40% used and 20% lost to Opus.
+        Expectata: the remaining 40% needs 0.8× normal. A past deadline has no usable pace.
+        Resultata if red: lost quota or stale pre-reset data inflates priority."""
+        fable = ud.Window("Fable weekly", 40, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400, lost_pct=20)
+        old = ud.Window("old", 0, NOW, duration_s=7 * 86400)
+        self.assertAlmostEqual(ud.required_pace(fable, NOW)[1], 0.8)
+        self.assertIsNone(ud.required_pace(old, NOW))
+        card = ud.Card("plan", "src", "official", [old, fable], [], None, NOW)
+        ranked, _ = ud.priority_rows([card], NOW)
+        self.assertEqual(ranked[0].window.name, fable.name)
+
+    def test_fable_pace_hint_counts_only_spendable_quota(self):
+        """Replicata: 40% orange, 20% hatched, 3.5 days left.
+        Expectata: hovering reveals the 0.8× priority and 11.4% daily rate.
+        Resultata if red: the order is opaque or the hint includes forfeited quota."""
+        row = self.claude_rows(80, 40)["Claude Fable"]
+        hints = re.findall(r'title="([^"]+)"', row)
+        self.assertTrue(any("0.8" in hint and "11.4%" in hint for hint in hints), hints)
+
+    def test_ticks_share_a_clock_at_fetch(self):
+        """Replicata: a 30-day bar, an untimed bar and a missing reading.
+        Expectata: one solid marker and one live marker, both located using the exact 30-day window.
+        Resultata if red: no moving tick, an initial rounding offset, or a spurious marker."""
+        reset = NOW + dt.timedelta(days=20)
+        windows = [ud.Window("month", 15, reset, duration_s=30 * 86400),
+                   ud.Window("untimed", 15, None), ud.Window("missing", None, reset, duration_s=30 * 86400)]
+        page = ud.html_page([ud.Card("plan", "src", "official", windows, [], None, NOW)], at=NOW)
+        ticks = re.findall(r'class="now" style="left:([\d.]+)%"', page)
+        self.assertEqual(len(ticks), 1)
+        self.assertAlmostEqual(float(ticks[0]), 100 / 3)
+        ghosts = re.findall(r'<div class="ghost" [^>]*>', page)
+        self.assertEqual(len(ghosts), 1)
+        self.assertIn(f'data-reset-ms="{int(reset.timestamp()*1000)}"', ghosts[0])
+        self.assertIn(f'data-duration-ms="{30 * 86400 * 1000}"', ghosts[0])
 
     def test_exhausted_window_always_ranks_below_usable_windows(self):
         """Replicata: exhausted windows (7d resetting in 1d, 31d resetting in 2d, plus two PEP 495
@@ -1132,6 +1279,20 @@ class OutputQuals(unittest.TestCase):
                 code, _, _ = post_duet(handler_cls, "1/500", hdrs=f"Host: {bad_host}\r\nX-Refresh: 1\r\n")
                 self.assertEqual(code, 403, bad_host)
             self.assertEqual(calls[0], 3)
+            # Replicata: two visible tabs become due together. Only one provider fetch is needed.
+            # A protected poll must use an existing fresh snapshot, unlike a manual refresh.
+            poll = b"POST /poll HTTP/1.0\r\nX-Refresh: 1\r\n\r\n"
+            self.assertEqual(send(handler_cls, b"POST /poll HTTP/1.0\r\n\r\n")[0], 403)
+            self.assertEqual(send(handler_cls, poll)[0], 204)
+            self.assertEqual(calls[0], 3)
+            # A file touched after the fetch must not send a stale tab into a reload loop.
+            due = ud.now() + dt.timedelta(seconds=ud.POLL_S + 1)
+            with mock.patch.object(ud, "now", return_value=due):
+                self.assertEqual(send(handler_cls, poll)[0], 204)
+                self.assertEqual(send(handler_cls, poll)[0], 204)
+                self.assertEqual(calls[0], 4)
+            self.assertEqual(send(handler_cls, poll.replace(b"/poll", b"/refresh"))[0], 204)
+            self.assertEqual(calls[0], 5)
             # Missing dashboard.html returns 404; refresh write failure returns 500 (never 0-byte drop).
             os.unlink(ud.html_path())
             code, _, _ = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
