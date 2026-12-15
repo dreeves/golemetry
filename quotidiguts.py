@@ -5,7 +5,7 @@ Terminology:
   window  = one usage limit with optional reset time and duration (e.g. Claude seven_day).
   burst   = short-term nested throttle cap (e.g. 5h inside 7d); excluded from waste-priority ranking.
   as-of   = when the service's numbers were true: fetch/snapshot time for live sources, entry time for Duet.
-  pace    = percent needed per day and its multiple of the normal rate over the full window.
+  pace    = rate needed to use the remaining quota by reset, as a multiple of the normal rate over the full window.
 """
 import contextlib
 import dataclasses
@@ -46,14 +46,8 @@ REVISION = os.stat(SOURCE).st_mtime_ns
 # All LLM-authored words shown to a reader, in one place (SPOT). Exact strings specified
 # by the human (model labels, "Resets in ...", "Fetched ... ago") and raw API field names aren't here.
 L = {
-    # TODO: Fable quota used by other models, for the hatched part of the bar.
-    "lost": "Cetera exemplaria {pct} partis Fable consumpserunt.",
-    # TODO: Beyond 100%, further spending reduces the quota left for Fable.
-    "fable_limit": "Ultra 100% minuitur quod Fable restat.",
     # TODO: Projected time to reach 100% at the average pace as of the last reading.
     "fable_crossing": "Ex cursu ad ultimam mensuram, 100% circa {when}.",
-    # TODO: At this pace the boundary won't be reached before reset.
-    "fable_safe": "Hoc cursu ante renovationem ad 100% non pervenies.",
     # Heading for the assumptions behind the order of the bars.
     "assumptions": "Settings",
     # Estimate each full allowance in weeks of Codex work. Clear to restore the default.
@@ -134,7 +128,7 @@ def fable_window(card):
 class PriorityRow:
     card: Card
     window: Window
-    pace: tuple[float, float] | None
+    pace: float | None
     size: float | None = None
 
     @property
@@ -152,7 +146,7 @@ class PriorityRow:
     def priority(self):
         # Equal work per day is implicit in the original pace ranking.
         size = self.weeks if self.size is None else self.size
-        return self.pace[1] * (size / self.weeks) if self.pace else 0.0
+        return self.pace * (size / self.weeks) if self.pace is not None else 0.0
 
 
 # ------------------------------------------------------------------ shared helpers
@@ -621,7 +615,7 @@ def ideal_pct(w, at):
 
 
 def required_pace(w, at):
-    """Return (daily_pct_needed, pace_multiplier) to finish remaining quota before reset, or None."""
+    """Return the pace multiplier to finish remaining quota before reset, or None."""
     if w.used_pct is None or w.resets_at is None or w.duration_s is None:
         return None
     assert w.duration_s > 0, f"duration_s must be positive: {w.duration_s!r}"
@@ -629,7 +623,7 @@ def required_pace(w, at):
     seconds_left = diff_s(w.resets_at, at)
     if left <= 0 or seconds_left <= 0:
         return None
-    return left * 86400 / seconds_left, left * w.duration_s / (100 * seconds_left)
+    return left * w.duration_s / (100 * seconds_left)
 
 
 def validate_sizes(sizes, *, edits=False):
@@ -690,21 +684,17 @@ def html_page(cards, at=None, fetched_at=None, sizes=None):
                 f'<polyline points="18.57 3.29 18.57 7.89 13.97 7.89"/></svg>{age}</button>')
 
     def fable_marks(w, fable, ideal, filled):
-        hint = L["fable_limit"]
-        stripes = ""
-        if ideal is not None and 0 < ideal < 100 and w.resets_at > at and not exhausted(fable):
-            # Use the same percentage as the fill so rounding can't trigger a zero-width warning.
-            if filled <= ideal:
-                hint += " " + L["fable_safe"]
-            else:
-                stripes = f'<div class="ahead" style="left:{ideal}%;width:{filled - ideal}%"></div>'
-                if filled < 100:
-                    # At the average pace since the start, 100% takes elapsed time / fraction used.
-                    crossing = window_start(w) + dt.timedelta(seconds=w.duration_s * ideal / filled)
-                    hint += " " + L["fable_crossing"].format(when=local(crossing))
-        return stripes, f'<div class="fable-limit" title="{e(hint)}"></div>'
+        stripes = title = ""
+        # Use the same percentage as the fill so rounding can't trigger a zero-width warning.
+        if ideal is not None and 0 < ideal < 100 and w.resets_at > at and not exhausted(fable) and filled > ideal:
+            stripes = f'<div class="ahead" style="left:{ideal}%;width:{filled - ideal}%"></div>'
+            if filled < 100:
+                # At the average pace since the start, 100% takes elapsed time / fraction used.
+                crossing = window_start(w) + dt.timedelta(seconds=w.duration_s * ideal / filled)
+                title = f' title="{e(L["fable_crossing"].format(when=local(crossing)))}"'
+        return stripes, f'<div class="fable-limit"{title}></div>'
 
-    def render_row(card, label, color_var, w, ranked_row=None):
+    def render_row(card, label, color_var, w):
         used_pct = w.used_pct
         is_error = used_pct is None
         cls = "row is-error" if is_error else ("row is-exhausted" if exhausted(w) else "row")
@@ -721,15 +711,7 @@ def html_page(cards, at=None, fetched_at=None, sizes=None):
             if w.name == "seven_day" and (fable := fable_window(card)):
                 stripes, limit_el = fable_marks(w, fable, ideal, filled)
                 fill_el += stripes
-        lost_title = f' title="{e(L["lost"].format(pct=format_pct(w.lost_pct, card.service)))}"' if w.lost_pct else ""
-        # Keep the original pace and show the comparable daily workload when estimates are active.
-        pace_title = ""
-        if ranked_row and ranked_row.pace:
-            daily, multiple = ranked_row.pace
-            hint = f"{multiple:.2f}× · {daily:.1f}%/d"
-            if sizes:
-                hint += f" ≈ {ranked_row.priority * 100 / 7:.2f}% Codex/d"
-            pace_title = f' title="{hint}"'
+        clip_cls = "clip lost" if w.lost_pct else "clip"
         now_el = ("" if is_error or ideal is None else
                   f'<div class="now" style="left:{ideal}%"></div>'
                   f'<div class="ghost" data-reset-ms="{int(w.resets_at.timestamp() * 1000)}" '
@@ -740,14 +722,14 @@ def html_page(cards, at=None, fetched_at=None, sizes=None):
             f'<button type="button" class="pct duet-btn" data-duet="{e(w.edit_value)}">{e(pct_txt)}</button>'
             if label == "Claude Duet" else f'<span class="pct">{e(pct_txt)}</span>'
         )
-        age = (f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" title="{e(local(card.as_of))}">'
+        age = (f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}">'
                f'{format_hms(diff_s(at, card.as_of))}</time>')
         return (
             f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
             f'<div class="row-head">'
             f'<span class="name" title="{hint}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>'
             f'{reset_el}</div>'
-            f'<div class="row-meter"{pace_title}><div class="clip" style="--lost:{used_2dp(w.lost_pct)}%"{lost_title}>'
+            f'<div class="row-meter"><div class="{clip_cls}" style="--lost:{used_2dp(w.lost_pct)}%">'
             f'{fill_el}</div>{now_el}{limit_el}'
             f'{pct_el}</div>'
             f'<div class="status">{refresh_button(refresh_path(card.service), age)}</div></div>'
@@ -756,7 +738,7 @@ def html_page(cards, at=None, fetched_at=None, sizes=None):
     rows_html, fields = [], []
     for r in ranked:
         label, color_var = bar_meta(r.card, r.window.name)
-        rows_html.append(render_row(r.card, label, color_var, r.window, r))
+        rows_html.append(render_row(r.card, label, color_var, r.window))
         if r.key in SIZE_KEYS:
             value = "" if r.size is None else str(r.size)
             fields.append(
@@ -931,9 +913,9 @@ html, body {{
   position: absolute;
   inset: -5px -12px -5px auto;
   width: 24px;
-  cursor: help;
   z-index: 3;
 }}
+.fable-limit[title] {{ cursor: help; }}
 .fable-limit::before {{
   content: "";
   position: absolute;
@@ -975,7 +957,7 @@ span.pct {{ pointer-events: none; }}
 .row.is-exhausted .pct.inside {{
   color: color-mix(in srgb, var(--text) 65%, var(--text-muted));
 }}
-.clip:has(.ahead) ~ .pct.inside, .clip[title] ~ .pct:not(.inside) {{
+.clip:has(.ahead) ~ .pct.inside, .clip.lost ~ .pct:not(.inside) {{
   color: var(--text);
   paint-order: stroke fill;
   -webkit-text-stroke: 3px var(--track);

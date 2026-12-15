@@ -781,9 +781,9 @@ class OutputQuals(unittest.TestCase):
         for other, fable in [(0, 20), (40, 20), (50, 20), (100, 20), (120, 20), (80, 100)]:
             with self.subTest(other=other, fable=fable):
                 pink = self.claude_rows((other + fable) / 2, fable)[NON_FABLE]
-                limit = re.search(r'class="fable-limit" title="([^"]+)"', pink)
+                limit = re.search(r'<div class="fable-limit"[^>]*>', pink)
                 self.assertIsNotNone(limit)
-                self.assertNotRegex(limit[1], r'\d+:\d\d')
+                self.assertNotRegex(limit[0], r'\d+:\d\d')
                 if other <= 50 or fable == 100:
                     self.assertNotIn('class="ahead"', pink)
 
@@ -811,7 +811,7 @@ class OutputQuals(unittest.TestCase):
                 card = ud.Card("Claude plan", windows, NOW)
                 pink = self.rows(ud.html_page([card], at=NOW))[NON_FABLE]
                 self.assertNotIn('class="ahead"', pink)
-                self.assertNotIn(ud.local(reset), re.search(r'class="fable-limit" title="([^"]+)"', pink)[1])
+                self.assertNotIn(ud.local(reset), re.search(r'<div class="fable-limit"[^>]*>', pink)[0])
 
     def test_non_fable_at_budget_and_beyond(self):
         """Replicata: Fable has spent 20 points and other models have spent 50, then 60.
@@ -898,7 +898,7 @@ class OutputQuals(unittest.TestCase):
             ("Antigravity", "Gemini Models weekly"),
             ("Claude plan", "Fable weekly"),
         ])
-        rates = [ud.required_pace(r.window, at)[1] for r in ranked]
+        rates = [ud.required_pace(r.window, at) for r in ranked]
         self.assertEqual(rates, sorted(rates, reverse=True))
         self.assertEqual([(c.service, w.name) for c, w in unranked], [("Claude Duet", "credit")])
 
@@ -911,7 +911,7 @@ class OutputQuals(unittest.TestCase):
         card = ud.Card("plan", [week, month], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, month.name)
-        self.assertAlmostEqual(ud.required_pace(month, NOW)[1], 10)
+        self.assertAlmostEqual(ud.required_pace(month, NOW), 10)
 
     def test_compare_different_window_lengths(self):
         """Replicata: two half-finished windows, with 60% of a month and 50% of a week to spend.
@@ -936,7 +936,6 @@ class OutputQuals(unittest.TestCase):
             self.assertEqual(re.findall(r'class="(?:fill|now)" style="[^"]+"', before[name]),
                              re.findall(r'class="(?:fill|now)" style="[^"]+"', after[name]))
         self.assertIn(">10.0%<", after["Copilot"])
-        self.assertIn("1.80×", after["Copilot"])
 
     @staticmethod
     def sized_cards():
@@ -997,19 +996,11 @@ class OutputQuals(unittest.TestCase):
         Resultata if red: lost quota or stale pre-reset data inflates priority."""
         fable = ud.Window("Fable weekly", 40, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400, lost_pct=20)
         old = ud.Window("old", 0, NOW, duration_s=7 * 86400)
-        self.assertAlmostEqual(ud.required_pace(fable, NOW)[1], 0.8)
+        self.assertAlmostEqual(ud.required_pace(fable, NOW), 0.8)
         self.assertIsNone(ud.required_pace(old, NOW))
         card = ud.Card("plan", [old, fable], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, fable.name)
-
-    def test_fable_pace_hint_counts_only_spendable_quota(self):
-        """Replicata: 40% orange, 20% hatched, 3.5 days left.
-        Expectata: hovering reveals the 0.8× priority and 11.4% daily rate.
-        Resultata if red: the order is opaque or the hint includes forfeited quota."""
-        row = self.claude_rows(80, 40)["Claude Fable"]
-        hints = re.findall(r'title="([^"]+)"', row)
-        self.assertTrue(any("0.8" in hint and "11.4%" in hint for hint in hints), hints)
 
     def test_ticks_share_a_clock_at_fetch(self):
         """Replicata: a 30-day bar, an untimed bar and a missing reading.
@@ -1065,7 +1056,6 @@ class OutputQuals(unittest.TestCase):
             self.assertIsNotNone(button, name)
             self.assertIn('data-as-of="', button[1], name)
             self.assertIn('<svg', button[1], name)
-        self.assertIn(f'title="{ud.local(old)}"', rows["Claude Duet"])
         self.assertRegex(rows["Claude Duet"], r'<button [^>]*data-duet="56.5/500"[^>]*>11\.30%</button>')
 
     def test_exhausted_window_always_ranks_below_usable_windows(self):
@@ -1096,14 +1086,12 @@ class OutputQuals(unittest.TestCase):
 
     def test_required_pace_and_dst_window_start(self):
         """Replicata: a normal window, a zero duration, and a window across spring-forward.
-        Expectata: accurate daily burn rate and multiplier, rejection of zero duration,
+        Expectata: accurate multiplier, rejection of zero duration,
         and an exact UTC span across DST."""
         from zoneinfo import ZoneInfo
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
         w = ud.Window("7d", 30.0, at + dt.timedelta(days=3.5), duration_s=7 * 86400)
-        rate, mult = ud.required_pace(w, at)
-        self.assertAlmostEqual(rate, 20.0)
-        self.assertAlmostEqual(mult, 1.4)
+        self.assertAlmostEqual(ud.required_pace(w, at), 1.4)
         with self.assertRaises(AssertionError):
             ud.required_pace(ud.Window("bad", 10.0, at + dt.timedelta(days=1), duration_s=0), at)
         la = ZoneInfo("America/Los_Angeles")
@@ -1117,8 +1105,7 @@ class OutputQuals(unittest.TestCase):
         self.assertEqual(ud.format_hms(ud.diff_s(t_pdt, t_pst)), "23h\u20090m\u20090s")
         w_dst = ud.Window("7d", 0.0, t_pdt, duration_s=7 * 86400)
         self.assertAlmostEqual(ud.ideal_pct(w_dst, t_pst), 100.0 * (1.0 - 23.0 / 168.0), places=4)
-        rate_dst, _ = ud.required_pace(w_dst, t_pst)
-        self.assertAlmostEqual(rate_dst, 100.0 / (23.0 / 24.0), places=4)
+        self.assertAlmostEqual(ud.required_pace(w_dst, t_pst), 168.0 / 23.0, places=4)
 
     def test_format_hms_thin_spaces_and_format_pct(self):
         """Replicata: format_hms across d/h/m/s/zero/negative values and format_pct
