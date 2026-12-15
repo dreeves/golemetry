@@ -1,19 +1,10 @@
-#!/usr/bin/env python3
-"""Usage dashboard for Claude Duet, Claude plan, OpenAI Codex, Antigravity, and GitHub Copilot.
+"""Guts of Quotidian -- what quotidian.py is a wrapper for
 
-    python3 usage_dashboard.py   # fetch all five, open http://127.0.0.1:8765/, serve refresh/Duet edits
-    python3 -W error quals.py    # run the quals
-
-Standard library only, Python 3.11+. Zero command-line parameters. Reads each CLI's existing login;
-embeds no secrets. Each service gets one source and no fallback. A failure shows as an error row for
-that service, and the exit code is 1 if any service had an error on startup.
-
-Jargon:
-  card    = one service's fetch result: its windows, notes, error, and as-of time.
-  window  = one usage limit with optional reset time, duration, and sub-bars (e.g. Claude seven_day).
+Terminology:
+  card    = one service's fetch result: its windows, error, and as-of time.
+  window  = one usage limit with optional reset time and duration (e.g. Claude seven_day).
   burst   = short-term nested throttle cap (e.g. 5h inside 7d); excluded from waste-priority ranking.
   as-of   = when the service's numbers were true: fetch/snapshot time for live sources, entry time for Duet.
-  gap     = ideal_pct - used_pct; positive means behind the "now" tick (tokens at risk of going to waste).
   pace    = percent needed per day and its multiple of the normal rate over the full window.
 """
 import contextlib
@@ -36,7 +27,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
 from zoneinfo import ZoneInfo
 
 assert sys.version_info >= (3, 11), "needs Python 3.11+ (for datetime.fromisoformat on ISO 8601 with Z)"
@@ -50,73 +40,30 @@ AGY_WINDOW_S = {"5h": 5 * 3600, "weekly": 7 * 86400}
 THIN = "\u2009"
 STALE_S = 900
 POLL_S = 5 * 60
-DEFAULT_PORT = 8765
+SOURCE = os.path.abspath(__file__)
+REVISION = os.stat(SOURCE).st_mtime_ns
 
 # All LLM-authored words shown to a reader, in one place (SPOT). Exact strings specified
 # by the human (model labels, "Resets in ...", "Fetched ... ago") and raw API field names aren't here.
 L = {
-    # TODO: "{pct} left", as in "99.4% left"
-    "left": "{pct} reliquum",
-    # TODO: "resets {when} ({countdown})"
-    "resets": "renovatur {when} ({countdown})",
-    # TODO: "reset time unknown"
-    "reset_unknown": "renovatio ignota",
-    # TODO: countdown to a future time, "in {d}d {h}h {m}m"
-    "in": "post {d}d {h}h {m}m",
-    # TODO: countdown for a time already past, "already passed"
-    "past": "iam praeteriit",
-    # TODO: "data as of {when}"
-    "as_of": "notitiae ex {when}",
-    # TODO: relative age under 1 minute, "just now"
-    "age_now": "modo",
-    # TODO: relative age in minutes, "{m}m ago"
-    "age_m": "abhinc {m}m",
-    # TODO: relative age in hours and minutes, "{h}h {m}m ago"
-    "age_h": "abhinc {h}h {m}m",
-    # TODO: relative age in days and hours, "{d}d {h}h ago"
-    "age_d": "abhinc {d}d {h}h",
-    # TODO: error timestamp prefix, "Checked "
-    "checked": "Inspectum ",
-    # TODO: short error label, "ERR"
-    "err": "ERR",
-    # TODO: label for a source the provider documents, "official"
-    "official": "officialis",
-    # TODO: label for an undocumented source that can break without notice, "unofficial"
-    "unofficial": "non officialis",
-    # TODO: label for a number the user types in by hand, "manual"
-    "manual": "manu",
-    # TODO: main sorted bars heading in CLI text_report, "Prioritize (furthest behind 'now' first)"
-    "priority_title": "Prioritas (periculum iacturae)",
-    # TODO: footnote on burst caps in CLI text_report, "Short burst caps (5h) are throttle gauges, excluded from waste order."
-    "burst_note": "Limites breves (5h) sunt mensurae celeritatis, non in ordine iacturae.",
-    # TODO: label for unrankable windows (no reset window), "unranked (no reset window)"
-    "unranked": "sine ordine (nulla renovatio)",
-    # TODO: label for 100%-spent quota, "EXHAUSTED (0% left)"
-    "exhausted": "EXHAUSTUM (0% reliquum)",
-    # TODO: behind linear pace (waste risk), "{gap:.1f}% behind pace"
-    "behind": "{gap:.1f}% post cursum",
-    # TODO: ahead of linear pace while still having remaining quota, "{gap:.1f}% ahead of pace"
-    "ahead": "{gap:.1f}% ante cursum",
-    # TODO: ideal linear usage at current time, "ideal {pct:.1f}%"
-    "ideal": "recta {pct:.1f}%",
-    # TODO: required daily burn rate and pace multiple, "need {rate:.1f}%/d ({mult:.1f}x)"
-    "pace_rate": "opus {rate:.1f}%/d ({mult:.1f}×)",
-    # TODO: disabled status for Claude extra_usage, "off"
-    "off": "inactivum",
-    # TODO: Fable share of weekly limit, "{used:g}% of weekly (up to {cap:g}%)"
-    "scoped_share": "{used:g}% hebdomadis (usque ad {cap:g}%)",
     # TODO: Fable quota used by other models, for the hatched part of the bar.
     "lost": "Cetera exemplaria {pct} partis Fable consumpserunt.",
+    # TODO: Beyond 100%, further spending reduces the quota left for Fable.
+    "fable_limit": "Ultra 100% minuitur quod Fable restat.",
+    # TODO: Projected time to reach 100% at the average pace as of the last reading.
+    "fable_crossing": "Ex cursu ad ultimam mensuram, 100% circa {when}.",
+    # TODO: At this pace the boundary won't be reached before reset.
+    "fable_safe": "Hoc cursu ante renovationem ad 100% non pervenies.",
+    # TODO: heading for the assumptions behind the order of the bars.
+    "assumptions": "Assumptiones",
+    # TODO: estimate each full allowance in weeks of Codex work. Clear to restore the default.
+    "size_help": "Quantum operis praebet tota cuiusque quota? Unitas est una hebdomada Codex. Dele numerum ut ad valorem pristinum redeas.",
+    # TODO: save the estimates.
+    "save": "Serva",
     # TODO: total Claude usage as a percentage of the shared weekly quota.
     "weekly_total": "Claude · {total:g}% hebdomadis",
     # TODO: the weekly total and the Fable allowance must describe a shared 50/50 budget.
     "bad_split": "Fable dimidiam partem limitis hebdomadalis habere debet.",
-    # TODO: Copilot remaining count, "{rem} / {total} remaining"
-    "rem_of": "{rem} / {total} reliquum",
-    # TODO: Duet's one window, "weekly credit"
-    "duet_window": "creditum hebdomadale",
-    # TODO: "${used} of ${limit}" for Duet dollars
-    "dollars": "${used:,.2f} ex ${limit:,.0f}",
     # TODO: error when the Duet file doesn't exist yet:
     # "No number yet. Click — on the Claude Duet row to enter USED/LIMIT."
     "duet_missing": "Nullus numerus adhuc. Preme — in linea Claude Duet ut CONSUMPTUM/LIMES scribas.",
@@ -135,18 +82,8 @@ L = {
     "agy_missing": "Programma `agy` non inventum.",
     # TODO: error when the `gh` program isn't on PATH
     "gh_missing": "Programma `gh` in PATH non inventum.",
-    # TODO: accessible label on refresh button, "Refresh"
-    "refresh_aria": "Renova",
-    # TODO: accessible label on Claude Duet value button, "Edit"
-    "duet_aria": "Muta",
-    # TODO: accessible label on Claude Duet inline input, "Credit used / limit"
-    "duet_input_aria": "Creditum consumptum / limes",
-    # TODO: error when CLI arguments are passed, "No command-line arguments accepted; run: python3 usage_dashboard.py"
-    "no_cli_args": "Nulla argumenta admittuntur; curre: python3 usage_dashboard.py",
-    # TODO: startup message when serving locally: "Serving at {url}"
-    "serving": "Serviens ad {url}",
-    # TODO: confirmation after writing the HTML page, "Wrote {path}"
-    "wrote": "Scriptum: {path}",
+    # TODO: error when CLI arguments are passed, "No command-line arguments accepted; run: python3 quotidian.py"
+    "no_cli_args": "Nulla argumenta admittuntur; curre: python3 quotidian.py",
 }
 
 # Exact display names and color tokens for each quota bar in the HTML UI (SPOT).
@@ -156,9 +93,12 @@ BAR_META = {
     ("OpenAI Codex", "168h"): ("Codex", "--c-blue"),
     ("Antigravity", "Gemini Models weekly"): ("Gemini", "--c-green"),
     ("Antigravity", "Claude and GPT models weekly"): ("Antigravity Opus/GPT", "--c-purple"),
-    ("Claude Duet", L["duet_window"]): ("Claude Duet", "--c-yellow"),
+    ("Claude Duet", "credit"): ("Claude Duet", "--c-yellow"),
     ("GitHub Copilot", "premium_interactions"): ("Copilot", "--c-teal"),
 }
+
+# A size is the work a full bar buys, in full Codex weeks. Keep storage keys independent of UI copy.
+SIZE_KEYS = {f"{service}/{name}" for service, name in BAR_META if service not in ("OpenAI Codex", "Claude Duet")}
 
 
 @dataclasses.dataclass
@@ -166,36 +106,53 @@ class Window:
     name: str
     used_pct: float | None  # None = the service didn't say; drawn grayed out
     resets_at: dt.datetime | None
-    detail: str = ""
     duration_s: float | None = None
     burst: bool = False
-    subbars: list = dataclasses.field(default_factory=list)
     edit_value: str = ""
     lost_pct: float = 0.0  # Fable budget taken by other models, separate from actual Fable usage
     budget_hint: str = ""
-
-    @property
-    def exhausted(self):
-        return self.used_pct is not None and self.used_pct + self.lost_pct >= 100.0
 
 
 @dataclasses.dataclass
 class Card:
     service: str
-    source: str
-    kind: str  # key into L: official | unofficial | manual
-    windows: list
-    notes: list
-    error: str | None
-    as_of: dt.datetime = dataclasses.field(default_factory=lambda: now())
+    windows: list[Window]
+    as_of: dt.datetime
+    error: str | None = None
+
+
+# Cached cards and windows outlive a reload. Keep calculations off those instances.
+def exhausted(w):
+    return w.used_pct is not None and w.used_pct + w.lost_pct >= 100.0
+
+
+def fable_window(card):
+    return next((w for w in card.windows if w.name == "Fable weekly"), None)
 
 
 @dataclasses.dataclass
 class PriorityRow:
     card: Card
     window: Window
-    ideal: float
     pace: tuple[float, float] | None
+    size: float | None = None
+
+    @property
+    def key(self):
+        # The whole pool cannot inherit an estimate for just its non-Fable half.
+        if self.window.name == "seven_day" and fable_window(self.card) is None:
+            return None
+        return f"{self.card.service}/{self.window.name}"
+
+    @property
+    def weeks(self):
+        return self.window.duration_s / (7 * 86400)
+
+    @property
+    def priority(self):
+        # Equal work per day is implicit in the original pace ranking.
+        size = self.weeks if self.size is None else self.size
+        return self.pace[1] * (size / self.weeks) if self.pace else 0.0
 
 
 # ------------------------------------------------------------------ shared helpers
@@ -220,6 +177,10 @@ def duet_path():
     return os.path.join(data_dir(), "duet.json")
 
 
+def assumptions_path():
+    return os.path.join(data_dir(), "assumptions.json")
+
+
 def iso(s):
     t = dt.datetime.fromisoformat(s)
     assert t.tzinfo is not None, f"timestamp without a time zone: {s!r}"
@@ -230,9 +191,8 @@ def opt_iso(s):
     return None if s is None else iso(s)
 
 
-def opt_dict(val, name):
+def check_optional_dict(val, name):
     assert val is None or isinstance(val, dict), f"{name} not a dict: {val!r}"
-    return {} if val is None else val
 
 
 def num(x):
@@ -244,8 +204,8 @@ def epoch(seconds):
     return dt.datetime.fromtimestamp(num(seconds), dt.timezone.utc)
 
 
-def clamp(p, lo=0.0, hi=100.0):
-    return min(max(p, lo), hi)
+def clamp(p):
+    return min(max(p, 0.0), 100.0)
 
 
 def diff_s(a, b):
@@ -255,22 +215,6 @@ def diff_s(a, b):
 
 def local(t):
     return t.astimezone(TZ).strftime("%a %b %-d, %-I:%M %p %Z")
-
-
-def countdown(t, at=None):
-    s = math.floor(diff_s(t, now() if at is None else at))
-    return L["past"] if s < 0 else L["in"].format(d=s // 86400, h=s % 86400 // 3600, m=s % 3600 // 60)
-
-
-def format_age(seconds):
-    s = max(0, int(seconds))
-    if s < 60:
-        return L["age_now"]
-    if s < 3600:
-        return L["age_m"].format(m=s // 60)
-    if s < 86400:
-        return L["age_h"].format(h=s // 3600, m=s % 3600 // 60)
-    return L["age_d"].format(d=s // 86400, h=s % 86400 // 3600)
 
 
 def format_hms(seconds):
@@ -285,15 +229,23 @@ def format_hms(seconds):
             return THIN.join(f"{val}{unit}" for val, unit in parts[i:])
 
 
-def used_1dp(p):
-    """1-decimal used percent that never rounds a non-exhausted (<100%) value up to 100.0."""
-    r = round(p, 1) + 0.0
-    return min(r, 99.9) if p < 100.0 else r
+def used_2dp(p):
+    """Round usage to hundredths without showing 100% while quota remains."""
+    r = round(p, 2) + 0.0
+    return min(r, 99.99) if p < 100.0 else r
 
 
-def format_pct(p):
-    """Exact percentage rounded to 1 decimal, stripping '.0' and avoiding '-0%' or false '100%'."""
-    return f"{used_1dp(p):.1f}".removesuffix(".0") + "%"
+# Decimal places supported even at a whole percentage. Claude and Codex report
+# whole points, Copilot reports tenths, and the other two sources give ratios.
+PCT_PLACES = {"Claude plan": 0, "OpenAI Codex": 0, "GitHub Copilot": 1,
+              "Antigravity": 2, "Claude Duet": 2}
+
+
+def format_pct(p, service):
+    """Keep any finer reading the provider actually supplied, up to hundredths."""
+    value = used_2dp(p)
+    places = next(n for n in range(PCT_PLACES.get(service, 0), 3) if round(value, n) == value)
+    return f"{value:.{places}f}%"
 
 
 def read_json(path):
@@ -331,13 +283,13 @@ def run_cli_json(cmd):
     return json.loads(r.stdout)
 
 
-def make_card(service, source, kind, read):
+def make_card(service, read):
     """The one place errors are caught: whatever `read` raises becomes the card's error banner."""
     try:
-        windows, notes, *as_of = read()
-        return Card(service, source, kind, windows, notes, None, *as_of)
+        windows, as_of = read()
+        return Card(service, windows, as_of)
     except Exception as e:
-        return Card(service, source, kind, [], [], f"{type(e).__name__}: {e}", now())
+        return Card(service, [], now(), error=f"{type(e).__name__}: {e}")
 
 
 def token_str(tok, msg):
@@ -360,36 +312,25 @@ def claude_token():
     return token_str(read_json(path)["claudeAiOauth"]["accessToken"], L["claude_no_login"].format(where=path))
 
 
-def format_extra_usage(eu):
-    if not isinstance(eu, dict):
-        return f"extra_usage: {json.dumps(eu)}"
-    if eu.get("is_enabled") is False:
-        return f"extra_usage: {L['off']}"
-    if (eu.get("is_enabled") is True and eu.get("used_credits") is not None
+def check_extra_usage(eu):
+    if (isinstance(eu, dict) and eu.get("is_enabled") is True and eu.get("used_credits") is not None
             and eu.get("monthly_limit") is not None and eu.get("utilization") is not None):
-        util = num(eu["utilization"])
-        used_raw, lim_raw = num(eu["used_credits"]), num(eu["monthly_limit"])
+        num(eu["utilization"])
+        num(eu["used_credits"])
+        num(eu["monthly_limit"])
         dp = eu.get("decimal_places")
-        if dp is not None:
-            assert type(dp) is int and dp >= 0, f"decimal_places not a non-negative int: {dp!r}"
-            scale = 10 ** dp
-            cur = f"{eu['currency']} " if eu.get("currency") else ""
-            return f"extra_usage: {cur}{used_raw / scale:,.{dp}f} / {lim_raw / scale:,.{dp}f} ({util:.1f}%)"
-        return f"extra_usage: {used_raw} / {lim_raw} ({util:.1f}%)"
-    return f"extra_usage: {json.dumps(eu)}"
+        assert dp is None or (type(dp) is int and dp >= 0), f"decimal_places not a non-negative int: {dp!r}"
 
 
 def parse_claude(d):
     bd = d.get("seven_day_breakdown")
-    assert bd is None or isinstance(bd, dict), f"seven_day_breakdown not a dict: {bd!r}"
-    bd_detail, bd_subbars, bd_start = "", [], None
+    check_optional_dict(bd, "seven_day_breakdown")
+    bd_start = None
     if bd is not None:
         assert isinstance(bd["rows"], list), f"seven_day_breakdown.rows not a list: {bd['rows']!r}"
-        bd_subbars = []
         for r in bd["rows"]:
             assert isinstance(r["display_name"], str), f"display_name not a str: {r['display_name']!r}"
-            bd_subbars.append((r["display_name"], num(r["percent_of_limit"])))
-        bd_detail = ", ".join(f"{name} {val:g}%" for name, val in bd_subbars)
+            num(r["percent_of_limit"])
         bd_start = opt_iso(bd.get("window_started_at"))
 
     # Top-level objects with `utilization` and `resets_at` are windows, named by their API key.
@@ -402,10 +343,7 @@ def parse_claude(d):
                 assert dur > 0, f"seven_day duration must be positive: {dur!r}"
             else:
                 dur = 7 * 86400 if k.startswith("seven_day_") else CLAUDE_WINDOW_S.get(k)
-            detail = bd_detail if k == "seven_day" else ""
-            subs = bd_subbars if k == "seven_day" else []
-            windows.append(Window(k, num(v["utilization"]), resets, detail,
-                                  duration_s=dur, burst=(k == "five_hour"), subbars=subs))
+            windows.append(Window(k, num(v["utilization"]), resets, duration_s=dur, burst=(k == "five_hour")))
 
     # `limits` repeats the top-level windows unscoped (`scope: null`); model-scoped entries (e.g. Fable weekly) are new.
     limits = d.get("limits")
@@ -422,16 +360,18 @@ def parse_claude(d):
     for i, x in enumerate(limits):
         if x.get("scope") is not None:
             sh = shares.get(i)
-            detail = "" if sh is None else L["scoped_share"].format(
-                used=num(sh["used_percent_of_weekly"]), cap=num(sh["allowance_percent_of_weekly"]))
+            if sh is not None:
+                num(sh["used_percent_of_weekly"])
+                num(sh["allowance_percent_of_weekly"])
             dur = 7 * 86400 if x["group"] == "weekly" else None
             name = f"{x['scope']['model']['display_name']} {x['group']}"
             if name == "Fable weekly":
                 assert any(w.name == "seven_day" for w in windows), L["bad_split"]
                 assert sh is None or sh["allowance_percent_of_weekly"] == 50, L["bad_split"]
-            windows.append(Window(name, num(x["percent"]), opt_iso(x["resets_at"]), detail, duration_s=dur))
+            windows.append(Window(name, num(x["percent"]), opt_iso(x["resets_at"]), duration_s=dur))
 
-    return windows, [format_extra_usage(d.get("extra_usage"))]
+    check_extra_usage(d.get("extra_usage"))
+    return windows, now()
 
 
 def claude_card():
@@ -440,11 +380,11 @@ def claude_card():
         return parse_claude(fetch_json(CLAUDE_USAGE_URL, {
             "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
             "Content-Type": "application/json", "User-Agent": "usage-dashboard"}))
-    return make_card("Claude plan", "api.anthropic.com/api/oauth/usage", "unofficial", read)
+    return make_card("Claude plan", read)
 
 
 def dashboard_card(card):
-    """Split Claude's weekly pool for the dashboard. Keep the provider's windows intact for the CLI."""
+    """Split Claude's weekly pool for the dashboard. Keep cached readings intact across redraws."""
     if card.service != "Claude plan":
         return card
     windows = {w.name: dataclasses.replace(w) for w in card.windows}
@@ -459,7 +399,7 @@ def dashboard_card(card):
         lines = [L["weekly_total"].format(total=total)]
         for w in (other, fable):
             label, _ = bar_meta(card, w.name)
-            lines.append(f"{label} · {w.used_pct / 2:g}% ÷ 50% → {format_pct(w.used_pct)}")
+            lines.append(f"{label} · {w.used_pct / 2:g}% ÷ 50% → {format_pct(w.used_pct, card.service)}")
         other.budget_hint = fable.budget_hint = "\n".join(lines)
     return dataclasses.replace(card, windows=list(windows.values()))
 
@@ -533,18 +473,13 @@ def parse_codex(r):
             assert mins > 0, f"windowDurationMins must be positive: {mins!r}"
             windows.append(Window(f"{mins / 60:g}h", num(w["usedPercent"]), epoch(w["resetsAt"]),
                                   duration_s=mins * 60, burst=(mins <= 360)))
-    credits = opt_dict(s["credits"], "credits")
-    reset_credits = opt_dict(r["rateLimitResetCredits"], "rateLimitResetCredits")
-    notes = [f"planType: {s['planType']}",
-             f"credits.balance: {credits.get('balance')}",
-             f"ordinaryUsageAllowed: {r['ordinaryUsageAllowed']}",
-             f"rateLimitResetCredits.availableCount: {reset_credits.get('availableCount')}"]
-    return windows, notes
+    check_optional_dict(s["credits"], "credits")
+    check_optional_dict(r["rateLimitResetCredits"], "rateLimitResetCredits")
+    return windows, now()
 
 
 def codex_card():
-    return make_card("OpenAI Codex", "codex app-server: account/rateLimits/read", "official",
-                     lambda: parse_codex(codex_rate_limits()))
+    return make_card("OpenAI Codex", lambda: parse_codex(codex_rate_limits()))
 
 
 # ------------------------------------------------------------------ Antigravity (official agy CLI)
@@ -558,20 +493,19 @@ def agy_usage():
 
 def parse_antigravity(d):
     assert d["status"] == "SUCCESS", f"agy status: {d['status']!r}"
-    windows, notes = [], []
+    windows = []
     for g in d["command"]["data"]["groups"]:
-        notes.append(f"{g['name']}: {g['description']}")
         for b in g["buckets"]:
             win_kind = b["window"]
             rem = b.get("remaining_fraction")
             used = None if rem is None else 100 * (1 - num(rem))
             windows.append(Window(f"{g['name']} {win_kind}", used, opt_iso(b.get("reset_time")),
                                   duration_s=AGY_WINDOW_S.get(win_kind), burst=(win_kind == "5h")))
-    return windows, notes
+    return windows, now()
 
 
 def antigravity_card():
-    return make_card("Antigravity", "agy usage --json", "official", lambda: parse_antigravity(agy_usage()))
+    return make_card("Antigravity", lambda: parse_antigravity(agy_usage()))
 
 
 # ------------------------------------------------------------------ GitHub Copilot (unofficial via gh)
@@ -595,28 +529,23 @@ def month_duration_s(reset_at):
 def parse_copilot(d):
     reset_at = opt_iso(d.get("quota_reset_date_utc"))
     dur_s = month_duration_s(reset_at)
-    windows, unlimited, timestamps = [], [], []
-    notes = [f"copilot_plan: {d.get('copilot_plan')}", f"access_type_sku: {d.get('access_type_sku')}"]
+    windows, timestamps = [], []
     for k, s in d["quota_snapshots"].items():
         assert isinstance(s["unlimited"], bool), f"unlimited not a bool: {s['unlimited']!r}"
         if s["unlimited"]:
-            unlimited.append(k)
-        else:
-            used = 100 - num(s["percent_remaining"])
-            ent, rem = num(s["entitlement"]), num(s["remaining"])
-            detail = L["rem_of"].format(rem=f"{rem:,.0f}", total=f"{ent:,.0f}")
-            windows.append(Window(k, used, reset_at, detail, duration_s=dur_s, burst=False))
-            notes.append(f"{k}.credits_used: {s.get('credits_used')}")
-            ts = opt_iso(s.get("timestamp_utc"))
-            if ts is not None:
-                timestamps.append(ts)
-    notes.append(f"unlimited: {', '.join(unlimited)}")
-    return (windows, notes, max(timestamps)) if timestamps else (windows, notes)
+            continue
+        used = 100 - num(s["percent_remaining"])
+        num(s["entitlement"])
+        num(s["remaining"])
+        windows.append(Window(k, used, reset_at, duration_s=dur_s))
+        ts = opt_iso(s.get("timestamp_utc"))
+        if ts is not None:
+            timestamps.append(ts)
+    return windows, max(timestamps, default=now())
 
 
 def copilot_card():
-    return make_card("GitHub Copilot", "gh api copilot_internal/user", "unofficial",
-                     lambda: parse_copilot(copilot_usage()))
+    return make_card("GitHub Copilot", lambda: parse_copilot(copilot_usage()))
 
 
 # ------------------------------------------------------------------ Claude Duet (manual)
@@ -656,10 +585,9 @@ def duet_card():
         assert os.path.exists(duet_path()), L["duet_missing"]
         d = read_json(duet_path())
         used, limit = duet_validate(d["used_usd"], d["limit_usd"])
-        w = Window(L["duet_window"], 100 * used / limit, None,
-                   L["dollars"].format(used=used, limit=limit), edit_value=format_duet_edit(used, limit))
-        return [w], [], iso(d["updated"])
-    return make_card("Claude Duet", duet_path(), "manual", read)
+        w = Window("credit", 100 * used / limit, None, edit_value=format_duet_edit(used, limit))
+        return [w], iso(d["updated"])
+    return make_card("Claude Duet", read)
 
 
 def readers():
@@ -686,10 +614,10 @@ def window_start(w):
 
 
 def ideal_pct(w, at):
-    if w.resets_at is None or w.duration_s is None:
+    start = window_start(w)
+    if start is None:
         return None
-    assert w.duration_s > 0, f"duration_s must be positive: {w.duration_s!r}"
-    return clamp(100.0 * (1.0 - diff_s(w.resets_at, at) / w.duration_s))
+    return clamp(100.0 * diff_s(at, start) / w.duration_s)
 
 
 def required_pace(w, at):
@@ -704,96 +632,42 @@ def required_pace(w, at):
     return left * 86400 / seconds_left, left * w.duration_s / (100 * seconds_left)
 
 
-def priority_rows(cards, at=None):
+def validate_sizes(sizes, *, edits=False):
+    assert isinstance(sizes, dict) and sizes.keys() <= SIZE_KEYS
+    for value in sizes.values():
+        assert (edits and value is None) or num(value) >= 0
+    return sizes
+
+
+def read_sizes():
+    path = assumptions_path()
+    return validate_sizes(read_json(path)) if os.path.exists(path) else {}
+
+
+def priority_rows(cards, at=None, sizes=None):
     at = now() if at is None else at
+    sizes = {} if sizes is None else sizes
     ranked, unranked = [], []
     for c in cards:
         for w in c.windows:
             if w.burst:
                 continue
-            ideal = ideal_pct(w, at)
-            if w.used_pct is None or ideal is None:
+            if w.used_pct is None or w.resets_at is None or w.duration_s is None:
                 unranked.append((c, w))
             else:
-                ranked.append(PriorityRow(c, w, ideal, required_pace(w, at)))
-    # Compare the fraction left to spend with the fraction of time left, across window lengths.
-    ranked.sort(key=lambda r: (-r.pace[1] if r.pace else 0.0, r.window.resets_at.astimezone(dt.timezone.utc)))
+                row = PriorityRow(c, w, required_pace(w, at))
+                row.size = sizes.get(row.key)
+                ranked.append(row)
+    ranked.sort(key=lambda r: (r.pace is None, -r.priority, r.window.resets_at.astimezone(dt.timezone.utc)))
     return ranked, unranked
 
 
 # ------------------------------------------------------------------ output
 
-def worst(card):
-    """Highest used percent on the card, as text; '?' if none is known."""
-    known = [w.used_pct for w in card.windows if w.used_pct is not None]
-    if not known:
-        return "?"
-    m = max(known)
-    r = round(m) + 0
-    return f"{min(r, 99) if m < 100.0 else r}%"
-
-
-def reset_text(w, at=None):
-    return L["reset_unknown"] if w.resets_at is None else \
-        L["resets"].format(when=local(w.resets_at), countdown=countdown(w.resets_at, at))
-
-
-def left_pct(used_pct):
-    """Remaining percent rounded consistently with 1-decimal used_pct so displayed used + left == 100.0%."""
-    return max(0.0, 100.0 - used_1dp(used_pct))
-
-
-def pace_status(used_pct, ideal):
-    """Return (text, css_class) with exact 1-decimal arithmetic consistency; on-pace (0.0%) is safe."""
-    if used_pct >= 100.0:
-        return L["exhausted"], "exhausted"
-    gap = round(ideal, 1) - used_1dp(used_pct)
-    return (L["behind"].format(gap=gap), "gap-pos") if gap > 0 else (L["ahead"].format(gap=abs(gap)), "gap-neg")
-
-
-def text_report(cards, at=None):
-    at = now() if at is None else at
-    lines = ["  ".join(f"{c.service} {L['err'] if c.error else worst(c)}" for c in cards), ""]
-    ranked, unranked = priority_rows(cards, at)
-    lines.append(L["priority_title"])
-    for i, r in enumerate(ranked, 1):
-        p_txt, _ = pace_status(r.window.used_pct, r.ideal)
-        left = left_pct(r.window.used_pct)
-        rp = r.pace
-        r_txt = "" if rp is None else f", {L['pace_rate'].format(rate=rp[0], mult=rp[1])}"
-        lines.append(
-            f"  {i}. {r.card.service} · {r.window.name:<30} {used_1dp(r.window.used_pct):5.1f}% "
-            f"({L['left'].format(pct=f'{left:.1f}%')}, {L['ideal'].format(pct=r.ideal)}, {p_txt}{r_txt})  "
-            f"{reset_text(r.window, at)}"
-        )
-    for c, w in unranked:
-        u = "?" if w.used_pct is None else f"{used_1dp(w.used_pct):5.1f}%"
-        lines.append(f"  -  {c.service} · {w.name:<30} {u}  [{L['unranked']}]")
-    for c in cards:
-        if c.error:
-            lines.append(f"  !  {c.service}  [{L['err']}]")
-    lines += [f"  ({L['burst_note']})", ""]
-    for c in cards:
-        age = format_age(diff_s(at, c.as_of))
-        when_lbl = f"{L['checked']}{age} · {local(c.as_of)}" if c.error else f"{age} · {L['as_of'].format(when=local(c.as_of))}"
-        lines.append(f"{c.service}  [{L[c.kind]}: {c.source}]  {when_lbl}")
-        lines += [f"   ! {c.error}"] if c.error else []
-        for w in c.windows:
-            u = "?" if w.used_pct is None else f"{used_1dp(w.used_pct):.1f}%"
-            ideal = None if w.burst else ideal_pct(w, at)
-            pinfo = "" if (ideal is None or w.used_pct is None) else \
-                f" [{L['ideal'].format(pct=ideal)}, {pace_status(w.used_pct, ideal)[0]}]"
-            det = f" · {w.detail}" if w.detail else ""
-            lines.append(f"   {w.name:<30} {u:>6}{pinfo}   {reset_text(w, at)}{det}")
-        lines += [f"   - {n}" for n in c.notes]
-        lines.append("")
-    return "\n".join(lines)
-
-
 def bar_meta(card, win_name):
     key = card.service, win_name
     label, color = BAR_META.get(key, (win_name, "--text-muted"))
-    if key == ("Claude plan", "seven_day") and not any(w.name == "Fable weekly" for w in card.windows):
+    if key == ("Claude plan", "seven_day") and fable_window(card) is None:
         label = "Claude"
     return label, color
 
@@ -802,63 +676,95 @@ def error_bars(service):
     return [meta for (svc, _), meta in BAR_META.items() if svc == service] or [(service, "--text-muted")]
 
 
-def html_page(cards, at=None, fetched_at=None):
+def html_page(cards, at=None, fetched_at=None, sizes=None):
     e = html.escape
     at = now() if at is None else at
     fetched_at = at if fetched_at is None else fetched_at
-    ranked, unranked = priority_rows(map(dashboard_card, cards), at)
+    ranked, unranked = priority_rows(map(dashboard_card, cards), at, sizes)
 
-    def refresh_button(path, label=""):
-        aria = f'{L["refresh_aria"]} {label}'.strip()
-        return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}" aria-label="{e(aria)}">'
+    def refresh_button(path, age=""):
+        return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}">'
                 '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" '
                 'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
                 '<path d="M19.08 15.15A7.75 7.75 0 1 1 18.57 7.89"/>'
-                '<polyline points="18.57 3.29 18.57 7.89 13.97 7.89"/></svg></button>')
+                f'<polyline points="18.57 3.29 18.57 7.89 13.97 7.89"/></svg>{age}</button>')
 
-    def render_row(card, label, color_var, w, pace=None):
+    def fable_marks(w, fable, ideal, filled):
+        hint = L["fable_limit"]
+        stripes = ""
+        if ideal is not None and 0 < ideal < 100 and w.resets_at > at and not exhausted(fable):
+            # Use the same percentage as the fill so rounding can't trigger a zero-width warning.
+            if filled <= ideal:
+                hint += " " + L["fable_safe"]
+            else:
+                stripes = f'<div class="ahead" style="left:{ideal}%;width:{filled - ideal}%"></div>'
+                if filled < 100:
+                    # At the average pace since the start, 100% takes elapsed time / fraction used.
+                    crossing = window_start(w) + dt.timedelta(seconds=w.duration_s * ideal / filled)
+                    hint += " " + L["fable_crossing"].format(when=local(crossing))
+        return stripes, f'<div class="fable-limit" title="{e(hint)}"></div>'
+
+    def render_row(card, label, color_var, w, ranked_row=None):
         used_pct = w.used_pct
         is_error = used_pct is None
-        cls = "row is-error" if is_error else ("row is-exhausted" if w.exhausted else "row")
+        cls = "row is-error" if is_error else ("row is-exhausted" if exhausted(w) else "row")
         err_attr = f' data-error="{e(card.error)}"' if card.error else ""
         reset_el = ("" if is_error or w.resets_at is None else
                     f'<span class="reset" data-resets-at="{int(w.resets_at.timestamp() * 1000)}" '
                     f'title="{e(local(w.resets_at))}">'
                     f'{e(f"Resets in {format_hms(diff_s(w.resets_at, at))}")}</span>')
-        fill_el = "" if is_error else f'<div class="fill" style="width:{clamp(used_1dp(used_pct)):.1f}%"></div>'
-        lost_title = f' title="{e(L["lost"].format(pct=format_pct(w.lost_pct)))}"' if w.lost_pct else ""
-        # TODO: required pace relative to normal and the percentage to use per day.
-        pace_title = f' title="{pace[1]:.2f}× · {pace[0]:.1f}%/d"' if pace else ""
         ideal = ideal_pct(w, card.as_of)
+        fill_el = limit_el = ""
+        if not is_error:
+            filled = clamp(used_2dp(used_pct))
+            fill_el = f'<div class="fill" style="width:{filled}%"></div>'
+            if w.name == "seven_day" and (fable := fable_window(card)):
+                stripes, limit_el = fable_marks(w, fable, ideal, filled)
+                fill_el += stripes
+        lost_title = f' title="{e(L["lost"].format(pct=format_pct(w.lost_pct, card.service)))}"' if w.lost_pct else ""
+        # Keep the original pace and show the comparable daily workload when estimates are active.
+        pace_title = ""
+        if ranked_row and ranked_row.pace:
+            daily, multiple = ranked_row.pace
+            hint = f"{multiple:.2f}× · {daily:.1f}%/d"
+            if sizes:
+                hint += f" ≈ {ranked_row.priority * 100 / 7:.2f}% Codex/d"
+            pace_title = f' title="{hint}"'
         now_el = ("" if is_error or ideal is None else
                   f'<div class="now" style="left:{ideal}%"></div>'
                   f'<div class="ghost" data-reset-ms="{int(w.resets_at.timestamp() * 1000)}" '
                   f'data-duration-ms="{int(w.duration_s * 1000)}"></div>')
-        pct_txt = "—" if is_error else format_pct(used_pct)
+        pct_txt = "—" if is_error else format_pct(used_pct, card.service)
         hint = e(w.budget_hint).replace("\n", "&#10;")
-        duet_aria = f"{pct_txt}, {L['duet_aria']}"
         pct_el = (
-            f'<button type="button" class="pct duet-btn" data-duet="{e(w.edit_value)}" '
-            f'data-input-aria="{e(L["duet_input_aria"])}" aria-label="{e(duet_aria)}">{e(pct_txt)}</button>'
+            f'<button type="button" class="pct duet-btn" data-duet="{e(w.edit_value)}">{e(pct_txt)}</button>'
             if label == "Claude Duet" else f'<span class="pct">{e(pct_txt)}</span>'
         )
+        age = (f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" title="{e(local(card.as_of))}">'
+               f'{format_hms(diff_s(at, card.as_of))}</time>')
         return (
             f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
             f'<div class="row-head">'
             f'<span class="name" title="{hint}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>'
-            f'{reset_el}<span class="status">'
-            f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" title="{e(local(card.as_of))}">'
-            f'{format_hms(diff_s(at, card.as_of))}</time>'
-            f'{refresh_button(refresh_path(card.service), label)}</span></div>'
-            f'<div class="row-meter"{pace_title}><div class="track"><div class="clip" style="--lost:{w.lost_pct:.1f}%"{lost_title}>'
-            f'{fill_el}</div>{now_el}</div>'
-            f'{pct_el}</div></div>'
+            f'{reset_el}</div>'
+            f'<div class="row-meter"{pace_title}><div class="clip" style="--lost:{used_2dp(w.lost_pct)}%"{lost_title}>'
+            f'{fill_el}</div>{now_el}{limit_el}'
+            f'{pct_el}</div>'
+            f'<div class="status">{refresh_button(refresh_path(card.service), age)}</div></div>'
         )
 
-    rows_html = []
+    rows_html, fields = [], []
     for r in ranked:
         label, color_var = bar_meta(r.card, r.window.name)
-        rows_html.append(render_row(r.card, label, color_var, r.window, r.pace))
+        rows_html.append(render_row(r.card, label, color_var, r.window, r))
+        if r.key in SIZE_KEYS:
+            value = "" if r.size is None else str(r.size)
+            fields.append(
+                f'<label style="--accent: var({color_var})"><span class="dot"></span>{e(label)}'
+                f'<span class="period">{r.window.duration_s / 86400:g}d</span>'
+                f'<input name="{e(r.key)}" type="number" min="0" step="any" '
+                f'placeholder="{r.weeks:.3g}" value="{e(value)}"></label>'
+            )
     for c, w in unranked:
         label, color_var = bar_meta(c, w.name)
         rows_html.append(render_row(c, label, color_var, w))
@@ -885,13 +791,14 @@ def html_page(cards, at=None, fetched_at=None):
   --err-bg: #FDF3F3;
   --err-border: rgba(209, 52, 56, 0.42);
   --err-stripe: rgba(209, 52, 56, 0.14);
-  --c-orange: #E85D1A;
-  --c-pink: #DC3B7A;
-  --c-blue: #2570E8;
-  --c-green: #1A9955;
+  /* Solid fills in both themes keep at least 4.5:1 contrast with the white figures. */
+  --c-orange: #CA4E10;
+  --c-pink: #C72565;
+  --c-blue: #236CDF;
+  --c-green: #108448;
   --c-purple: #7B50E3;
-  --c-yellow: #B57E00;
-  --c-teal: #0E949A;
+  --c-yellow: #9C6C00;
+  --c-teal: #007F86;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
 }}
 @media (prefers-color-scheme: dark) {{
@@ -909,13 +816,13 @@ def html_page(cards, at=None, fetched_at=None):
     --err-bg: #1C1214;
     --err-border: rgba(236, 91, 94, 0.45);
     --err-stripe: rgba(236, 91, 94, 0.20);
-    --c-orange: #F27030;
-    --c-pink: #EB5890;
-    --c-blue: #4A8FF7;
-    --c-green: #2EC272;
-    --c-purple: #9A74FA;
-    --c-yellow: #F0BA24;
-    --c-teal: #24B8BF;
+    --c-orange: #BF4204;
+    --c-pink: #C22F6E;
+    --c-blue: #2E6CD3;
+    --c-green: #00863E;
+    --c-purple: #784FD2;
+    --c-yellow: #9C6900;
+    --c-teal: #008287;
   }}
 }}
 *, *::before, *::after {{ box-sizing: border-box; }}
@@ -929,6 +836,7 @@ html, body {{
   text-rendering: optimizeLegibility;
 }}
 .wrap {{
+  --refresh-width: 56px;
   max-width: 680px;
   margin: 0 auto;
   padding: clamp(40px, 9vh, 96px) clamp(20px, 5vw, 36px) 48px;
@@ -936,11 +844,15 @@ html, body {{
 .rows {{
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 20px;
+}}
+.row {{
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--refresh-width);
+  column-gap: 6px;
 }}
 .row-head {{
-  display: grid;
-  grid-template-columns: 1fr auto minmax(8ch, max-content);
+  display: flex;
   font-size: 14px;
   align-items: baseline;
   gap: 3px 14px;
@@ -976,22 +888,15 @@ html, body {{
   white-space: nowrap;
 }}
 .row-meter {{
+  --pct-right: 0px;
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 6ch;
-  gap: 14px;
   align-items: center;
-  font-size: 14px;
-}}
-.track {{
-  position: relative;
   height: 14px;
-  width: 100%;
 }}
 .clip {{
   position: relative;
   height: 100%;
-  width: 100%;
   border-radius: 3px;
   background: var(--track);
   overflow: hidden;
@@ -1016,6 +921,28 @@ html, body {{
   height: 100%;
   background: var(--accent);
 }}
+.ahead {{
+  position: absolute;
+  inset-block: 0;
+  color: var(--c-orange);
+  background: repeating-linear-gradient(45deg, currentColor 0 3px, var(--bg) 3px 5px);
+}}
+.fable-limit {{
+  position: absolute;
+  inset: -5px -12px -5px auto;
+  width: 24px;
+  cursor: help;
+  z-index: 3;
+}}
+.fable-limit::before {{
+  content: "";
+  position: absolute;
+  inset: 0 10px 0 auto;
+  width: 7px;
+  border: solid var(--c-orange);
+  border-width: 2px 3px 2px 0;
+  border-radius: 0 3px 3px 0;
+}}
 .now, .ghost {{
   position: absolute;
   top: -4px;
@@ -1035,25 +962,42 @@ html, body {{
   z-index: 1;
 }}
 .pct {{
-  text-align: right;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1;
-  color: var(--text);
+  position: absolute;
+  right: var(--pct-right);
+  padding: 0 6px;
+  font: 400 11px/1 var(--font);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum" 1;
   white-space: nowrap;
 }}
+span.pct {{ pointer-events: none; }}
+.pct.inside {{ color: white; }}
+.row.is-exhausted .pct.inside {{
+  color: color-mix(in srgb, var(--text) 65%, var(--text-muted));
+}}
+.clip:has(.ahead) ~ .pct.inside, .clip[title] ~ .pct:not(.inside) {{
+  color: var(--text);
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3px var(--track);
+}}
+.row-meter:is(:hover, :focus-within) .pct:not(.inside) {{ color: var(--text); }}
+.row-meter:is(:hover, :focus-within) .pct {{ text-shadow: 0 0 currentColor; }}
 .duet-btn {{
   justify-self: end;
-  font-family: inherit;
-  padding: 3px 5px;
-  margin: -4px -6px;
-  border: 1px solid transparent;
-  border-radius: 5px;
+  height: 24px;
+  border: 0;
+  border-radius: 4px;
   background: transparent;
   cursor: pointer;
   transition: background-color 0.15s ease;
+}}
+.duet-btn::after {{
+  /* Keep the hit target on the track without counting it toward the label width. */
+  --target: 56px;
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 min(0px, 100% + var(--pct-right) - var(--target));
+  width: var(--target);
 }}
 .duet-btn:hover:not(:disabled) {{ background: var(--hover-bg); }}
 .duet-btn:focus-visible {{
@@ -1064,6 +1008,7 @@ html, body {{
 .duet-input {{
   position: absolute;
   right: -6px;
+  margin-right: min(var(--pct-right), 100% - 11ch);
   top: -6px;
   bottom: -6px;
   width: calc(11ch + 12px);
@@ -1088,7 +1033,7 @@ html, body {{
 }}
 .row.is-exhausted .fill {{ opacity: 0.34; }}
 .row.is-exhausted .dot {{ opacity: 0.45; }}
-.row.is-exhausted .name, .row.is-exhausted .pct {{ color: var(--text-muted); }}
+.row.is-exhausted .name {{ color: var(--text-muted); }}
 .row.is-exhausted .now {{ background: var(--text-muted); }}
 .row.is-error .dot {{
   background: transparent;
@@ -1107,11 +1052,48 @@ html, body {{
   justify-content: flex-end;
   gap: 3px;
 }}
-footer.status {{ margin-top: 24px; }}
-.row-head .status {{
-  grid-column: 3;
-  align-self: center;
-  height: 18px;
+footer {{ margin-top: 24px; }}
+footer .status {{ float: right; }}
+details {{ color: var(--text-muted); font-size: 13px; }}
+summary {{ width: fit-content; line-height: 26px; cursor: pointer; }}
+details:has(button:enabled) summary::after {{
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--stale);
+}}
+form {{ clear: both; margin-top: 10px; border-top: 1px solid var(--track-ring); }}
+form p {{ line-height: 1.5; margin: 12px 0; }}
+form label {{
+  display: grid;
+  grid-template-columns: 7px 1fr auto 7em;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 0;
+  color: var(--text);
+}}
+.period {{ color: var(--text-muted); font-variant-numeric: tabular-nums; }}
+form input, form button {{
+  min-width: 0;
+  border: 1px solid var(--track-ring);
+  border-radius: 5px;
+  background: var(--track);
+  color: var(--text);
+  font: inherit;
+  padding: 6px 8px;
+}}
+form input {{ text-align: right; font-variant-numeric: tabular-nums; }}
+form input::placeholder {{ color: var(--text-muted); }}
+form button {{ display: block; margin: 10px 0 0 auto; width: 7em; cursor: pointer; }}
+form button:not(:disabled) {{ background: var(--text); color: var(--bg); }}
+form button:disabled {{ color: var(--text-muted); cursor: default; }}
+form.is-refresh-error button {{ outline: 2px solid var(--err); }}
+.row .status {{
+  grid-column: 2;
+  grid-row: 1 / 3;
 }}
 .age, .fetched {{
   font-size: 10.5px;
@@ -1124,16 +1106,20 @@ footer.status {{ margin-top: 24px; }}
   opacity: 0.58;
 }}
 .status:is(:hover, :focus-within) :is(.age, .fetched) {{ opacity: 1; }}
+.age {{
+  font-size: 9px;
+  line-height: 1.2;
+  white-space: normal;
+  text-wrap: balance;
+}}
 .fetched.is-stale {{ color: var(--stale); opacity: 1; }}
 @media (max-width: 520px) {{
-  .row-head {{ grid-template-columns: 1fr auto; }}
-  .row-head .status {{ grid-column: 2; grid-row: 1; }}
-  .reset {{ grid-column: 1 / -1; margin-left: 16px; }}
+  .row-head {{ flex-direction: column; gap: 2px; }}
+  .reset {{ margin-left: 16px; font-size: 11px; }}
 }}
 .refresh-btn {{
-  width: 26px;
+  width: var(--refresh-width);
   height: 26px;
-  margin-right: -6px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -1148,6 +1134,12 @@ footer.status {{ margin-top: 24px; }}
 .refresh-btn:hover:not(:disabled) {{
   color: var(--text);
   background: var(--hover-bg);
+}}
+.row .refresh-btn {{
+  flex-direction: column;
+  gap: 2px;
+  height: 44px;
+  font-family: inherit;
 }}
 .refresh-btn:active:not(:disabled) {{ transform: scale(0.93); }}
 .refresh-btn:focus-visible {{
@@ -1186,6 +1178,8 @@ footer.status {{ margin-top: 24px; }}
   .clip {{ border: 1px solid CanvasText; }}
   .clip::before {{ forced-color-adjust: none; color: CanvasText; }}
   .fill {{ forced-color-adjust: none; background: CanvasText; }}
+  .ahead {{ forced-color-adjust: none; color: CanvasText; --bg: Canvas; }}
+  .fable-limit::before {{ border-color: CanvasText; }}
   .row.is-exhausted .fill, .row.is-exhausted .dot {{ background: GrayText; opacity: 1; }}
   .now, .row.is-exhausted .now {{ forced-color-adjust: none; background: CanvasText; box-shadow: 0 0 0 1.5px Canvas; }}
   .ghost {{ forced-color-adjust: none; background: CanvasText; }}
@@ -1194,8 +1188,13 @@ footer.status {{ margin-top: 24px; }}
   .duet-input.is-duet-error, .status.is-refresh-error .refresh-btn {{ border-style: dashed; }}
 }}
 </style></head><body><main class="wrap"><div class="rows">{"".join(rows_html)}</div>
-<footer class="status"><span class="fetched" data-fetched-at="{fetched_ms}">Fetched {format_hms(diff_s(at, fetched_at))} ago</span>
-{refresh_button("/refresh")}</footer></main>
+<footer><div class="status"><span class="fetched" data-fetched-at="{fetched_ms}">Fetched {format_hms(diff_s(at, fetched_at))} ago</span>
+{refresh_button("/refresh")}</div>
+<details><summary>{e(L["assumptions"])}</summary>
+<form id="assumptions" autocomplete="off"><p>{e(L["size_help"])}</p>
+{"".join(fields)}
+<button type="submit" disabled>{e(L["save"])}</button></form>
+</details></footer></main>
 <script>
 (() => {{
   const THIN = "\\u2009";
@@ -1223,6 +1222,23 @@ footer.status {{ margin-top: 24px; }}
       const left = (Number(el.dataset.resetMs) - now) / Number(el.dataset.durationMs);
       el.style.left = Math.max(0, Math.min(100, 100 * (1 - left))) + "%";
     }});
+    document.querySelectorAll(".fill").forEach(fill => {{
+      const meter = fill.closest(".row-meter");
+      const pct = meter.querySelector(".pct");
+      const width = pct.offsetWidth;
+      const ticks = Array.from(meter.querySelectorAll(".now, .ghost"), t => t.offsetLeft).sort((a, b) => a - b);
+      // Try both sides of the fill edge, moving past any tick that cuts through the label.
+      let left = fill.offsetWidth, right = left;
+      for (const x of ticks) {{
+        if (x > left && x < left + width) left = x;
+      }}
+      for (const x of ticks.reverse()) {{
+        if (x < right && x > right - width) right = x;
+      }}
+      const inside = right >= width;
+      pct.classList.toggle("inside", inside);
+      meter.style.setProperty("--pct-right", (meter.clientWidth - (inside ? right : left + width)) + "px");
+    }});
     document.querySelectorAll("[data-as-of]").forEach(el => {{
       el.textContent = fmtHms((now - Number(el.dataset.asOf)) / 1000);
     }});
@@ -1232,18 +1248,39 @@ footer.status {{ margin-top: 24px; }}
     if (now >= nextPoll && !document.hidden) refresh(pollButton, "/poll");
   }}
   const pollButton = document.querySelector("footer .refresh-btn");
+  const canRefresh = btn => !btn.disabled && !document.querySelector(".duet-input");
+  // Check for saved code separately from the five-minute usage poll.
+  const idle = () => !document.hidden && canRefresh(pollButton);
+  setInterval(async () => {{
+    if (!idle()) return;
+    const response = await fetch("/revision");
+    if (response.ok && await response.text() !== "{REVISION}" && idle()) location.reload();
+  }}, 2000);
+  const form = document.getElementById("assumptions");
+  const sizes = Array.from(form.querySelectorAll("input"));
+  const save = form.querySelector("button");
+  const changed = input => !input.validity.valid || input.value !== input.defaultValue;
   function disableButtons(disabled) {{
-    document.querySelectorAll("button").forEach(button => button.disabled = disabled);
+    const dirty = sizes.some(changed);
+    document.querySelectorAll("button").forEach(button => button.disabled = disabled || dirty);
+    sizes.forEach(input => input.disabled = disabled);
+    save.disabled = disabled || !dirty;
   }}
   disableButtons(location.protocol === "file:");
-  async function refresh(btn, path) {{
-    if (btn.disabled || document.querySelector(".duet-input")) return;
-    const status = btn.closest(".status");
+  form.addEventListener("input", () => disableButtons(false));
+  form.addEventListener("submit", event => {{
+    event.preventDefault();
+    const edits = sizes.filter(changed).map(input => [input.name, input.value === "" ? null : input.valueAsNumber]);
+    refresh(save, "/assumptions", JSON.stringify(Object.fromEntries(edits)));
+  }});
+  async function refresh(btn, path, body = null) {{
+    if (!canRefresh(btn)) return;
+    const status = btn.closest(".status, form");
     disableButtons(true);
     btn.classList.add("is-loading");
     status.classList.remove("is-refresh-error");
     try {{
-      const res = await fetch(path, {{ method: "POST", headers: {{ "X-Refresh": "1" }} }});
+      const res = await fetch(path, {{ method: "POST", headers: {{ "X-Refresh": "1" }}, body }});
       if (!res.ok) throw new Error(String(res.status));
       location.reload();
     }} catch {{
@@ -1258,6 +1295,7 @@ footer.status {{ margin-top: 24px; }}
     btn.addEventListener("click", () => refresh(btn, btn.dataset.refresh));
   }});
   tick();
+  window.addEventListener("resize", tick);
   setInterval(tick, 1000);
   document.addEventListener("visibilitychange", () => {{ if (!document.hidden) tick(); }});
   const duetBtn = document.querySelector(".duet-btn");
@@ -1269,7 +1307,6 @@ footer.status {{ margin-top: 24px; }}
       input.className = "duet-input";
       input.placeholder = "0/500";
       input.value = duetBtn.dataset.duet || "";
-      input.setAttribute("aria-label", duetBtn.dataset.inputAria || "");
       duetBtn.style.visibility = "hidden";
       duetBtn.parentElement.appendChild(input);
       input.focus();
@@ -1287,6 +1324,7 @@ footer.status {{ margin-top: 24px; }}
         ev.preventDefault();
         busy = true;
         input.disabled = true;
+        disableButtons(true);
         input.classList.remove("is-duet-error");
         try {{
           const res = await fetch("/duet", {{
@@ -1299,6 +1337,7 @@ footer.status {{ margin-top: 24px; }}
         }} catch {{
           busy = false;
           input.disabled = false;
+          disableButtons(false);
           void input.offsetWidth;
           input.classList.add("is-duet-error");
           input.focus();
@@ -1313,23 +1352,19 @@ footer.status {{ margin-top: 24px; }}
 def write_dashboard(cards=None, fetched_at=None):
     cards = all_cards() if cards is None else cards
     at = max([now(), *(c.as_of for c in cards)])
-    atomic_write(html_path(), html_page(cards, at=at, fetched_at=fetched_at))
+    atomic_write(html_path(), html_page(cards, at=at, fetched_at=fetched_at, sizes=read_sizes()))
     return cards, at
-
-
-class DashboardServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
 
 
 LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$")
 
 
-def make_handler(cards=(), fetched_at=None):
-    lock = threading.Lock()
+def request_handler(snapshot):
     routes = {refresh_path(service): read for service, read in readers().items()}
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        revision = str(REVISION).encode()
+
         def log_message(self, *args):
             pass
 
@@ -1343,12 +1378,17 @@ def make_handler(cards=(), fetched_at=None):
         def do_GET(self):
             if not self._allow_host():
                 return
-            if self.path != "/":
-                self.send_error(404)
-                return
             try:
-                with open(html_path(), "rb") as f:
-                    body = f.read()
+                if self.path == "/revision":
+                    body = snapshot.handler.revision
+                    content_type = "text/plain"
+                elif self.path == "/":
+                    with open(html_path(), "rb") as f:
+                        body = f.read()
+                    content_type = "text/html; charset=utf-8"
+                else:
+                    self.send_error(404)
+                    return
             except FileNotFoundError:
                 self.send_error(404)
                 return
@@ -1356,50 +1396,43 @@ def make_handler(cards=(), fetched_at=None):
                 self.send_error(500)
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def do_POST(self):
-            nonlocal cards, fetched_at
             if not self._allow_host():
                 return
-            read = routes.get(self.path)
-            if read is None and self.path not in ("/refresh", "/poll", "/duet"):
+            if self.path not in routes and self.path not in ("/refresh", "/poll", "/duet", "/assumptions"):
                 self.send_error(404)
                 return
             if self.headers.get("X-Refresh") != "1":
                 self.send_error(403)
                 return
             duet_pair = None
-            if self.path == "/duet":
+            edits = None
+            if self.path in ("/duet", "/assumptions"):
                 try:
                     cls = self.headers.get_all("Content-Length") or []
                     assert len(cls) == 1 and re.fullmatch(r"[0-9]+", cls[0].strip())
                     n = int(cls[0].strip())
-                    assert 0 < n <= 64
+                    assert 0 < n <= (64 if self.path == "/duet" else 2048)
                     raw = self.rfile.read(n)
                     assert len(raw) == n
-                    duet_pair = parse_duet_input(raw.decode("utf-8"))
-                except (AssertionError, ValueError, UnicodeDecodeError):
+                    body = raw.decode("utf-8")
+                    if self.path == "/duet":
+                        duet_pair = parse_duet_input(body)
+                    else:
+                        edits = validate_sizes(json.loads(body), edits=True)
+                except (AssertionError, ValueError, OverflowError, RecursionError):
                     self.send_error(400)
                     return
             try:
-                with lock:
-                    if duet_pair is not None:
-                        set_duet(*duet_pair)
-                    if read is not None:
-                        # Replace the raw card so paired bars come from the same snapshot.
-                        fresh = read()
-                        updated = {c.service: c for c in cards}
-                        assert fresh.service in updated
-                        updated[fresh.service] = fresh
-                        cards, _ = write_dashboard(list(updated.values()), fetched_at=fetched_at)
-                    # Tabs that become visible together share the first tab's new snapshot.
-                    elif self.path != "/poll" or fetched_at is None or diff_s(now(), fetched_at) >= POLL_S:
-                        cards, fetched_at = write_dashboard()
+                with snapshot.lock:
+                    # A save can replace the handler while this connection waits for its request.
+                    snapshot.handler.update(self.path, duet_pair, edits)
             except Exception:
                 self.send_error(500)
                 return
@@ -1407,31 +1440,25 @@ def make_handler(cards=(), fetched_at=None):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
 
+        @staticmethod
+        def update(path, duet_pair, edits):
+            cards, fetched_at = snapshot.cards, snapshot.fetched_at
+            if duet_pair is not None:
+                set_duet(*duet_pair)
+            if edits is not None:
+                sizes = read_sizes() | edits
+                sizes = {k: v for k, v in sizes.items() if v is not None}
+                atomic_write(assumptions_path(), json.dumps(sizes, indent=2))
+                write_dashboard(cards, fetched_at=fetched_at)
+            elif path in routes:
+                # Replace the raw card so paired bars come from the same snapshot.
+                fresh = routes[path]()
+                updated = {c.service: c for c in cards}
+                assert fresh.service in updated
+                updated[fresh.service] = fresh
+                snapshot.cards, _ = write_dashboard(list(updated.values()), fetched_at=fetched_at)
+            # Tabs that become visible together share the first tab's new snapshot.
+            elif path != "/poll" or fetched_at is None or diff_s(now(), fetched_at) >= POLL_S:
+                snapshot.cards, snapshot.fetched_at = write_dashboard()
+
     return Handler
-
-
-def make_server(host="127.0.0.1", port=DEFAULT_PORT, *, cards=(), fetched_at=None):
-    return DashboardServer((host, port), make_handler(cards, fetched_at))
-
-
-def main(argv):
-    assert not argv, L["no_cli_args"]
-    url = f"http://127.0.0.1:{DEFAULT_PORT}/"
-    cards, at = write_dashboard()
-    print(text_report(cards, at))
-    print(L["wrote"].format(path=html_path()))
-    srv = make_server(cards=cards, fetched_at=at)
-    try:
-        print(L["serving"].format(url=url), flush=True)
-        webbrowser.open(url)
-        try:
-            srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
-    finally:
-        srv.server_close()
-    return int(any(c.error for c in cards))
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

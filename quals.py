@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quals (see blog.beeminder.com/quals) for usage_dashboard.py. Run: python3 -W error quals.py
+"""Quals (see blog.beeminder.com/quals) for quotidian.py and quotidiguts.py. Run: python3 -W error quals.py
 
 Each qual's docstring frames it as a bug report: replicata, expectata, resultata-if-red.
 No qual touches the network or a real account: fetch_json is replaced by fixtures,
@@ -12,18 +12,22 @@ import html.parser
 import io
 import json
 import os
+from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import warnings
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import usage_dashboard as ud  # noqa: E402
+import quotidian  # noqa: E402
+import quotidiguts as ud  # noqa: E402
 
 NON_FABLE = "Claude non-Fable"
 UTC = dt.timezone.utc
@@ -207,8 +211,8 @@ class ClaudeQuals(unittest.TestCase):
 
     def test_fable_share_and_seven_day_breakdown(self):
         """Replicata: live-shaped Claude payload with seven_day_breakdown and weekly_scoped_shares.
-        Expectata: seven_day carries breakdown detail + 7d duration (not burst); five_hour has 5h
-        duration and burst=True; Fable weekly carries share detail + 7d duration (not burst)."""
+        Expectata: seven_day uses the full weekly total, Fable uses its own percentage,
+        and only five_hour is a burst cap."""
         start = NOW - dt.timedelta(hours=48)
         reset = start + dt.timedelta(days=7)
         payload = {
@@ -237,12 +241,10 @@ class ClaudeQuals(unittest.TestCase):
         self.assertEqual(w["five_hour"].duration_s, 5 * 3600)
         self.assertFalse(w["seven_day"].burst)
         self.assertEqual(w["seven_day"].duration_s, 7 * 86400)
-        self.assertEqual(w["seven_day"].subbars, [("Claude Code", 4.0), ("Chats", 5.0)])
-        self.assertIn("Claude Code 4%", w["seven_day"].detail)
-        self.assertIn("Chats 5%", w["seven_day"].detail)
+        self.assertEqual(w["seven_day"].used_pct, 9)
         self.assertFalse(w["Fable weekly"].burst)
         self.assertEqual(w["Fable weekly"].duration_s, 7 * 86400)
-        self.assertIn("50%", w["Fable weekly"].detail)
+        self.assertEqual(w["Fable weekly"].used_pct, 16)
 
     def test_malformed_utilization_fails_loudly(self):
         """Replicata: utilization is a string. Expectata: AssertionError, not a guessed number."""
@@ -269,48 +271,26 @@ class ClaudeQuals(unittest.TestCase):
                 {"group": "weekly", "percent": 9, "resets_at": iso(70), "scope": {"model": {"display_name": "Fable"}}},
             ],
         }
-        windows, notes = ud.parse_claude(payload)
+        windows, _ = ud.parse_claude(payload)
         self.assertEqual([(w.name, w.used_pct) for w in windows], [("seven_day", 5.0), ("Fable weekly", 9.0)])
-        self.assertIn("2775.0", notes[0])
 
-    def test_extra_usage_formatted_when_currency_and_decimals_present(self):
-        """Replicata: live Claude payload with extra_usage enabled (currency USD, decimal_places 2,
-        float noise 27.750000000000004). Expectata: readable USD 27.75 / 100.00 (27.8%), no raw JSON."""
-        payload = {
-            "seven_day": {"utilization": 9.0, "resets_at": iso(70)},
-            "extra_usage": {
-                "is_enabled": True, "monthly_limit": 10000, "used_credits": 2775.0,
-                "utilization": 27.750000000000004, "currency": "USD", "decimal_places": 2,
-                "spend_limit_reached": False,
-            },
-        }
-        _, notes = ud.parse_claude(payload)
-        self.assertIn("27.75 / 100.00", notes[0])
-        self.assertIn("27.8%", notes[0])
-        self.assertNotIn("27.750000000000004", notes[0])
-        self.assertNotIn("{", notes[0])
-
-    def test_extra_usage_uncapped_and_decimal_places_and_off(self):
-        """Replicata: uncapped extra_usage (monthly_limit: None), dp=0, dp=3, non-int dp=2.5, and disabled.
-        Expectata: uncapped falls through without crashing, dp controls decimals, non-int dp fails loudly,
-        disabled uses L['off']."""
-        _, notes_uncap = ud.parse_claude({
-            "seven_day": {"utilization": 5.0, "resets_at": iso(70)},
-            "extra_usage": {"is_enabled": True, "monthly_limit": None, "used_credits": 500, "utilization": None},
-        })
-        self.assertIn("500", notes_uncap[0])
-        _, notes_dp0 = ud.parse_claude({"extra_usage": {
-            "is_enabled": True, "monthly_limit": 10000, "used_credits": 500, "utilization": 5.0,
-            "currency": "JPY", "decimal_places": 0,
-        }})
-        self.assertIn("JPY 500 / 10,000", notes_dp0[0])
-        _, notes_dp3 = ud.parse_claude({"extra_usage": {
-            "is_enabled": True, "monthly_limit": 10000, "used_credits": 1234, "utilization": 12.34,
-            "currency": "KWD", "decimal_places": 3,
-        }})
-        self.assertIn("KWD 1.234 / 10.000", notes_dp3[0])
-        _, notes_off = ud.parse_claude({"extra_usage": {"is_enabled": False}})
-        self.assertIn(ud.L["off"], notes_off[0])
+    def test_extra_usage_is_separate_from_quota_windows(self):
+        """Replicata: enabled spend with different currency precisions, uncapped spend, or no spend.
+        Expectata: none adds a quota bar. Fractional decimal places still fail validation.
+        Resultata if red: a spend percentage could be mistaken for a usage limit."""
+        for extra in [
+            {"is_enabled": True, "monthly_limit": 10000, "used_credits": 2775.0,
+             "utilization": 27.750000000000004, "currency": "USD", "decimal_places": 2},
+            {"is_enabled": True, "monthly_limit": None, "used_credits": 500, "utilization": None},
+            {"is_enabled": True, "monthly_limit": 10000, "used_credits": 500, "utilization": 5.0,
+             "currency": "JPY", "decimal_places": 0},
+            {"is_enabled": True, "monthly_limit": 10000, "used_credits": 1234, "utilization": 12.34,
+             "currency": "KWD", "decimal_places": 3},
+            {"is_enabled": False},
+        ]:
+            with self.subTest(extra=extra):
+                windows, _ = ud.parse_claude({"extra_usage": extra})
+                self.assertEqual(windows, [])
         with self.assertRaises(AssertionError):
             ud.parse_claude({"extra_usage": {
                 "is_enabled": True, "monthly_limit": 100, "used_credits": 10, "utilization": 10.0,
@@ -382,12 +362,10 @@ class ClaudeQuals(unittest.TestCase):
 class CodexQuals(unittest.TestCase):
     def test_windows_from_app_server_result(self):
         """Replicata: parse the Codex fixture. Expectata: primary and secondary windows named by
-        their length in hours, duration_s populated, 5h marked burst, plus raw notes."""
-        windows, notes = ud.parse_codex(CODEX_FIXTURE)
+        their length in hours, duration_s populated, 5h marked burst."""
+        windows, _ = ud.parse_codex(CODEX_FIXTURE)
         self.assertEqual([(w.name, w.used_pct, w.duration_s, w.burst) for w in windows],
                          [("5h", 12.0, 300 * 60, True), ("168h", 44.0, 10080 * 60, False)])
-        self.assertIn("planType: pro", notes)
-        self.assertIn("credits.balance: 0", notes)
 
     def test_codex_edge_cases_null_windows_and_strict_types(self):
         """Replicata: both windows null (API key login), non-positive windowDurationMins, or falsy
@@ -499,9 +477,8 @@ class CodexQuals(unittest.TestCase):
 class AntigravityQuals(unittest.TestCase):
     def test_parses_gemini_and_claude_gpt_groups(self):
         """Replicata: parse agy usage --json fixture with Gemini Models and Claude and GPT models.
-        Expectata: 4 windows (weekly + 5h for each group), used = 100*(1-remaining), 5h marked burst,
-        group model descriptions in notes."""
-        windows, notes = ud.parse_antigravity(AGY_FIXTURE)
+        Expectata: 4 windows (weekly + 5h for each group), used = 100*(1-remaining), 5h marked burst."""
+        windows, _ = ud.parse_antigravity(AGY_FIXTURE)
         w = {x.name: x for x in windows}
         self.assertEqual(list(w.keys()), [
             "Gemini Models weekly", "Gemini Models 5h",
@@ -515,8 +492,6 @@ class AntigravityQuals(unittest.TestCase):
         self.assertEqual(w["Gemini Models 5h"].duration_s, 5 * 3600)
         self.assertAlmostEqual(w["Claude and GPT models weekly"].used_pct, 30.0)
         self.assertFalse(w["Claude and GPT models weekly"].burst)
-        self.assertTrue(any("Gemini 4 Neon" in n for n in notes))
-        self.assertTrue(any("Claude Opus 5.5" in n for n in notes))
 
     def test_fake_agy_end_to_end(self):
         """Replicata: fake `agy` on PATH. Expectata: Antigravity card succeeds with 4 windows."""
@@ -555,20 +530,15 @@ class CopilotQuals(unittest.TestCase):
     def test_parses_premium_interactions_and_month_duration(self):
         """Replicata: parse live-shaped copilot_internal/user fixture.
         Expectata: premium_interactions window (0.6% used, 31d duration for Dec->Jan 1, not burst),
-        unlimited chat/completions noted, and as_of taken from timestamp_utc."""
-        windows, notes, as_of = ud.parse_copilot(COPILOT_FIXTURE)
+        unlimited chat/completions excluded, and as_of taken from timestamp_utc."""
+        windows, as_of = ud.parse_copilot(COPILOT_FIXTURE)
         self.assertEqual(len(windows), 1)
         w = windows[0]
         self.assertEqual(w.name, "premium_interactions")
         self.assertAlmostEqual(w.used_pct, 0.6)
         self.assertEqual(w.duration_s, ud.month_duration_s(COPILOT_RESET))
         self.assertFalse(w.burst)
-        self.assertIn("1,500", w.detail)
-        self.assertIn("1,492", w.detail)
-        self.assertNotIn("8 / 1,500", w.detail)
         self.assertEqual(as_of, NOW)
-        self.assertTrue(any("copilot_plan: individual" in n for n in notes))
-        self.assertTrue(any("chat" in n and "completions" in n for n in notes))
 
     def test_month_duration_utc_dst_and_leap_year(self):
         """Replicata: month_duration_s across leap Feb, non-leap Feb, DST ZoneInfo, non-UTC offset
@@ -710,11 +680,11 @@ class OutputQuals(unittest.TestCase):
                 {"limit_index": 0, "used_percent_of_weekly": fable / 2, "allowance_percent_of_weekly": 50},
             ],
         }
-        windows, notes = ud.parse_claude(payload)
-        claude = ud.Card("Claude plan", "src", "unofficial", windows, notes, None, NOW)
-        codex = ud.Card("OpenAI Codex", "src", "official", [
+        windows, _ = ud.parse_claude(payload)
+        claude = ud.Card("Claude plan", windows, NOW)
+        codex = ud.Card("OpenAI Codex", [
             ud.Window("168h", 6, NOW + dt.timedelta(hours=84), duration_s=7 * 86400),
-        ], [], None, NOW)
+        ], NOW)
         page = ud.html_page([claude, codex], at=NOW)
         self.assertEqual(by_name(claude)["seven_day"].used_pct, total)
         return self.rows(page)
@@ -724,6 +694,34 @@ class OutputQuals(unittest.TestCase):
         body = page[page.index("<body>"):page.index("<footer")]
         return {re.search(r'</span>([^<]+)</span>', row)[1]: row
                 for row in re.split(r'<div class="row(?=[ "])', body)[1:]}
+
+    def test_source_precision_at_the_same_usage(self):
+        """Replicata: Codex, Gemini and Copilot each land on 49 percent.
+        Expectata: the three labels reflect whole points, hundredths and tenths respectively.
+        Resultata if red: one format invents precision or discards it on whole values."""
+        cards = [
+            ud.Card(service, [ud.Window(name, 49.0, None)], NOW)
+            for service, name in [("OpenAI Codex", "168h"), ("Antigravity", "Gemini Models weekly"),
+                                  ("GitHub Copilot", "premium_interactions")]
+        ]
+        rows = self.rows(ud.html_page(cards, at=NOW))
+        self.assertIn(">49%<", rows["Codex"])
+        self.assertIn(">49.00%<", rows["Gemini"])
+        self.assertIn(">49.0%<", rows["Copilot"])
+
+    def test_fractional_usage_and_near_exhaustion(self):
+        """Replicata: Gemini has about 31.5931% left and the other pool has 0.004% left.
+        Expectata: the fills match the labels and neither pool looks exhausted.
+        Resultata if red: a lost hundredth or a false full bar."""
+        groups = AGY_FIXTURE["command"]["data"]["groups"]
+        data = {"groups": [dict(g, buckets=[dict(g["buckets"][0], remaining_fraction=rem)])
+                           for g, rem in zip(groups, (0.3159310519695282, 0.00004), strict=True)]}
+        windows, _ = ud.parse_antigravity({"status": "SUCCESS", "command": {"data": data}})
+        rows = self.rows(ud.html_page([ud.Card("Antigravity", windows, NOW)], at=NOW))
+        for label, pct in [("Gemini", "68.41%"), ("Antigravity Opus/GPT", "99.99%")]:
+            self.assertIn(f">{pct}<", rows[label])
+            self.assertIn(f'class="fill" style="width:{pct}"', rows[label])
+            self.assertNotIn("is-exhausted", rows[label])
 
     def test_claude_separate_budgets_and_order(self):
         """Replicata: 9 weekly points spent, including 8 on Fable. Codex is at 6%.
@@ -753,12 +751,67 @@ class OutputQuals(unittest.TestCase):
         """Replicata: Claude supplies just the shared weekly total.
         Expectata: the entire 10% is shown as one pool, distinct from either half.
         Resultata if red: all usage is attributed to non-Fable models."""
-        windows, notes = ud.parse_claude({"seven_day": {"utilization": 10, "resets_at": iso(84)}, "limits": None})
-        card = ud.Card("Claude plan", "src", "unofficial", windows, notes, None, NOW)
+        windows, _ = ud.parse_claude({"seven_day": {"utilization": 10, "resets_at": iso(84)}, "limits": None})
+        card = ud.Card("Claude plan", windows, NOW)
         [(label, row)] = self.rows(ud.html_page([card], at=NOW)).items()
         self.assertNotIn(label, self.claude_rows(10, 16))
         self.assertIn(">10%<", row)
         self.assertNotIn("50%", "".join(re.findall(r'title="([^"]+)"', row)))
+        self.assertNotIn('class="fable-limit"', row)
+
+    def test_fable_warning_before_any_loss(self):
+        """Replicata: halfway through a week, non-Fable has used 80% and Fable 30%.
+        Expectata: only the 30 points ahead of pace are striped. The boundary is 21 hours away.
+        Resultata if red: risk looks like a loss, or the forecast uses combined usage."""
+        rows = self.claude_rows(55, 30)
+        pink = rows[NON_FABLE]
+        self.assertIn('class="ahead" style="left:50.0%;width:30.0%"', pink)
+        limit = re.search(r'class="fable-limit" title="([^"]+)"', pink)
+        self.assertIsNotNone(limit)
+        self.assertIn(ud.local(NOW + dt.timedelta(hours=21)), limit[1])
+        self.assertIn('--lost:0.0%', rows["Claude Fable"])
+        for other in ("Claude Fable", "Codex"):
+            self.assertNotIn('class="fable-limit"', rows[other])
+            self.assertNotIn('class="ahead"', rows[other])
+
+    def test_fable_boundary_without_a_future_crossing(self):
+        """Replicata: non-Fable is behind, on pace, at the limit, over it, or Fable is spent.
+        Expectata: the boundary remains, with no projected time. Only spendable Fable is at risk.
+        Resultata if red: a made-up crossing time or an alarm for quota already used."""
+        for other, fable in [(0, 20), (40, 20), (50, 20), (100, 20), (120, 20), (80, 100)]:
+            with self.subTest(other=other, fable=fable):
+                pink = self.claude_rows((other + fable) / 2, fable)[NON_FABLE]
+                limit = re.search(r'class="fable-limit" title="([^"]+)"', pink)
+                self.assertIsNotNone(limit)
+                self.assertNotRegex(limit[1], r'\d+:\d\d')
+                if other <= 50 or fable == 100:
+                    self.assertNotIn('class="ahead"', pink)
+
+    def test_fable_projection_uses_the_observed_week(self):
+        """Replicata: redraw a cached reading 6h later. At fetch 24h of a 96h window had passed.
+        Expectata: at 50% usage the boundary is 48h from the start, independent of redraws.
+        Resultata if red: the warning drifts with another row's refresh or assumes a seven-day week."""
+        reset = NOW + dt.timedelta(hours=72)
+        windows = [ud.Window("seven_day", 35, reset, duration_s=96 * 3600),
+                   ud.Window("Fable weekly", 20, reset, duration_s=96 * 3600)]
+        card = ud.Card("Claude plan", windows, NOW)
+        pink = self.rows(ud.html_page([card], at=NOW + dt.timedelta(hours=6)))[NON_FABLE]
+        self.assertIn('class="ahead" style="left:25.0%;width:25.0%"', pink)
+        self.assertIn(ud.local(NOW + dt.timedelta(hours=24)), pink)
+
+    def test_non_fable_exactly_on_pace(self):
+        """Replicata: 10% non-Fable usage exactly one tenth of the way into the week.
+        Expectata: reaching the limit at reset incurs no risk.
+        Resultata if red: subtracting 0.9 from 1 puts the tick just below 10% and triggers a warning."""
+        reset = NOW + dt.timedelta(days=6.3)
+        for total, fable in [(20, 30), (20.1, 30.2)]:
+            with self.subTest(total=total):
+                windows = [ud.Window("seven_day", total, reset, duration_s=7 * 86400),
+                           ud.Window("Fable weekly", fable, reset, duration_s=7 * 86400)]
+                card = ud.Card("Claude plan", windows, NOW)
+                pink = self.rows(ud.html_page([card], at=NOW))[NON_FABLE]
+                self.assertNotIn('class="ahead"', pink)
+                self.assertNotIn(ud.local(reset), re.search(r'class="fable-limit" title="([^"]+)"', pink)[1])
 
     def test_non_fable_at_budget_and_beyond(self):
         """Replicata: Fable has spent 20 points and other models have spent 50, then 60.
@@ -792,27 +845,31 @@ class OutputQuals(unittest.TestCase):
         Resultata if red: subtraction leaves a tiny positive balance and ranks Fable first."""
         rows = self.claude_rows(100, 0.3)
         self.assertIn('is-exhausted', rows["Claude Fable"])
+        self.assertIn('>0.3%<', rows["Claude Fable"])
         self.assertIn('--lost:99.7%', rows["Claude Fable"])
 
     def test_paths_live_in_project_directory(self):
         """Replicata: query html_path and duet_path unpatched.
-        Expectata: both live beside usage_dashboard.py, not under ~/.config/usage-dashboard."""
+        Expectata: both live beside quotidiguts.py, not under ~/.config/usage-dashboard."""
         proj = os.path.dirname(os.path.abspath(ud.__file__))
         self.assertEqual(ud.html_path(), os.path.join(proj, "dashboard.html"))
         self.assertEqual(ud.duet_path(), os.path.join(proj, "duet.json"))
 
-    def test_summary_line_has_every_service_and_its_max(self):
-        """Replicata: build text_report across all 5 services.
-        Expectata: line 1 names all five services, each with its highest used percent."""
-        cards = self.all_cards(duet={"used_usd": 219, "limit_usd": 500, "updated": NOW.isoformat()})
-        line = ud.text_report(cards).splitlines()[0]
-        for c in cards:
-            self.assertIn(c.service, line)
-        self.assertIn("Claude Duet 44%", line)
-        self.assertIn("Claude plan 72%", line)
-        self.assertIn("OpenAI Codex 44%", line)
-        self.assertIn("Antigravity 75%", line)
-        self.assertIn("GitHub Copilot 1%", line)
+    def test_startup_reports_each_failed_service_once(self):
+        """Replicata: start with no Claude credentials and no Duet file.
+        Expectata: one diagnostic per failed service, even when it feeds two bars.
+        Resultata if red: one error masks another or a shared fetch reports twice."""
+        cards = self.all_cards(claude=False)
+        errors = io.StringIO()
+        with mock.patch.object(ud, "write_dashboard", return_value=(cards, NOW)), \
+                mock.patch.object(quotidian, "make_server"), mock.patch("webbrowser.open"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            self.assertEqual(quotidian.main([]), 1)
+        lines = errors.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        for card in cards:
+            if card.error:
+                self.assertTrue(any(card.service in line and card.error in line for line in lines))
 
     def test_priority_includes_long_windows_and_excludes_burst(self):
         """Replicata: compute priority_rows across all 5 services.
@@ -820,19 +877,19 @@ class OutputQuals(unittest.TestCase):
         includes both Claude seven_day and Fable weekly, plus both Antigravity weekly groups;
         puts Duet (no resets_at) in unranked."""
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
-        c_claude = ud.Card("Claude plan", "src", "unofficial", [
+        c_claude = ud.Card("Claude plan", [
             ud.Window("five_hour", 0.0, at + dt.timedelta(hours=1), duration_s=5 * 3600, burst=True),
             ud.Window("seven_day", 10.0, at + dt.timedelta(days=5), duration_s=7 * 86400),  # elapsed 28.6%, gap +18.6%
             ud.Window("Fable weekly", 50.0, at + dt.timedelta(days=5), duration_s=7 * 86400),  # gap -21.4%
-        ], [], None, at)
-        c_agy = ud.Card("Antigravity", "src", "official", [
+        ], at)
+        c_agy = ud.Card("Antigravity", [
             ud.Window("Gemini Models weekly", 95.0, at + dt.timedelta(days=1), duration_s=7 * 86400),  # elapsed 85.7%, gap -9.3%
             ud.Window("Claude and GPT models weekly", 20.0, at + dt.timedelta(days=1), duration_s=7 * 86400),  # gap +65.7%
             ud.Window("Gemini Models 5h", 0.0, at + dt.timedelta(hours=1), duration_s=5 * 3600, burst=True),
-        ], [], None, at)
-        c_duet = ud.Card("Claude Duet", "src", "manual", [
+        ], at)
+        c_duet = ud.Card("Claude Duet", [
             ud.Window("credit", 44.0, None),
-        ], [], None, at)
+        ], at)
         ranked, unranked = ud.priority_rows([c_claude, c_agy, c_duet], at)
         names = [(r.card.service, r.window.name) for r in ranked]
         self.assertCountEqual(names, [
@@ -851,7 +908,7 @@ class OutputQuals(unittest.TestCase):
         Resultata if red: a larger gap in percentage points masks the imminent reset."""
         week = ud.Window("week", 30, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)
         month = ud.Window("month", 90, NOW + dt.timedelta(days=0.3), duration_s=30 * 86400)
-        card = ud.Card("plan", "src", "official", [week, month], [], None, NOW)
+        card = ud.Card("plan", [week, month], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, month.name)
         self.assertAlmostEqual(ud.required_pace(month, NOW)[1], 10)
@@ -862,9 +919,67 @@ class OutputQuals(unittest.TestCase):
         Resultata if red: the week wins only because a weekly percentage point is smaller in time."""
         week = ud.Window("week", 50, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)
         month = ud.Window("month", 40, NOW + dt.timedelta(days=15), duration_s=30 * 86400)
-        card = ud.Card("plan", "src", "official", [week, month], [], None, NOW)
+        card = ud.Card("plan", [week, month], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, month.name)
+
+    def test_assumed_capacity_changes_order_only(self):
+        """Replicata: halfway through a month Copilot has 90% left. Codex is on pace.
+        Expectata: Copilot leads by default. If its whole month buys one Codex week, Codex leads.
+        Resultata if red: the month gets counted twice, or the estimate changes the actual readings."""
+        cards = self.sized_cards()
+        before = self.rows(ud.html_page(cards, at=NOW))
+        self.assertEqual(list(before), ["Copilot", "Codex"])
+        after = self.rows(ud.html_page(cards, at=NOW, sizes={"GitHub Copilot/premium_interactions": 1}))
+        self.assertEqual(list(after), ["Codex", "Copilot"])
+        for name in before:
+            self.assertEqual(re.findall(r'class="(?:fill|now)" style="[^"]+"', before[name]),
+                             re.findall(r'class="(?:fill|now)" style="[^"]+"', after[name]))
+        self.assertIn(">10.0%<", after["Copilot"])
+        self.assertIn("1.80×", after["Copilot"])
+
+    @staticmethod
+    def sized_cards():
+        def card(service, name, pct, days):
+            w = ud.Window(name, pct, NOW + dt.timedelta(days=days / 2), duration_s=days * 86400)
+            return ud.Card(service, [w], NOW)
+        return [card("GitHub Copilot", "premium_interactions", 10, 30),
+                card("OpenAI Codex", "168h", 50, 7)]
+
+    def test_assumptions_start_closed(self):
+        """Replicata: open the dashboard before entering any estimates.
+        Expectata: a closed disclosure below the bars, with the implicit monthly size as a hint.
+        Resultata if red: the form crowds the dashboard or persists a rounded default as an estimate."""
+        page = ud.html_page(self.sized_cards(), at=NOW)
+        footer = page[page.index("<footer"):page.index("<script>")]
+        details = re.search(r'<details([^>]*)>.*?</details>', footer, re.S)
+        self.assertIsNotNone(details)
+        self.assertNotIn("open", details[1])
+        self.assertIn("<summary", details[0])
+        inputs = re.findall(r'<input [^>]+>', details[0])
+        self.assertEqual(len(inputs), 1)
+        self.assertIn('name="GitHub Copilot/premium_interactions"', inputs[0])
+        self.assertIn('value=""', inputs[0])
+        self.assertAlmostEqual(float(re.search(r'placeholder="([^"]+)"', inputs[0])[1]), 30 / 7, places=2)
+
+    def test_zero_estimate_still_beats_exhaustion(self):
+        """Replicata: assign Copilot zero work and use up Codex, which resets sooner.
+        Expectata: Copilot remains the only usable quota.
+        Resultata if red: the reset tiebreak promotes an exhausted model."""
+        cards = self.sized_cards()
+        cards[1].windows[0].used_pct = 100
+        page = ud.html_page(cards, at=NOW, sizes={"GitHub Copilot/premium_interactions": 0})
+        self.assertEqual(next(iter(self.rows(page))), "Copilot")
+
+    def test_size_of_non_fable_does_not_apply_to_a_combined_reading(self):
+        """Replicata: the Fable reading disappears after an estimate was entered for non-Fable.
+        Expectata: the full weekly pool keeps its original pace.
+        Resultata if red: an estimate for half the week is silently applied to the whole week."""
+        weekly = ud.Window("seven_day", 40, NOW + dt.timedelta(days=3.5), duration_s=604800)
+        card = ud.Card("Claude plan", [weekly], NOW)
+        page = ud.html_page([card, self.sized_cards()[1]], at=NOW, sizes={"Claude plan/seven_day": 0.1})
+        self.assertEqual(list(self.rows(page))[-1], "Codex")
+        self.assertNotIn('name="Claude plan/seven_day"', page)
 
     def test_same_pace_prefers_nearer_reset(self):
         """Replicata: a week and a month are both 70% spent and 70% elapsed.
@@ -872,7 +987,7 @@ class OutputQuals(unittest.TestCase):
         Resultata if red: a rounding error in the conversion to days puts the month first."""
         week = ud.Window("week", 70, NOW + dt.timedelta(days=2.1), duration_s=7 * 86400)
         month = ud.Window("month", 70, NOW + dt.timedelta(days=9), duration_s=30 * 86400)
-        card = ud.Card("plan", "src", "official", [month, week], [], None, NOW)
+        card = ud.Card("plan", [month, week], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, week.name)
 
@@ -884,7 +999,7 @@ class OutputQuals(unittest.TestCase):
         old = ud.Window("old", 0, NOW, duration_s=7 * 86400)
         self.assertAlmostEqual(ud.required_pace(fable, NOW)[1], 0.8)
         self.assertIsNone(ud.required_pace(old, NOW))
-        card = ud.Card("plan", "src", "official", [old, fable], [], None, NOW)
+        card = ud.Card("plan", [old, fable], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, fable.name)
 
@@ -903,7 +1018,7 @@ class OutputQuals(unittest.TestCase):
         reset = NOW + dt.timedelta(days=20)
         windows = [ud.Window("month", 15, reset, duration_s=30 * 86400),
                    ud.Window("untimed", 15, None), ud.Window("missing", None, reset, duration_s=30 * 86400)]
-        page = ud.html_page([ud.Card("plan", "src", "official", windows, [], None, NOW)], at=NOW)
+        page = ud.html_page([ud.Card("plan", windows, NOW)], at=NOW)
         ticks = re.findall(r'class="now" style="left:([\d.]+)%"', page)
         self.assertEqual(len(ticks), 1)
         self.assertAlmostEqual(float(ticks[0]), 100 / 3)
@@ -919,7 +1034,7 @@ class OutputQuals(unittest.TestCase):
         for hour in (8, 9):
             reset = dt.datetime(2026, 11, 1, hour, 30, tzinfo=UTC)
             w = ud.Window("168h", 34, reset, duration_s=7 * 86400)
-            c = ud.Card("OpenAI Codex", "src", "official", [w], [], None, reset - dt.timedelta(days=2))
+            c = ud.Card("OpenAI Codex", [w], reset - dt.timedelta(days=2))
             row = self.rows(ud.html_page([c], at=c.as_of))["Codex"]
             countdown = re.search(r'<[^>]+data-resets-at="\d+"[^>]*>', row)[0]
             self.assertIn(f'title="{ud.local(reset)}"', countdown)
@@ -930,11 +1045,28 @@ class OutputQuals(unittest.TestCase):
         Expectata: age is 63 seconds and the solid tick stays at 50%.
         Resultata if red: regenerating HTML makes untouched data look new."""
         w = ud.Window("168h", 17, NOW + dt.timedelta(hours=1), duration_s=7200)
-        c = ud.Card("OpenAI Codex", "src", "official", [w], [], None, NOW)
+        c = ud.Card("OpenAI Codex", [w], NOW)
         row = self.rows(ud.html_page([c], at=NOW + dt.timedelta(seconds=63)))["Codex"]
         self.assertIn(f'data-as-of="{int(NOW.timestamp() * 1000)}"', row)
         self.assertIn(f'>{ud.format_hms(63)}<', row)
         self.assertIn('class="now" style="left:50.0%"', row)
+
+    def test_freshness_belongs_to_the_refresh_control(self):
+        """Replicata: a long manual reading age alongside two Claude rows sharing a refresh.
+        Expectata: each timestamp is inside its own button. Duet remains a separate edit target.
+        Resultata if red: the age looks detached or clicking it does nothing."""
+        old = NOW - dt.timedelta(hours=10, minutes=7, seconds=45)
+        duet = ud.Card("Claude Duet", [
+            ud.Window("credit", 11.3, None, edit_value="56.5/500"),
+        ], old)
+        rows = self.claude_rows(80, 40) | self.rows(ud.html_page([duet], at=NOW))
+        for name, row in rows.items():
+            button = re.search(r'<button [^>]*data-refresh="[^"]+"[^>]*>(.*?)</button>', row, re.S)
+            self.assertIsNotNone(button, name)
+            self.assertIn('data-as-of="', button[1], name)
+            self.assertIn('<svg', button[1], name)
+        self.assertIn(f'title="{ud.local(old)}"', rows["Claude Duet"])
+        self.assertRegex(rows["Claude Duet"], r'<button [^>]*data-duet="56.5/500"[^>]*>11\.30%</button>')
 
     def test_exhausted_window_always_ranks_below_usable_windows(self):
         """Replicata: exhausted windows (7d resetting in 1d, 31d resetting in 2d, plus two PEP 495
@@ -942,11 +1074,11 @@ class OutputQuals(unittest.TestCase):
         Expectata: usable window ranks first, then exhausted windows ordered by true UTC instant."""
         from zoneinfo import ZoneInfo
         at = dt.datetime(2026, 12, 18, 0, 0, tzinfo=UTC)
-        c = ud.Card("Test", "src", "official", [
+        c = ud.Card("Test", [
             ud.Window("exhausted_31d_in_2d", 100.0, at + dt.timedelta(days=2), duration_s=31 * 86400),
             ud.Window("exhausted_7d_in_1d", 100.0, at + dt.timedelta(days=1), duration_s=7 * 86400),
             ud.Window("usable_ahead", 70.0, at + dt.timedelta(days=3, hours=12), duration_s=7 * 86400),
-        ], [], None, at)
+        ], at)
         ranked, _ = ud.priority_rows([c], at)
         self.assertEqual([r.window.name for r in ranked],
                          ["usable_ahead", "exhausted_7d_in_1d", "exhausted_31d_in_2d"])
@@ -955,24 +1087,18 @@ class OutputQuals(unittest.TestCase):
         at_fb = dt.datetime(2026, 10, 31, 12, 0, tzinfo=la)
         r_fold1 = dt.datetime(2026, 11, 1, 1, 30, tzinfo=la, fold=1)
         r_fold0 = dt.datetime(2026, 11, 1, 1, 30, tzinfo=la, fold=0)
-        c_fb = ud.Card("Test", "src", "official", [
+        c_fb = ud.Card("Test", [
             ud.Window("later_pst", 100.0, r_fold1, duration_s=7 * 86400),
             ud.Window("earlier_pdt", 100.0, r_fold0, duration_s=7 * 86400),
-        ], [], None, at_fb)
+        ], at_fb)
         ranked_fb, _ = ud.priority_rows([c_fb], at_fb)
         self.assertEqual([r.window.name for r in ranked_fb], ["earlier_pdt", "later_pst"])
 
-    def test_pace_status_required_pace_and_dst_window_start(self):
-        """Replicata: pace_status and left_pct at 1-decimal rounding edges (1.55% vs 3.54%, 0.05%),
-        required_pace normal & bad duration, and window_start across DST transition. Expectata:
-        exact 1-decimal display consistency, accurate daily burn rate & mult, bad duration asserts,
-        and exact UTC span across DST."""
+    def test_required_pace_and_dst_window_start(self):
+        """Replicata: a normal window, a zero duration, and a window across spring-forward.
+        Expectata: accurate daily burn rate and multiplier, rejection of zero duration,
+        and an exact UTC span across DST."""
         from zoneinfo import ZoneInfo
-        txt, cls = ud.pace_status(1.55, 3.54)
-        self.assertEqual(cls, "gap-pos")
-        self.assertIn("1.9%", txt)  # 3.5 - 1.6 == 1.9; unrounded 3.54 - 1.55 == 1.99 would print 2.0%
-        for u in (0.05, 0.15, 1.55):
-            self.assertAlmostEqual(float(f"{u:.1f}") + float(f"{ud.left_pct(u):.1f}"), 100.0)
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
         w = ud.Window("7d", 30.0, at + dt.timedelta(days=3.5), duration_s=7 * 86400)
         rate, mult = ud.required_pace(w, at)
@@ -988,70 +1114,55 @@ class OutputQuals(unittest.TestCase):
         # Across spring-forward (23 real hours between Mar 13 12:00 PST and Mar 14 12:00 PDT):
         t_pst = dt.datetime(2027, 3, 13, 12, 0, tzinfo=la)
         t_pdt = dt.datetime(2027, 3, 14, 12, 0, tzinfo=la)
-        self.assertEqual(ud.countdown(t_pdt, at=t_pst), ud.L["in"].format(d=0, h=23, m=0))
+        self.assertEqual(ud.format_hms(ud.diff_s(t_pdt, t_pst)), "23h\u20090m\u20090s")
         w_dst = ud.Window("7d", 0.0, t_pdt, duration_s=7 * 86400)
         self.assertAlmostEqual(ud.ideal_pct(w_dst, t_pst), 100.0 * (1.0 - 23.0 / 168.0), places=4)
         rate_dst, _ = ud.required_pace(w_dst, t_pst)
         self.assertAlmostEqual(rate_dst, 100.0 / (23.0 / 24.0), places=4)
-        # Exact 0.0% on-pace is safe (gap-neg).
-        _, cls_zero = ud.pace_status(10.0, 10.0)
-        self.assertEqual(cls_zero, "gap-neg")
 
     def test_format_hms_thin_spaces_and_format_pct(self):
-        """Replicata: format_hms across d/h/m/s/zero/negative values and format_pct/left_pct/pace_status
+        """Replicata: format_hms across d/h/m/s/zero/negative values and format_pct
         across float noise, whole numbers, negative zero, [99.95, 100.0), and >100%.
         Expectata: thin spaces (\\u2009) between units, inner zeros preserved after leading unit,
-        exact clean percentages, and <100% never rounds up to 100% / 0.0% left."""
+        exact clean percentages, and <100% never rounds up to 100%."""
         self.assertEqual(ud.format_hms(6 * 86400 + 7 * 3600 + 8 * 60 + 9), "6d\u20097h\u20098m\u20099s")
         self.assertEqual(ud.format_hms(3605), "1h\u20090m\u20095s")
         self.assertEqual(ud.format_hms(60), "1m\u20090s")
         self.assertEqual(ud.format_hms(10), "10s")
         self.assertEqual(ud.format_hms(0), "0s")
         self.assertEqual(ud.format_hms(-5), "0s")
-        self.assertEqual(ud.format_pct(100 - 99.4), "0.6%")
-        self.assertEqual(ud.format_pct(9.0), "9%")
-        self.assertEqual(ud.format_pct(16.0), "16%")
-        self.assertEqual(ud.format_pct(100 * (1 - 0.757)), "24.3%")
-        self.assertEqual(ud.format_pct(99.96), "99.9%")
-        self.assertAlmostEqual(ud.left_pct(99.96), 0.1)
-        p_txt, p_cls = ud.pace_status(99.96, 50.0)
-        self.assertEqual(p_cls, "gap-neg")
-        self.assertIn("49.9%", p_txt)
-        self.assertEqual(ud.format_pct(100.0), "100%")
-        self.assertEqual(ud.format_pct(-0.04), "0%")
-        self.assertEqual(ud.format_pct(125.4), "125.4%")
-        # Non-exhausted 99.96% in HTML & text_report (including summary line 1) must never display 100%,
-        # and negative-zero -0.04% must display 0% (never -0%).
+        self.assertEqual(ud.format_pct(100 - 99.4, "GitHub Copilot"), "0.6%")
+        self.assertEqual(ud.format_pct(9.0, "GitHub Copilot"), "9.0%")
+        self.assertEqual(ud.format_pct(16.0, "Claude Duet"), "16.00%")
+        self.assertEqual(ud.format_pct(48.99, "Antigravity"), "48.99%")
+        self.assertEqual(ud.format_pct(48.999, "Antigravity"), "49.00%")
+        self.assertEqual(ud.format_pct(100 * (1 - 0.757), "Antigravity"), "24.30%")
+        self.assertEqual(ud.format_pct(99.96, "OpenAI Codex"), "99.96%")
+        self.assertEqual(ud.format_pct(100.0, "Antigravity"), "100.00%")
+        self.assertEqual(ud.format_pct(-0.004, "Claude Duet"), "0.00%")
+        self.assertEqual(ud.format_pct(125.4, "Claude plan"), "125.4%")
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
-        c = ud.Card("OpenAI Codex", "codex", "official", [
+        c = ud.Card("OpenAI Codex", [
             ud.Window("168h", 99.96, at + dt.timedelta(days=3.5), duration_s=7 * 86400),
-        ], [], None, at)
-        c_neg0 = ud.Card("Claude Duet", "duet.json", "manual", [
-            ud.Window("credit", -0.04, None),
-        ], [], None, at)
-        self.assertEqual(ud.worst(c), "99%")
-        self.assertEqual(ud.worst(c_neg0), "0%")
-        page = ud.html_page([c], at=at)
+        ], at)
+        c_neg0 = ud.Card("Claude Duet", [
+            ud.Window("credit", -0.004, None),
+        ], at)
+        page = ud.html_page([c, c_neg0], at=at)
         body = page[page.index("<body>"):page.index("<script>")]
         self.assertIn('class="row"', body)
         self.assertNotIn("is-exhausted", body)
-        self.assertIn("width:99.9%", body)
-        self.assertIn(">99.9%<", body)
-        txt = ud.text_report([c, c_neg0], at=at)
-        self.assertIn("OpenAI Codex 99%", txt.splitlines()[0])
-        self.assertIn("Claude Duet 0%", txt.splitlines()[0])
-        self.assertNotIn("-0%", txt)
-        self.assertIn("99.9%", txt)
-        self.assertIn("0.1%", txt)
-        self.assertNotIn("100%", txt)
-        self.assertNotIn("100.0%", txt)
+        self.assertIn("width:99.96%", body)
+        self.assertIn(">99.96%<", body)
+        self.assertIn(">0.00%<", body)
+        self.assertNotRegex(body, r">-0(?:\.0+)?%<")
+        self.assertNotRegex(body, r">100(?:\.0+)?%<")
 
     def test_css_cascade_and_no_cli_args(self):
         """Replicata: inspect CSS cascade order (dark mode + state modifiers + alignment/forced-colors +
-        inline Duet edit), text_report error label, and passing unexpected CLI args.
-        Expectata: CSS rules are sound, text_report uses L['checked'] for error cards, and passing any
-        CLI argument fails loudly with Latin L['no_cli_args']."""
-        c_err = ud.Card("Claude Duet", "duet.json", "manual", [], [], "missing", NOW)
+        inline Duet edit) and pass unexpected CLI args.
+        Expectata: CSS rules are sound and any CLI argument fails loudly with Latin L['no_cli_args']."""
+        c_err = ud.Card("Claude Duet", [], NOW, error="missing")
         page = ud.html_page([c_err], at=NOW)
         self.assertIn('<html lang="en">', page)
         style = page[page.index("<style>"):page.index("</style>")]
@@ -1083,31 +1194,37 @@ class OutputQuals(unittest.TestCase):
         self.assertRegex(fc, r"\.duet-input:focus\s*\{[^}]*outline:\s*2px solid Highlight")
         self.assertRegex(fc, r"\.duet-input:disabled,\s*\.refresh-btn:disabled\s*\{[^}]*opacity:\s*1")
         self.assertRegex(fc, r"\.duet-input\.is-duet-error,\s*\.status\.is-refresh-error\s+\.refresh-btn\s*\{[^}]*border-style:\s*dashed")
-        txt = ud.text_report([c_err], at=NOW)
-        self.assertIn(ud.L["checked"].strip(), txt)
-        self.assertNotIn(ud.L["as_of"].split("{")[0], txt)
         with self.assertRaises(AssertionError) as ctx:
-            ud.main(["--serve"])
+            quotidian.main(["--serve"])
         self.assertIn(ud.L["no_cli_args"], str(ctx.exception))
 
     def test_minimal_ui_models_colors_ordering_and_strict_visible_text(self):
         """Replicata: run write_dashboard() with all five services (including Claude seven_day_breakdown and 5h bursts).
         Expectata: exact 7 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
-        live thin-space countdowns and Fetched age + refresh button + editable Claude Duet button, and ZERO extra visible words."""
+        live thin-space countdowns and Fetched age + refresh button + editable Claude Duet button,
+        closed assumptions section and ZERO extra visible words."""
         class VisibleText(html.parser.HTMLParser):
             def __init__(self):
                 super().__init__()
                 self.in_body = False
+                self.closed_details = False
                 self.skip = 0
                 self.texts = []
             def handle_starttag(self, tag, attrs):
                 if tag == "body":
                     self.in_body = True
+                elif tag == "details":
+                    self.closed_details = "open" not in dict(attrs)
                 elif tag in ("script", "style"):
                     self.skip += 1
             def handle_endtag(self, tag):
                 if tag == "body":
                     self.in_body = False
+                elif tag == "summary" and self.closed_details:
+                    self.skip += 1
+                elif tag == "details" and self.closed_details:
+                    self.skip -= 1
+                    self.closed_details = False
                 elif tag in ("script", "style"):
                     self.skip -= 1
             def handle_data(self, data):
@@ -1159,13 +1276,13 @@ class OutputQuals(unittest.TestCase):
         # Claude Duet percentage renders as an inline-editable button carrying current USED/LIMIT and accessible value.
         self.assertIn('class="pct duet-btn"', body)
         self.assertIn('data-duet="219/500"', body)
-        self.assertIn(f'aria-label="43.8%, {ud.L["duet_aria"]}"', body)
+        self.assertRegex(body, r'<button [^>]*class="pct duet-btn"[^>]*>43\.80%</button>')
         # Fetched timestamp clamps >= NOW.
         m_fetched = re.search(r'data-fetched-at="(\d+)"', body)
         self.assertIsNotNone(m_fetched)
         self.assertGreaterEqual(int(m_fetched.group(1)), int(NOW.timestamp() * 1000))
         self.assertIn('class="refresh-btn"', body)
-        self.assertIn(f'aria-label="{ud.L["refresh_aria"]}"', body)
+        self.assertIn('data-refresh="/refresh"', body.split("<footer", 1)[1])
         self.assertIn("<svg", body)
 
         # Only reading ages can contribute bare durations to the approved visible text.
@@ -1183,10 +1300,15 @@ class OutputQuals(unittest.TestCase):
         vt = VisibleText()
         vt.feed(page)
         self.assertTrue(vt.texts)
+        vt.texts.remove(ud.L["assumptions"])
+        percentages = {NON_FABLE: "44%", "Claude Fable": "72%", "Codex": "44%", "Gemini": "75.00%",
+                       "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%"}
+        for label, pct in percentages.items():
+            self.assertIn(f">{pct}<", rows[label])
+            vt.texts.remove(pct)
         allowed_re = re.compile(
             r"^(?:"
-            r"\d+(?:\.\d+)?%"
-            r"|—"
+            r"—"
             r"|Resets in (?:\d+[dhms]\u2009)*\d+s"
             r"|Fetched (?:\d+[dhms]\u2009)*\d+s ago"
             r")$"
@@ -1205,17 +1327,17 @@ class OutputQuals(unittest.TestCase):
         errored services emit their exact model names with is-error, em-dash, data-error, no fill/now,
         and zero visible error prose."""
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
-        c_agy = ud.Card("Antigravity", "agy", "official", [
+        c_agy = ud.Card("Antigravity", [
             ud.Window("Claude and GPT models weekly", 100.0, at + dt.timedelta(days=5), duration_s=7 * 86400),
             ud.Window("Gemini Models weekly", 125.4, at + dt.timedelta(days=4), duration_s=7 * 86400),
-        ], [], None, at)
-        c_duet = ud.Card("Claude Duet", "duet.json", "manual", [], [], "missing duet file", at)
-        c_claude = ud.Card("Claude plan", "api", "unofficial", [], [], "HTTP 401", at)
+        ], at)
+        c_duet = ud.Card("Claude Duet", [], at, error="missing duet file")
+        c_claude = ud.Card("Claude plan", [], at, error="HTTP 401")
         page = ud.html_page([c_agy, c_duet, c_claude], at=at)
         body = page[page.index("<body>"):page.index("<script>")]
         self.assertEqual(body.count('class="row is-exhausted"'), 2)
-        self.assertIn(">100%<", body)
-        self.assertIn(">125.4%<", body)
+        self.assertIn(">100.00%<", body)
+        self.assertIn(">125.40%<", body)
         self.assertNotIn("width:125.4%", body)
         self.assertIn("width:100.0%", body)
         self.assertEqual(body.count('class="row is-error"'), 3)  # Claude Duet, Claude Fable, Claude non-Fable
@@ -1234,9 +1356,9 @@ class OutputQuals(unittest.TestCase):
         """Replicata: hostile HTML/attribute/script strings in card fields and error.
         Expectata: no raw <script> or attribute injection into HTML or inline JS."""
         xss = '</script><script>alert("x")</script>" onmouseover="x'
-        c = ud.Card(xss, xss, "unofficial", [ud.Window(xss, 50.0, NOW + dt.timedelta(days=2), xss, duration_s=7 * 86400)],
-                    [xss], None, NOW)
-        c_err = ud.Card(xss, xss, "manual", [], [], xss, NOW)
+        w = ud.Window(xss, 50.0, NOW + dt.timedelta(days=2), duration_s=7 * 86400, budget_hint=xss)
+        c = ud.Card(xss, [w], NOW)
+        c_err = ud.Card(xss, [], NOW, error=xss)
         page = ud.html_page([c, c_err], at=NOW)
         self.assertEqual(page.count("<script>"), 1)
         self.assertEqual(page.count("</script>"), 1)
@@ -1262,6 +1384,135 @@ class OutputQuals(unittest.TestCase):
         headers = {k.lower(): v.strip() for line in lines[1:] for k, _, v in [line.partition(":")]}
         return status, headers, body.decode("utf-8", errors="replace")
 
+    def test_save_reloads_the_page_and_readers_without_refetching(self):
+        """Replicata: save two same-size edits within a second, then refresh just Duet.
+        Expectata: the existing handler serves each new rendering with the original fetch time.
+        Resultata if red: stale HTML, stale Python code, a new tab, or unnecessary provider reads."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("webbrowser.open") as opened:
+            script = Path(tmp, "quotidiguts.py")
+            source = Path(ud.__file__).read_text(encoding="utf-8")
+            # Move the exhaustion threshold past a cached 1% reading on the second save.
+            source = source.replace(">= 100.0", ">= VALUE")
+            fixture = """
+def all_cards():
+    raise AssertionError("unexpected full fetch")
+
+def readers():
+    return {"Claude Duet": lambda: Card("Claude Duet", [Window("credit", VALUE, None)], now())}
+
+BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
+"""
+
+            def save(value):
+                script.write_text(source + f"\nVALUE = {value}\n" + fixture, encoding="utf-8")
+                stamp = 1700000000000000000 + value * 1000000
+                os.utime(script, ns=(stamp, stamp))
+
+            save(1)
+            app = SimpleNamespace(**runpy.run_path(str(script)))
+            cards = [app.readers()["Claude Duet"]()]
+            cards, at = app.write_dashboard(cards)
+            handler = quotidian.make_handler(cards, at, app=app)
+            revisions = set()
+            for value in (1, 2, 3):
+                save(value)
+                code, _, page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")
+                self.assertEqual(code, 200)
+                self.assertIn(f"--shade{value}", self.rows(page)["Claude Duet"])
+                self.assertIn(">1.00%<", page)
+                self.assertEqual("is-exhausted" in self.rows(page)["Claude Duet"], value == 1)
+                self.assertIn(f'data-fetched-at="{int(at.timestamp()*1000)}"', page)
+                code, headers, revision = self.send(handler, b"GET /revision HTTP/1.0\r\n\r\n")
+                self.assertEqual(code, 200)
+                self.assertEqual(headers["cache-control"], "no-store")
+                self.assertIn(revision, page)
+                revisions.add(revision)
+            self.assertEqual(len(revisions), 3)
+            self.assertEqual(self.send(handler, b"GET /revision HTTP/1.0\r\nHost: evil.com\r\n\r\n")[0], 403)
+            route = ud.refresh_path("Claude Duet")
+            request = f"POST {route} HTTP/1.0\r\nX-Refresh: 1\r\n\r\n".encode()
+            self.assertEqual(self.send(handler, request)[0], 204)
+            self.assertIn(">3.00%<", self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2])
+
+            # Replicata: a browser opens a connection, then a second tab picks up a save.
+            # Expectata: the first tab's POST uses the new reader and renderer.
+            # Resultata if red: the old page replaces the new one, causing a reload loop.
+            base = ud.http.server.BaseHTTPRequestHandler
+            parse = base.parse_request
+
+            def save_during_request(connection):
+                parsed = parse(connection)
+                if connection.command == "POST":
+                    save(4)
+                    self.assertEqual(self.send(handler, b"GET /revision HTTP/1.0\r\n\r\n")[0], 200)
+                return parsed
+
+            with mock.patch.object(base, "parse_request", save_during_request):
+                self.assertEqual(self.send(handler, request)[0], 204)
+            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+            self.assertIn(">4.00%<", self.rows(page)["Claude Duet"])
+            self.assertIn("--shade4", page)
+            self.assertIn(self.send(handler, b"GET /revision HTTP/1.0\r\n\r\n")[2], page)
+            opened.assert_not_called()
+
+    def test_reload_recovers_after_a_broken_save(self):
+        """Replicata: save an incomplete script, then fix it while the dashboard is open.
+        Expectata: report the error once, keep serving the last page, and load the next save.
+        Resultata if red: a dead server, a reload loop, or a stale page after the fix."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("time.time", return_value=NOW.timestamp()):
+            script = Path(tmp, "quotidiguts.py")
+            source = Path(ud.__file__).read_text(encoding="utf-8")
+            script.write_text(source, encoding="utf-8")
+            app = SimpleNamespace(**runpy.run_path(str(script)))
+            handler = quotidian.make_handler(*app.write_dashboard([]), app=app)
+            get = b"GET / HTTP/1.0\r\n\r\n"
+            before = self.send(handler, get)
+            revision = b"GET /revision HTTP/1.0\r\n\r\n"
+            original = self.send(handler, revision)
+            script.write_text("(", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(self.send(handler, get), before)
+                self.assertIn("SyntaxError", errors.getvalue())
+                once = errors.getvalue()
+                self.assertEqual(self.send(handler, revision), original)
+                self.assertEqual(self.send(handler, get), before)
+                self.assertEqual(errors.getvalue(), once)
+            script.write_text(source + "\nPOLL_S = 123\n", encoding="utf-8")
+            self.assertIn("123000", self.send(handler, get)[2])
+
+    def test_size_edits_persist_without_fetching(self):
+        """Replicata: set an estimate, reload from disk, then clear it between polls.
+        Expectata: only the ranking changes. Reject bad edits and keep the existing refresh deadline.
+        Resultata if red: an edit fetches usage, fabricates a fresh reading, or gets lost on restart."""
+        key = "GitHub Copilot/premium_interactions"
+        with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
+                mock.patch.object(ud, "all_cards") as fetch:
+            cards, at = ud.write_dashboard(self.sized_cards())
+            handler = quotidian.make_handler(cards, at)
+
+            def post(data, headers="X-Refresh: 1\r\n"):
+                body = json.dumps(data).encode()
+                request = f"POST /assumptions HTTP/1.0\r\n{headers}Content-Length: {len(body)}\r\n\r\n"
+                return self.send(handler, request.encode() + body)[0]
+
+            def read():
+                return self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+
+            clock.return_value = NOW + dt.timedelta(seconds=30)
+            self.assertEqual(post({key: 0.25}, ""), 403)
+            self.assertEqual(post({key: 0.25}, "Host: evil.com\r\nX-Refresh: 1\r\n"), 403)
+            self.assertEqual(post({key: 0.25}), 204)
+            self.assertEqual(next(iter(self.rows(read()))), "Codex")
+            self.assertIn(f'data-fetched-at="{int(NOW.timestamp() * 1000)}"', read())
+            for bad in ({key: -1}, {key: True}, {key: "0.5"}, {key: float("inf")}, {"unknown": 1}, []):
+                self.assertEqual(post(bad), 400)
+            ud.write_dashboard(cards, fetched_at=at)
+            self.assertEqual(next(iter(self.rows(read()))), "Codex")
+            self.assertIn('value="0.25"', read())
+            self.assertEqual(post({key: None}), 204)
+            self.assertEqual(next(iter(self.rows(read()))), "Copilot")
+            fetch.assert_not_called()
+
     def test_refresh_one_service_preserves_other_snapshots_and_poll_deadline(self):
         """Replicata: click Gemini just before a full poll, with Claude and Codex cached.
         Expectata: both Antigravity rows change once. The poll is still due on schedule.
@@ -1270,7 +1521,7 @@ class OutputQuals(unittest.TestCase):
 
         def card(service, values, when):
             windows = [ud.Window(name, pct, reset, duration_s=604800) for name, pct in values]
-            return ud.Card(service, "src", "official", windows, [], None, when)
+            return ud.Card(service, windows, when)
 
         later = NOW + dt.timedelta(seconds=ud.POLL_S - 1)
         agy = ["Gemini Models weekly", "Claude and GPT models weekly"]
@@ -1283,7 +1534,7 @@ class OutputQuals(unittest.TestCase):
                 mock.patch.object(ud, "all_cards", return_value=initial) as full, \
                 mock.patch.object(ud, "antigravity_card", return_value=fresh) as read:
             cards, at = ud.write_dashboard(initial)
-            handler = ud.make_handler(cards, at)
+            handler = quotidian.make_handler(cards, at)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             paths = {label: re.search('data-refresh="([^"]+)"', row)[1] for label, row in self.rows(page).items()}
             self.assertEqual(paths["Gemini"], paths["Antigravity Opus/GPT"])
@@ -1303,9 +1554,9 @@ class OutputQuals(unittest.TestCase):
             self.assertIn(f'data-fetched-at="{int(NOW.timestamp() * 1000)}"', page)
             rows = self.rows(page)
             self.assertEqual(next(iter(rows)), "Gemini")
-            for label, pct, stamp in [("Gemini", 0, later), ("Antigravity Opus/GPT", 32, later),
-                                      (NON_FABLE, 2, NOW), ("Claude Fable", 16, NOW), ("Codex", 22, NOW)]:
-                self.assertIn(f'>{pct}%<', rows[label])
+            for label, pct, stamp in [("Gemini", "0.00%", later), ("Antigravity Opus/GPT", "32.00%", later),
+                                      (NON_FABLE, "2%", NOW), ("Claude Fable", "16%", NOW), ("Codex", "22%", NOW)]:
+                self.assertIn(f'>{pct}<', rows[label])
                 self.assertIn(f'data-as-of="{int(stamp.timestamp() * 1000)}"', rows[label])
             clock.return_value = NOW + dt.timedelta(seconds=ud.POLL_S)
             self.assertEqual(self.send(handler, b"POST /poll HTTP/1.0\r\n" + auth)[0], 204)
@@ -1318,7 +1569,7 @@ class OutputQuals(unittest.TestCase):
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "all_cards") as full:
             cards, at = ud.write_dashboard([ud.duet_card()])
-            handler = ud.make_handler(cards, at)
+            handler = quotidian.make_handler(cards, at)
             before = self.rows(self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2])["Claude Duet"]
             self.assertIn("is-error", before)
             path = re.search('data-refresh="([^"]+)"', before)[1]
@@ -1327,7 +1578,7 @@ class OutputQuals(unittest.TestCase):
             code, _, _ = self.send(handler, f"POST {path} HTTP/1.0\r\nX-Refresh: 1\r\n\r\n".encode())
             self.assertEqual(code, 204)
             after = self.rows(self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2])["Claude Duet"]
-            self.assertIn(">7%<", after)
+            self.assertIn(">7.00%<", after)
             self.assertIn(f'>{ud.format_hms(3600)}<', after)
             full.assert_not_called()
 
@@ -1353,14 +1604,14 @@ class OutputQuals(unittest.TestCase):
             pct = 10.0 if calls[0] == 1 else 25.0
             return [
                 ud.duet_card(),
-                ud.Card("OpenAI Codex", "codex", "official", [
+                ud.Card("OpenAI Codex", [
                     ud.Window("168h", pct, at + dt.timedelta(days=5), duration_s=7 * 86400),
-                ], [], None, at),
+                ], at),
             ]
 
         with Home().env(), mock.patch.object(ud, "all_cards", fake_cards):
             ud.write_dashboard()
-            handler_cls = ud.make_handler()
+            handler_cls = quotidian.make_handler()
             code, hdrs, body = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 200)
             self.assertEqual(hdrs.get("cache-control"), "no-store")
@@ -1399,7 +1650,7 @@ class OutputQuals(unittest.TestCase):
             self.assertEqual(calls[0], 3)
             code, _, body = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 200)
-            self.assertIn(">11.3%<", body)
+            self.assertIn(">11.28%<", body)
             self.assertIn('data-duet="56.4/500"', body)
             code, _, _ = send(handler_cls, b"GET /nope HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 404)
@@ -1456,7 +1707,8 @@ class OutputQuals(unittest.TestCase):
     def test_main_zero_cli_args_serves_and_opens_browser(self):
         """Replicata: run main([]) with zero CLI arguments and mocked server/browser.
         Expectata: writes dashboard.html, opens http://127.0.0.1:8765/ in the browser, prints
-        serving URL, closes server on Ctrl-C, and returns 0 when all cards succeed."""
+        one line with the serving URL, closes server on Ctrl-C, and returns 0 when all cards succeed.
+        Resultata if red: a second usage report can disagree with the dashboard."""
         closed = [False]
         opened = []
         class FakeServer:
@@ -1465,29 +1717,31 @@ class OutputQuals(unittest.TestCase):
             def server_close(self):
                 closed[0] = True
 
-        buf = io.StringIO()
+        buf, errors = io.StringIO(), io.StringIO()
         with Home(duet={"used_usd": 1, "limit_usd": 500, "updated": NOW.isoformat()}).env(), \
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(ud, "make_server", return_value=FakeServer()), \
+                mock.patch.object(quotidian, "make_server", return_value=FakeServer()), \
                 mock.patch("webbrowser.open", side_effect=opened.append), \
-                contextlib.redirect_stdout(buf):
-            code = ud.main([])
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errors):
+            code = quotidian.main([])
             wrote_html = os.path.exists(ud.html_path())
-        url = f"http://127.0.0.1:{ud.DEFAULT_PORT}/"
+        url = f"http://127.0.0.1:{quotidian.DEFAULT_PORT}/"
         self.assertEqual(code, 0)
         self.assertTrue(wrote_html)
         self.assertTrue(closed[0])
         self.assertEqual(opened, [url])
         self.assertIn(url, buf.getvalue())
+        self.assertEqual(len(buf.getvalue().splitlines()), 1)
+        self.assertEqual(errors.getvalue(), "")
         # If webbrowser.open raises, server_close must still run (no listening socket leak).
         closed[0] = False
         with Home(duet={"used_usd": 1, "limit_usd": 500, "updated": NOW.isoformat()}).env(), \
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(ud, "make_server", return_value=FakeServer()), \
+                mock.patch.object(quotidian, "make_server", return_value=FakeServer()), \
                 mock.patch("webbrowser.open", side_effect=RuntimeError("no browser")), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError):
-                ud.main([])
+                quotidian.main([])
         self.assertTrue(closed[0])
 
     def test_times_in_pacific(self):
@@ -1497,7 +1751,9 @@ class OutputQuals(unittest.TestCase):
         self.assertIn("Fri Dec 11", ud.local(t))
 
     def test_exit_code_nonzero_when_any_card_errors(self):
-        """Replicata: no Duet file. Expectata: main([]) returns nonzero and writes dashboard.html."""
+        """Replicata: no Duet file. Expectata: main([]) still writes dashboard.html, prints the
+        URL, identifies the failed service and its error on stderr, and returns nonzero.
+        Resultata if red: the only diagnostic disappears with the startup report."""
         class FakeServer:
             def serve_forever(self):
                 raise KeyboardInterrupt
@@ -1505,12 +1761,18 @@ class OutputQuals(unittest.TestCase):
                 pass
         h = Home()
         with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(ud, "make_server", return_value=FakeServer()), \
+                mock.patch.object(quotidian, "make_server", return_value=FakeServer()), \
                 mock.patch("webbrowser.open"):
-            with contextlib.redirect_stdout(io.StringIO()):
-                code = ud.main([])
+            out, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+                code = quotidian.main([])
             self.assertNotEqual(code, 0)
             self.assertTrue(os.path.exists(ud.html_path()))
+            self.assertIn("Claude Duet", errors.getvalue())
+            self.assertIn(ud.L["duet_missing"], errors.getvalue())
+            self.assertEqual(len(errors.getvalue().splitlines()), 1)
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+            self.assertIn(f"http://127.0.0.1:{quotidian.DEFAULT_PORT}/", out.getvalue())
 
     def test_exit_code_zero_when_all_cards_ok(self):
         """Replicata: all five services succeed. Expectata: main([]) returns 0."""
@@ -1521,10 +1783,10 @@ class OutputQuals(unittest.TestCase):
                 pass
         h = Home(duet={"used_usd": 1, "limit_usd": 500, "updated": NOW.isoformat()})
         with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(ud, "make_server", return_value=FakeServer()), \
+                mock.patch.object(quotidian, "make_server", return_value=FakeServer()), \
                 mock.patch("webbrowser.open"):
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(ud.main([]), 0)
+                self.assertEqual(quotidian.main([]), 0)
 
     def test_epoch_rejects_bool(self):
         """Replicata: epoch(True). Expectata: AssertionError, not 1970-01-01T00:00:01Z."""
@@ -1532,12 +1794,16 @@ class OutputQuals(unittest.TestCase):
             ud.epoch(True)
 
     def test_countdown_subsecond_past_is_past(self):
-        """Replicata: reset time 0.5s ago. Expectata: L['past'], not 'post 0d 0h 0m'."""
-        self.assertEqual(ud.countdown(ud.now() - dt.timedelta(milliseconds=500)), ud.L["past"])
+        """Replicata: a reset 0.5s ago. Expectata: the bar shows zero time and has no remaining pace.
+        Resultata if red: the expired window still looks spendable."""
+        w = ud.Window("168h", 10, NOW - dt.timedelta(milliseconds=500), duration_s=7 * 86400)
+        row = self.rows(ud.html_page([ud.Card("OpenAI Codex", [w], NOW)], at=NOW))["Codex"]
+        self.assertIn("0s</span>", row)
+        self.assertIsNone(ud.required_pace(w, NOW))
 
     def test_negative_pct_bar_clamped_to_zero(self):
         """Replicata: window with negative used_pct. Expectata: bar width clamped to 0.0%."""
-        c = ud.Card("Test", "src", "manual", [ud.Window("w", -20.0, None)], [], None, NOW)
+        c = ud.Card("Test", [ud.Window("w", -20.0, None)], NOW)
         page = ud.html_page([c], at=NOW)
         self.assertIn("width:0.0%", page)
         self.assertNotIn("width:-", page)
