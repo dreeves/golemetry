@@ -54,12 +54,12 @@ L = {
     "fable_crossing": "Ex cursu ad ultimam mensuram, 100% circa {when}.",
     # TODO: At this pace the boundary won't be reached before reset.
     "fable_safe": "Hoc cursu ante renovationem ad 100% non pervenies.",
-    # TODO: heading for the assumptions behind the order of the bars.
-    "assumptions": "Assumptiones",
-    # TODO: estimate each full allowance in weeks of Codex work. Clear to restore the default.
-    "size_help": "Quantum operis praebet tota cuiusque quota? Unitas est una hebdomada Codex. Dele numerum ut ad valorem pristinum redeas.",
-    # TODO: save the estimates.
-    "save": "Serva",
+    # Heading for the assumptions behind the order of the bars.
+    "assumptions": "Settings",
+    # Estimate each full allowance in weeks of Codex work. Clear to restore the default.
+    "size_help": "Estimates of relative amounts of total tokens in each quota.",
+    # Save the estimates.
+    "save": "Save",
     # TODO: total Claude usage as a percentage of the shared weekly quota.
     "weekly_total": "Claude · {total:g}% hebdomadis",
     # TODO: the weekly total and the Fable allowance must describe a shared 50/50 budget.

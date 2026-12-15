@@ -16,7 +16,7 @@ The separate browser qual measures percentage placement at two bar widths and ch
 
 `dashboard.html`, `duet.json`, and `assumptions.json` are gitignored so personal usage data and estimates stay local.
 
-Human-specified copy in the HTML dashboard (model names, `"Resets in ..."`, `"Fetched ... ago"`) is preserved verbatim per `AGENTS.md` rule 9. All other user-facing words (CLI text, error messages, hover text) are Latin per `AGENTS.md` rule 10 and live in the dict `L` at the top of `quotidiguts.py`, each with a TODO comment giving the intended English.
+Human-specified copy in the HTML dashboard (model names, `"Resets in ..."`, `"Fetched ... ago"`) is preserved verbatim per `AGENTS.md` rule 9. All other user-facing words (CLI text, error messages, hover text) are Latin per `AGENTS.md` rule 10 and live in the dict `L` at the top of `quotidiguts.py`, each with a TO-DO [without hyphen] comment giving the intended English.
 
 ## One source per service, no fallbacks
 
