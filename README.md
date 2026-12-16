@@ -14,6 +14,9 @@ python3 quotidian.py
 - [TOO] Proper tooltips that work on mobile instead of title text
 
 
+
+[I think the stuff below is sorted now]
+
 How to show Fable vs non-Fable usage:
 [scratch notes so far]
 sanity check: let x be the amount of non-fable usage remaining between now and the orange bracket. let y be the amount of fable usage remaining till fable is maxed out. then x should equal... 2y? ugh, there's a way to make this intuitive and this sure is not it! rethinking:
