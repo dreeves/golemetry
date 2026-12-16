@@ -31,14 +31,16 @@ class DashboardServer(http.server.ThreadingHTTPServer):
 @dataclasses.dataclass
 class Snapshot:
     """Keep the readings and write lock alive across changes to the request handler."""
-    cards: list[guts.Card]
-    fetched_at: dt.datetime | None
+    cards: dict[str, guts.Card]
+    fetched: dict[str, dt.datetime]  # when the server last read each service
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     handler: type = dataclasses.field(init=False)
 
 
 def make_handler(cards=(), fetched_at=None, *, app=guts):
-    snapshot = Snapshot(list(cards), fetched_at)
+    assert fetched_at is not None or not cards, "readings need their fetch time"
+    snapshot = Snapshot({c.service: c for c in cards}, {c.service: fetched_at for c in cards})
+    assert len(snapshot.cards) == len(cards), "one reading per service"
     snapshot.handler = app.request_handler(snapshot)
     checked = app.REVISION
 
@@ -52,7 +54,7 @@ def make_handler(cards=(), fetched_at=None, *, app=guts):
                 # Read the source directly, even for same-size edits within one second.
                 saved = runpy.run_path(app.SOURCE)
                 fresh = saved["request_handler"](snapshot)
-                saved["write_dashboard"](snapshot.cards, fetched_at=snapshot.fetched_at)
+                saved["redraw"](snapshot.cards, snapshot.fetched)
                 snapshot.handler = fresh
             except Exception:
                 traceback.print_exc()

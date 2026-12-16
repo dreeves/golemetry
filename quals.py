@@ -4,21 +4,27 @@
 Each qual's docstring frames it as a bug report: replicata, expectata, resultata-if-red.
 No qual touches the network or a real account: fetch_json is replaced by fixtures,
 and fake `codex`, `agy`, and `gh` programs stand in for the real ones.
+Quals that need the page's own script run it in headless Google Chrome (see browser_dom).
 """
 import contextlib
 import datetime as dt
 import gc
 import html.parser
+import http.server
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -43,14 +49,104 @@ def epoch(hours):
     return int((NOW + dt.timedelta(hours=hours)).timestamp())
 
 
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+
+def chrome_dom(url, *flags):
+    """The DOM headless Chrome dumps for `url`. Every host name but 127.0.0.1 resolves to nothing,
+    so Chrome's background services can't reach the network. Chrome is stopped as soon as the dump
+    is complete: on a busy machine its own shutdown can outlast its watchdog and exit nonzero."""
+    with tempfile.TemporaryDirectory() as tmp, open(Path(tmp, "stderr"), "w+", encoding="utf-8") as err:
+        chrome = subprocess.Popen(
+            [CHROME, "--headless", "--no-first-run", "--disable-background-networking",
+             "--disable-component-update", "--use-mock-keychain",
+             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+             f"--user-data-dir={tmp}/profile", *flags, "--dump-dom", url],
+            stdout=subprocess.PIPE, stderr=err, text=True, start_new_session=True)
+
+        def stop():
+            # Chrome's helper processes share its session, so they go down with it.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(chrome.pid, signal.SIGKILL)
+        timeout = threading.Timer(60, stop)
+        timeout.start()
+        lines = []
+        try:
+            for line in chrome.stdout:
+                lines.append(line)
+                if line.rstrip().endswith("</html>"):
+                    break
+        finally:
+            timeout.cancel()
+            stop()
+            chrome.stdout.close()
+            chrome.wait()
+            err.seek(0)
+            log = err.read()
+    dom = "".join(lines)
+    assert dom.rstrip().endswith("</html>"), f"Chrome dumped no complete DOM: {log[-2000:]}"
+    return dom
+
+
+def freeze_clock(page, now):
+    """The page with Date.now() frozen at `now` before its own script runs."""
+    assert page.count("<script>") == 1, "expected exactly the page's own script"
+    return page.replace("<script>", f"<script>Date.now = () => {int(now.timestamp() * 1000)};</script><script>")
+
+
+def browser_dom(page, now, checks=""):
+    """The page's DOM after its script, then the markup in `checks`, runs in headless Chrome,
+    with Date.now() frozen at `now`."""
+    assert page.count("</body>") == 1, "expected exactly one </body>"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, "page.html")
+        path.write_text(freeze_clock(page, now).replace("</body>", checks + "</body>"), encoding="utf-8")
+        return chrome_dom(path.as_uri())
+
+
+def browser_posts(page, now, seconds):
+    """Paths the page POSTs in `seconds` of headless Chrome's virtual time, served over HTTP
+    (the page disables its buttons under file:) with Date.now() frozen at `now`. Every POST fails."""
+    body = freeze_clock(page, now).encode()
+    posts = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            posts.append(self.path)
+            self.send_error(500)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        chrome_dom(f"http://127.0.0.1:{server.server_port}/", f"--virtual-time-budget={seconds * 1000}")
+    finally:
+        server.shutdown()
+        server.server_close()
+    return posts
+
+
 CLAUDE_FIXTURE = {
-    "five_hour": {"utilization": 31.0, "resets_at": iso(2)},
-    "seven_day": {"utilization": 58.0, "resets_at": iso(70)},
+    "five_hour": {"utilization": 31.0, "utilization_precise": 31.0, "resets_at": iso(2)},
+    "seven_day": {"utilization": 58.0, "utilization_precise": 58.0, "resets_at": iso(70)},
     "seven_day_opus": None,
     "extra_usage": {"is_enabled": False, "monthly_limit": None, "used_credits": None},
     "limits": [
         {"group": "weekly", "percent": 58, "resets_at": iso(70)},
-        {"group": "weekly", "percent": 72, "resets_at": iso(70), "scope": {"model": {"display_name": "Fable"}}},
+        {"group": "weekly", "percent": 72, "percent_precise": 72.0, "resets_at": iso(70),
+         "scope": {"model": {"display_name": "Fable"}}},
     ],
 }
 
@@ -216,8 +312,8 @@ class ClaudeQuals(unittest.TestCase):
         start = NOW - dt.timedelta(hours=48)
         reset = start + dt.timedelta(days=7)
         payload = {
-            "five_hour": {"utilization": 12.0, "resets_at": iso(3)},
-            "seven_day": {"utilization": 9.0, "resets_at": reset.isoformat()},
+            "five_hour": {"utilization": 12.0, "utilization_precise": 12.0, "resets_at": iso(3)},
+            "seven_day": {"utilization": 9.0, "utilization_precise": 9.0, "resets_at": reset.isoformat()},
             "seven_day_breakdown": {
                 "as_of": NOW.isoformat(),
                 "window_started_at": start.isoformat(),
@@ -228,7 +324,7 @@ class ClaudeQuals(unittest.TestCase):
             },
             "limits": [
                 {"group": "weekly", "percent": 9, "resets_at": reset.isoformat(), "scope": None},
-                {"group": "weekly", "percent": 16, "resets_at": reset.isoformat(),
+                {"group": "weekly", "percent": 16, "percent_precise": 16.0, "resets_at": reset.isoformat(),
                  "scope": {"model": {"display_name": "Fable"}}},
             ],
             "weekly_scoped_shares": [
@@ -249,7 +345,26 @@ class ClaudeQuals(unittest.TestCase):
     def test_malformed_utilization_fails_loudly(self):
         """Replicata: utilization is a string. Expectata: AssertionError, not a guessed number."""
         with self.assertRaises(AssertionError):
-            ud.parse_claude({"five_hour": {"utilization": "31", "resets_at": iso(1)}})
+            ud.parse_claude({"five_hour": {"utilization": "31", "utilization_precise": 31.0, "resets_at": iso(1)}})
+
+    def test_precise_percentages_are_required_and_agree_with_whole_ones(self):
+        """Replicata: the weekly window or the Fable limit lacks its precise percentage, or gives it
+        as a fraction (0.374 beside 38).
+        Expectata: the Claude reader fails loudly.
+        Resultata if red: a bar silently falls back to the rounded-up whole number or shows 0.4%."""
+        def payload(week, fable):
+            return {"seven_day": dict(week, resets_at=iso(70)),
+                    "limits": [dict(fable, group="weekly", resets_at=iso(70),
+                                    scope={"model": {"display_name": "Fable"}})]}
+        # The live reading of Dec 16, when the API rounded 37.4 up to 38 and 36.7 up to 37.
+        week, fable = {"utilization": 38, "utilization_precise": 37.4}, {"percent": 37, "percent_precise": 36.7}
+        self.assertEqual([w.used_pct for w in ud.parse_claude(payload(week, fable))[0]], [37.4, 36.7])
+        for error, bad_week, bad_fable in [(KeyError, {"utilization": 38}, fable),
+                                           (KeyError, week, {"percent": 37}),
+                                           (AssertionError, dict(week, utilization_precise=0.374), fable),
+                                           (AssertionError, week, dict(fable, percent_precise=0.367))]:
+            with self.subTest(week=bad_week, fable=bad_fable), self.assertRaises(error):
+                ud.parse_claude(payload(bad_week, bad_fable))
 
     def test_missing_login_is_an_error_card(self):
         """Replicata: no Claude Code credentials. Expectata: the card has an error and no windows."""
@@ -264,11 +379,12 @@ class ClaudeQuals(unittest.TestCase):
         only model-scoped limits are added."""
         payload = {
             "five_hour": None,
-            "seven_day": {"utilization": 5.0, "resets_at": iso(70)},
+            "seven_day": {"utilization": 5.0, "utilization_precise": 5.0, "resets_at": iso(70)},
             "extra_usage": {"is_enabled": True, "monthly_limit": 10000, "used_credits": 2775.0, "utilization": 27.75},
             "limits": [
                 {"group": "weekly", "percent": 5, "resets_at": iso(70), "scope": None},
-                {"group": "weekly", "percent": 9, "resets_at": iso(70), "scope": {"model": {"display_name": "Fable"}}},
+                {"group": "weekly", "percent": 9, "percent_precise": 9.0, "resets_at": iso(70),
+                 "scope": {"model": {"display_name": "Fable"}}},
             ],
         }
         windows, _ = ud.parse_claude(payload)
@@ -303,7 +419,7 @@ class ClaudeQuals(unittest.TestCase):
         ts = iso(10)
         with self.assertRaises(AssertionError):
             ud.parse_claude({
-                "seven_day": {"utilization": 5.0, "resets_at": ts},
+                "seven_day": {"utilization": 5.0, "utilization_precise": 5.0, "resets_at": ts},
                 "seven_day_breakdown": {"window_started_at": ts, "rows": []},
             })
         with self.assertRaises(AssertionError):
@@ -318,7 +434,8 @@ class ClaudeQuals(unittest.TestCase):
 
     def test_limits_null_is_allowed(self):
         """Replicata: Claude payload has limits: null. Expectata: top-level windows still parse."""
-        windows, _ = ud.parse_claude({"seven_day": {"utilization": 5.0, "resets_at": None}, "limits": None})
+        windows, _ = ud.parse_claude({"seven_day": {"utilization": 5.0, "utilization_precise": 5.0, "resets_at": None},
+                                      "limits": None})
         self.assertEqual([(w.name, w.used_pct, w.resets_at) for w in windows], [("seven_day", 5.0, None)])
 
     def test_fable_requires_shared_week_and_half_allowance(self):
@@ -335,7 +452,7 @@ class ClaudeQuals(unittest.TestCase):
     def test_empty_resets_at_fails_loudly(self):
         """Replicata: resets_at is empty string "". Expectata: ValueError, never leaked to renderer."""
         with self.assertRaises(ValueError):
-            ud.parse_claude({"five_hour": {"utilization": 10, "resets_at": ""}})
+            ud.parse_claude({"five_hour": {"utilization": 10, "utilization_precise": 10, "resets_at": ""}})
 
     def test_malformed_limits_and_scope_fail_loudly(self):
         """Replicata: limits is 0 or a limits entry has scope: "". Expectata: fails loudly
@@ -343,7 +460,8 @@ class ClaudeQuals(unittest.TestCase):
         with self.assertRaises(AssertionError):
             ud.parse_claude({"limits": 0})
         with self.assertRaises(TypeError):
-            ud.parse_claude({"limits": [{"group": "weekly", "percent": 5, "resets_at": None, "scope": ""}]})
+            ud.parse_claude({"limits": [{"group": "weekly", "percent": 5, "percent_precise": 5, "resets_at": None,
+                                         "scope": ""}]})
 
     def test_empty_token_fails_loudly(self):
         """Replicata: Claude credentials have accessToken: None. Expectata: error card, no network call."""
@@ -671,13 +789,14 @@ class OutputQuals(unittest.TestCase):
             return ud.all_cards()
 
     def claude_rows(self, total, fable):
-        """Render a weekly snapshot alongside Codex, all with the same pace tick."""
+        """Render a weekly snapshot alongside Codex, all with the same pace tick.
+        As in the live payloads of Dec 16, each whole-number percentage is the precise one rounded up."""
         payload = {
-            "seven_day": {"utilization": total, "resets_at": iso(84)},
-            "limits": [{"group": "weekly", "percent": fable, "resets_at": iso(84),
-                        "scope": {"model": {"display_name": "Fable"}}}],
+            "seven_day": {"utilization": math.ceil(total), "utilization_precise": total, "resets_at": iso(84)},
+            "limits": [{"group": "weekly", "percent": math.ceil(fable), "percent_precise": fable,
+                        "resets_at": iso(84), "scope": {"model": {"display_name": "Fable"}}}],
             "weekly_scoped_shares": [
-                {"limit_index": 0, "used_percent_of_weekly": fable / 2, "allowance_percent_of_weekly": 50},
+                {"limit_index": 0, "used_percent_of_weekly": math.ceil(fable / 2), "allowance_percent_of_weekly": 50},
             ],
         }
         windows, _ = ud.parse_claude(payload)
@@ -694,6 +813,11 @@ class OutputQuals(unittest.TestCase):
         body = page[page.index("<body>"):page.index("<footer")]
         return {re.search(r'</span>([^<]+)</span>', row)[1]: row
                 for row in re.split(r'<div class="row(?=[ "])', body)[1:]}
+
+    @staticmethod
+    def fetched_ms(page):
+        """The page's date, its oldest fetch, in epoch milliseconds."""
+        return int(re.search(r'<main [^>]*data-fetched-at="(\d+)"', page)[1])
 
     def test_source_precision_at_the_same_usage(self):
         """Replicata: Codex, Gemini and Copilot each land on 49 percent.
@@ -730,7 +854,7 @@ class OutputQuals(unittest.TestCase):
         rows = self.claude_rows(9, 16)
         self.assertEqual(list(rows), [NON_FABLE, "Codex", "Claude Fable"])
         for model, pct in [(NON_FABLE, 2), ("Claude Fable", 16)]:
-            self.assertIn(f'>{pct}%<', rows[model])
+            self.assertIn(f'>{pct}.0%<', rows[model])
             self.assertIn(f'class="fill" style="width:{pct}.0%"', rows[model])
             self.assertIn('class="now" style="left:50.0%"', rows[model])
 
@@ -747,28 +871,35 @@ class OutputQuals(unittest.TestCase):
                     amounts = [float(n) for n in re.findall(r'(\d+(?:\.\d+)?)%', title[1])]
                     self.assertCountEqual(amounts, [total, other_share, 50, other_share * 2, fable_share, 50, fable])
 
+    def test_claude_bars_use_the_precise_percentages(self):
+        """Replicata: the live reading of Dec 16: the week at 37.4% and Fable at 36.7%, which the API's
+        whole-number fields round up to 38% and 37%.
+        Expectata: Fable shows 36.7% and non-Fable 2 × 37.4 − 36.7 = 38.1%.
+        Resultata if red: the bars use the rounded-up whole numbers, which put non-Fable at 39%."""
+        rows = self.claude_rows(37.4, 36.7)
+        self.assertIn(">38.1%<", rows[NON_FABLE])
+        self.assertIn(">36.7%<", rows["Claude Fable"])
+
     def test_claude_without_a_fable_reading(self):
         """Replicata: Claude supplies just the shared weekly total.
         Expectata: the entire 10% is shown as one pool, distinct from either half.
         Resultata if red: all usage is attributed to non-Fable models."""
-        windows, _ = ud.parse_claude({"seven_day": {"utilization": 10, "resets_at": iso(84)}, "limits": None})
+        windows, _ = ud.parse_claude({"seven_day": {"utilization": 10, "utilization_precise": 10, "resets_at": iso(84)},
+                                      "limits": None})
         card = ud.Card("Claude plan", windows, NOW)
         [(label, row)] = self.rows(ud.html_page([card], at=NOW)).items()
         self.assertNotIn(label, self.claude_rows(10, 16))
-        self.assertIn(">10%<", row)
+        self.assertIn(">10.0%<", row)
         self.assertNotIn("50%", "".join(re.findall(r'title="([^"]+)"', row)))
         self.assertNotIn('class="fable-limit"', row)
 
     def test_fable_warning_before_any_loss(self):
         """Replicata: halfway through a week, non-Fable has used 80% and Fable 30%.
-        Expectata: only the 30 points ahead of pace are striped. The boundary is 21 hours away.
-        Resultata if red: risk looks like a loss, or the forecast uses combined usage."""
+        Expectata: only the 30 points ahead of pace are striped.
+        Resultata if red: risk looks like a loss, or the stripes use combined usage."""
         rows = self.claude_rows(55, 30)
         pink = rows[NON_FABLE]
         self.assertIn('class="ahead" style="left:50.0%;width:30.0%"', pink)
-        limit = re.search(r'class="fable-limit" title="([^"]+)"', pink)
-        self.assertIsNotNone(limit)
-        self.assertIn(ud.local(NOW + dt.timedelta(hours=21)), limit[1])
         self.assertIn('--lost:0.0%', rows["Claude Fable"])
         for other in ("Claude Fable", "Codex"):
             self.assertNotIn('class="fable-limit"', rows[other])
@@ -787,9 +918,19 @@ class OutputQuals(unittest.TestCase):
                 if other <= 50 or fable == 100:
                     self.assertNotIn('class="ahead"', pink)
 
-    def test_fable_projection_uses_the_observed_week(self):
+    def test_fable_bracket_always_explains_itself(self):
+        """Replicata: non-Fable is behind pace, ahead of it, at its limit, past it, or Fable is spent.
+        Expectata: the bracket's one hover text explains it, the same in every case.
+        Resultata if red: in some states the bracket has no explanation, or a pace readout replaces it."""
+        hint = f' title="{html.escape(ud.L["fable_limit"])}"'
+        for other, fable in [(0, 20), (80, 20), (100, 20), (120, 20), (80, 100)]:
+            with self.subTest(other=other, fable=fable):
+                pink = self.claude_rows((other + fable) / 2, fable)[NON_FABLE]
+                self.assertEqual(re.findall(r'<div class="fable-limit"([^>]*)>', pink), [hint])
+
+    def test_fable_stripes_use_the_observed_week(self):
         """Replicata: redraw a cached reading 6h later. At fetch 24h of a 96h window had passed.
-        Expectata: at 50% usage the boundary is 48h from the start, independent of redraws.
+        Expectata: the stripes start at the 25% pace tick of the fetch, independent of redraws.
         Resultata if red: the warning drifts with another row's refresh or assumes a seven-day week."""
         reset = NOW + dt.timedelta(hours=72)
         windows = [ud.Window("seven_day", 35, reset, duration_s=96 * 3600),
@@ -797,7 +938,6 @@ class OutputQuals(unittest.TestCase):
         card = ud.Card("Claude plan", windows, NOW)
         pink = self.rows(ud.html_page([card], at=NOW + dt.timedelta(hours=6)))[NON_FABLE]
         self.assertIn('class="ahead" style="left:25.0%;width:25.0%"', pink)
-        self.assertIn(ud.local(NOW + dt.timedelta(hours=24)), pink)
 
     def test_non_fable_exactly_on_pace(self):
         """Replicata: 10% non-Fable usage exactly one tenth of the way into the week.
@@ -821,10 +961,10 @@ class OutputQuals(unittest.TestCase):
             with self.subTest(total=total):
                 rows = self.claude_rows(total, 40)
                 pink, orange = rows[NON_FABLE], rows["Claude Fable"]
-                self.assertIn(f'>{other}%<', pink)
+                self.assertIn(f'>{other}.0%<', pink)
                 self.assertIn('is-exhausted', pink)
                 self.assertNotIn('is-exhausted', orange)
-                self.assertIn('>40%<', orange)
+                self.assertIn('>40.0%<', orange)
                 self.assertIn('class="fill" style="width:40.0%"', orange)
                 self.assertIn(f'--lost:{lost}.0%', orange)
 
@@ -836,7 +976,7 @@ class OutputQuals(unittest.TestCase):
         self.assertEqual(next(iter(rows)), "Codex")
         self.assertIn('is-exhausted', rows[NON_FABLE])
         self.assertIn('is-exhausted', rows["Claude Fable"])
-        self.assertIn('>4%<', rows["Claude Fable"])
+        self.assertIn('>4.0%<', rows["Claude Fable"])
         self.assertIn('--lost:96.0%', rows["Claude Fable"])
 
     def test_fractional_fable_at_exhaustion(self):
@@ -1027,19 +1167,18 @@ class OutputQuals(unittest.TestCase):
             w = ud.Window("168h", 34, reset, duration_s=7 * 86400)
             c = ud.Card("OpenAI Codex", [w], reset - dt.timedelta(days=2))
             row = self.rows(ud.html_page([c], at=c.as_of))["Codex"]
-            countdown = re.search(r'<[^>]+data-resets-at="\d+"[^>]*>', row)[0]
+            countdown = re.search(r'<span class="reset"[^>]*>', row)[0]
             self.assertIn(f'title="{ud.local(reset)}"', countdown)
             self.assertIn(reset.astimezone(ud.TZ).tzname(), countdown)
 
     def test_age_and_solid_tick_belong_to_the_reading(self):
         """Replicata: redraw a minute and three seconds after a 2-hour reading at halfway.
-        Expectata: age is 63 seconds and the solid tick stays at 50%.
+        Expectata: the age counts from the reading, not the redraw, and the solid tick stays at 50%.
         Resultata if red: regenerating HTML makes untouched data look new."""
         w = ud.Window("168h", 17, NOW + dt.timedelta(hours=1), duration_s=7200)
         c = ud.Card("OpenAI Codex", [w], NOW)
         row = self.rows(ud.html_page([c], at=NOW + dt.timedelta(seconds=63)))["Codex"]
         self.assertIn(f'data-as-of="{int(NOW.timestamp() * 1000)}"', row)
-        self.assertIn(f'>{ud.format_hms(63)}<', row)
         self.assertIn('class="now" style="left:50.0%"', row)
 
     def test_freshness_belongs_to_the_refresh_control(self):
@@ -1102,22 +1241,14 @@ class OutputQuals(unittest.TestCase):
         # Across spring-forward (23 real hours between Mar 13 12:00 PST and Mar 14 12:00 PDT):
         t_pst = dt.datetime(2027, 3, 13, 12, 0, tzinfo=la)
         t_pdt = dt.datetime(2027, 3, 14, 12, 0, tzinfo=la)
-        self.assertEqual(ud.format_hms(ud.diff_s(t_pdt, t_pst)), "23h\u20090m\u20090s")
+        self.assertEqual(ud.diff_s(t_pdt, t_pst), 23 * 3600)
         w_dst = ud.Window("7d", 0.0, t_pdt, duration_s=7 * 86400)
         self.assertAlmostEqual(ud.ideal_pct(w_dst, t_pst), 100.0 * (1.0 - 23.0 / 168.0), places=4)
         self.assertAlmostEqual(ud.required_pace(w_dst, t_pst), 168.0 / 23.0, places=4)
 
-    def test_format_hms_thin_spaces_and_format_pct(self):
-        """Replicata: format_hms across d/h/m/s/zero/negative values and format_pct
-        across float noise, whole numbers, negative zero, [99.95, 100.0), and >100%.
-        Expectata: thin spaces (\\u2009) between units, inner zeros preserved after leading unit,
-        exact clean percentages, and <100% never rounds up to 100%."""
-        self.assertEqual(ud.format_hms(6 * 86400 + 7 * 3600 + 8 * 60 + 9), "6d\u20097h\u20098m\u20099s")
-        self.assertEqual(ud.format_hms(3605), "1h\u20090m\u20095s")
-        self.assertEqual(ud.format_hms(60), "1m\u20090s")
-        self.assertEqual(ud.format_hms(10), "10s")
-        self.assertEqual(ud.format_hms(0), "0s")
-        self.assertEqual(ud.format_hms(-5), "0s")
+    def test_format_pct(self):
+        """Replicata: format_pct across float noise, whole numbers, negative zero, [99.95, 100.0), and >100%.
+        Expectata: exact clean percentages, and <100% never rounds up to 100%."""
         self.assertEqual(ud.format_pct(100 - 99.4, "GitHub Copilot"), "0.6%")
         self.assertEqual(ud.format_pct(9.0, "GitHub Copilot"), "9.0%")
         self.assertEqual(ud.format_pct(16.0, "Claude Duet"), "16.00%")
@@ -1188,8 +1319,8 @@ class OutputQuals(unittest.TestCase):
     def test_minimal_ui_models_colors_ordering_and_strict_visible_text(self):
         """Replicata: run write_dashboard() with all five services (including Claude seven_day_breakdown and 5h bursts).
         Expectata: exact 7 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
-        live thin-space countdowns and Fetched age + refresh button + editable Claude Duet button,
-        closed assumptions section and ZERO extra visible words."""
+        live thin-space countdowns + refresh button + editable Claude Duet button, reading ages in their
+        usual color right after a fetch, closed assumptions section and ZERO extra visible words."""
         class VisibleText(html.parser.HTMLParser):
             def __init__(self):
                 super().__init__()
@@ -1265,9 +1396,7 @@ class OutputQuals(unittest.TestCase):
         self.assertIn('data-duet="219/500"', body)
         self.assertRegex(body, r'<button [^>]*class="pct duet-btn"[^>]*>43\.80%</button>')
         # Fetched timestamp clamps >= NOW.
-        m_fetched = re.search(r'data-fetched-at="(\d+)"', body)
-        self.assertIsNotNone(m_fetched)
-        self.assertGreaterEqual(int(m_fetched.group(1)), int(NOW.timestamp() * 1000))
+        self.assertGreaterEqual(self.fetched_ms(body), int(NOW.timestamp() * 1000))
         self.assertIn('class="refresh-btn"', body)
         self.assertIn('data-refresh="/refresh"', body.split("<footer", 1)[1])
         self.assertIn("<svg", body)
@@ -1278,17 +1407,21 @@ class OutputQuals(unittest.TestCase):
         for label, row in rows.items():
             self.assertEqual(row.count('data-as-of="'), 1, label)
             self.assertRegex(row, r'<button [^>]*data-refresh="[^"]+"')
-        ages = re.findall(r'<time [^>]*data-as-of="\d+"[^>]*>([^<]+)</time>', body)
+        # The browser writes every duration, so the visible text is read after tick() has run.
+        dom = browser_dom(page, NOW)
+        ages = re.findall(r'<time [^>]*data-as-of="\d+"[^>]*>([^<]+)</time>', dom)
         self.assertEqual(len(ages), len(rows))
         for age in ages:
             self.assertRegex(age, r"^(?:\d+[dhm]\u2009)*\d+s$")
+        self.assertEqual(set(re.findall(r'<time class="([^"]*)" data-as-of=', dom)), {"age"})
 
         # Every single visible text node in <body> must belong exclusively to the approved set.
         vt = VisibleText()
-        vt.feed(page)
+        # Read each phrase whole, including the live duration a <time> holds.
+        vt.feed(re.sub(r"</?time\b[^>]*>", "", dom))
         self.assertTrue(vt.texts)
         vt.texts.remove(ud.L["assumptions"])
-        percentages = {NON_FABLE: "44%", "Claude Fable": "72%", "Codex": "44%", "Gemini": "75.00%",
+        percentages = {NON_FABLE: "44.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
                        "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%"}
         for label, pct in percentages.items():
             self.assertIn(f">{pct}<", rows[label])
@@ -1296,8 +1429,7 @@ class OutputQuals(unittest.TestCase):
         allowed_re = re.compile(
             r"^(?:"
             r"—"
-            r"|Resets in (?:\d+[dhms]\u2009)*\d+s"
-            r"|Fetched (?:\d+[dhms]\u2009)*\d+s ago"
+            r"|(?:\d+[dhms]\u2009)*\d+s till reset"
             r")$"
         )
         for age in ages:
@@ -1384,8 +1516,12 @@ class OutputQuals(unittest.TestCase):
 def all_cards():
     raise AssertionError("unexpected full fetch")
 
+def unexpected_read():
+    raise AssertionError("unexpected full fetch")
+
 def readers():
-    return {"Claude Duet": lambda: Card("Claude Duet", [Window("credit", VALUE, None)], now())}
+    return {"Claude Duet": lambda: Card("Claude Duet", [Window("credit", VALUE, None)], now()),
+            "OpenAI Codex": unexpected_read}
 
 BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 """
@@ -1408,7 +1544,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
                 self.assertIn(f"--shade{value}", self.rows(page)["Claude Duet"])
                 self.assertIn(">1.00%<", page)
                 self.assertEqual("is-exhausted" in self.rows(page)["Claude Duet"], value == 1)
-                self.assertIn(f'data-fetched-at="{int(at.timestamp()*1000)}"', page)
+                self.assertEqual(self.fetched_ms(page), int(at.timestamp() * 1000))
                 code, headers, revision = self.send(handler, b"GET /revision HTTP/1.0\r\n\r\n")
                 self.assertEqual(code, 200)
                 self.assertEqual(headers["cache-control"], "no-store")
@@ -1472,8 +1608,9 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         Expectata: only the ranking changes. Reject bad edits and keep the existing refresh deadline.
         Resultata if red: an edit fetches usage, fabricates a fresh reading, or gets lost on restart."""
         key = "GitHub Copilot/premium_interactions"
+        fetch = mock.Mock()
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
-                mock.patch.object(ud, "all_cards") as fetch:
+                mock.patch.object(ud, "readers", return_value=dict.fromkeys(ud.readers(), fetch)):
             cards, at = ud.write_dashboard(self.sized_cards())
             handler = quotidian.make_handler(cards, at)
 
@@ -1490,10 +1627,10 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             self.assertEqual(post({key: 0.25}, "Host: evil.com\r\nX-Refresh: 1\r\n"), 403)
             self.assertEqual(post({key: 0.25}), 204)
             self.assertEqual(next(iter(self.rows(read()))), "Codex")
-            self.assertIn(f'data-fetched-at="{int(NOW.timestamp() * 1000)}"', read())
+            self.assertEqual(self.fetched_ms(read()), int(NOW.timestamp() * 1000))
             for bad in ({key: -1}, {key: True}, {key: "0.5"}, {key: float("inf")}, {"unknown": 1}, []):
                 self.assertEqual(post(bad), 400)
-            ud.write_dashboard(cards, fetched_at=at)
+            ud.write_dashboard(cards, fetched={c.service: at for c in cards})
             self.assertEqual(next(iter(self.rows(read()))), "Codex")
             self.assertIn('value="0.25"', read())
             self.assertEqual(post({key: None}), 204)
@@ -1516,10 +1653,12 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
                    card("OpenAI Codex", [("168h", 22)], NOW),
                    card("Antigravity", zip(agy, [90, 80]), NOW)]
         fresh = card("Antigravity", zip(agy, [0, 32]), later)
+        # A full poll reads every service once. The click reads only Antigravity.
+        others = {c.service: mock.Mock(return_value=c) for c in initial[:2]}
+        read = mock.Mock(return_value=fresh)
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(ud, "all_cards", return_value=initial) as full, \
-                mock.patch.object(ud, "antigravity_card", return_value=fresh) as read:
+                mock.patch.object(ud, "readers", return_value=others | {"Antigravity": read}):
             cards, at = ud.write_dashboard(initial)
             handler = quotidian.make_handler(cards, at)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
@@ -1536,25 +1675,84 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             read.assert_not_called()
             self.assertEqual(self.send(handler, request + auth)[0], 204)
             read.assert_called_once_with()
-            full.assert_not_called()
+            for other in others.values():
+                other.assert_not_called()
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
-            self.assertIn(f'data-fetched-at="{int(NOW.timestamp() * 1000)}"', page)
+            self.assertEqual(self.fetched_ms(page), int(NOW.timestamp() * 1000))
             rows = self.rows(page)
             self.assertEqual(next(iter(rows)), "Gemini")
             for label, pct, stamp in [("Gemini", "0.00%", later), ("Antigravity Opus/GPT", "32.00%", later),
-                                      (NON_FABLE, "2%", NOW), ("Claude Fable", "16%", NOW), ("Codex", "22%", NOW)]:
+                                      (NON_FABLE, "2.0%", NOW), ("Claude Fable", "16.0%", NOW), ("Codex", "22%", NOW)]:
                 self.assertIn(f'>{pct}<', rows[label])
                 self.assertIn(f'data-as-of="{int(stamp.timestamp() * 1000)}"', rows[label])
             clock.return_value = NOW + dt.timedelta(seconds=ud.POLL_S)
             self.assertEqual(self.send(handler, b"POST /poll HTTP/1.0\r\n" + auth)[0], 204)
-            full.assert_called_once_with()
+            for other in others.values():
+                other.assert_called_once_with()
+            self.assertEqual(read.call_count, 2)
+
+    def test_refreshing_every_row_counts_as_refreshing_all(self):
+        """Replicata: let a full fetch go stale, then click each service's row refresh, one after another.
+        Expectata: the page is dated by the earliest click, as a footer refresh then would have dated it,
+        so the stale color clears and the next poll comes a full interval after that click.
+        Resultata if red: every reading is fresh, but the page still looks stale and polls right away."""
+        reset = NOW + dt.timedelta(days=4)
+        names = {"OpenAI Codex": "168h", "GitHub Copilot": "premium_interactions"}
+
+        def card(service):
+            return ud.Card(service, [ud.Window(names[service], 10, reset, duration_s=604800)], ud.now())
+        reads = {service: mock.Mock(side_effect=lambda s=service: card(s)) for service in names}
+        clicks = [NOW + dt.timedelta(seconds=ud.STALE_S + i) for i in range(len(names))]
+        auth = b"X-Refresh: 1\r\n\r\n"
+        with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
+                mock.patch.object(ud, "readers", return_value=reads):
+            cards, at = ud.write_dashboard([card(service) for service in names])
+            handler = quotidian.make_handler(cards, at)
+            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+            paths = [re.search('data-refresh="([^"]+)"', row)[1] for row in self.rows(page).values()]
+            self.assertEqual(len(set(paths)), len(names))
+            for when, path in zip(clicks, paths):
+                clock.return_value = when
+                self.assertEqual(self.send(handler, f"POST {path} HTTP/1.0\r\n".encode() + auth)[0], 204)
+            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+            self.assertEqual(self.fetched_ms(page), int(clicks[0].timestamp() * 1000))
+            for when, reads_each in [(clicks[0] + dt.timedelta(seconds=ud.POLL_S - 1), 1),
+                                     (clicks[0] + dt.timedelta(seconds=ud.POLL_S), 2)]:
+                clock.return_value = when
+                self.assertEqual(self.send(handler, b"POST /poll HTTP/1.0\r\n" + auth)[0], 204)
+                self.assertEqual([read.call_count for read in reads.values()], [reads_each] * len(names))
+
+    def test_each_age_turns_stale_on_its_own_fetch(self):
+        """Replicata: fetch Codex and Copilot together, then click Codex's row refresh STALE_S later.
+        Expectata: Copilot's age shows the stale color, and Codex's, just refetched, doesn't.
+        Resultata if red: both ages look stale because the oldest fetch colors every row."""
+        reset = NOW + dt.timedelta(days=4)
+        names = {"OpenAI Codex": "168h", "GitHub Copilot": "premium_interactions"}
+
+        def card(service):
+            return ud.Card(service, [ud.Window(names[service], 10, reset, duration_s=604800)], ud.now())
+        click = NOW + dt.timedelta(seconds=ud.STALE_S)
+        with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
+                mock.patch.object(ud, "readers", return_value={s: lambda s=s: card(s) for s in names}):
+            cards, at = ud.write_dashboard([card(service) for service in names])
+            handler = quotidian.make_handler(cards, at)
+            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+            path = re.search('data-refresh="([^"]+)"', self.rows(page)["Codex"])[1]
+            clock.return_value = click
+            self.assertEqual(self.send(handler, f"POST {path} HTTP/1.0\r\nX-Refresh: 1\r\n\r\n".encode())[0], 204)
+            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+        ages = {label: re.search(r'<time class="([^"]*)" data-as-of=', row)[1]
+                for label, row in self.rows(browser_dom(page, click)).items()}
+        self.assertEqual(ages, {"Codex": "age", "Copilot": "age is-stale"})
 
     def test_duet_retry_uses_saved_time(self):
         """Replicata: Duet starts missing. Save an entry and click the row refresh an hour later.
         Expectata: the error clears and the reading is an hour old.
         Resultata if red: a local reread makes an old manual balance look current."""
+        full = mock.Mock()
+        reads = dict.fromkeys(ud.readers(), full) | {"Claude Duet": ud.duet_card}
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
-                mock.patch.object(ud, "all_cards") as full:
+                mock.patch.object(ud, "readers", return_value=reads):
             cards, at = ud.write_dashboard([ud.duet_card()])
             handler = quotidian.make_handler(cards, at)
             before = self.rows(self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2])["Claude Duet"]
@@ -1566,7 +1764,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             self.assertEqual(code, 204)
             after = self.rows(self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2])["Claude Duet"]
             self.assertIn(">7.00%<", after)
-            self.assertIn(f'>{ud.format_hms(3600)}<', after)
+            self.assertIn(f'data-as-of="{int(NOW.timestamp() * 1000)}"', after)
             full.assert_not_called()
 
     def test_serve_get_post_refresh_and_post_duet(self):
@@ -1586,17 +1784,16 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
         calls = [0]
 
-        def fake_cards():
+        def fake_codex():
+            # Every full fetch reads Codex once, so calls[0] counts full fetches.
             calls[0] += 1
             pct = 10.0 if calls[0] == 1 else 25.0
-            return [
-                ud.duet_card(),
-                ud.Card("OpenAI Codex", [
-                    ud.Window("168h", pct, at + dt.timedelta(days=5), duration_s=7 * 86400),
-                ], at),
-            ]
+            return ud.Card("OpenAI Codex", [
+                ud.Window("168h", pct, at + dt.timedelta(days=5), duration_s=7 * 86400),
+            ], at)
 
-        with Home().env(), mock.patch.object(ud, "all_cards", fake_cards):
+        reads = {"Claude Duet": ud.duet_card, "OpenAI Codex": fake_codex}
+        with Home().env(), mock.patch.object(ud, "readers", return_value=reads):
             ud.write_dashboard()
             handler_cls = quotidian.make_handler()
             code, hdrs, body = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
@@ -1781,12 +1978,121 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             ud.epoch(True)
 
     def test_countdown_subsecond_past_is_past(self):
-        """Replicata: a reset 0.5s ago. Expectata: the bar shows zero time and has no remaining pace.
-        Resultata if red: the expired window still looks spendable."""
+        """Replicata: a reset 0.5s ago. Expectata: no remaining pace (test_tick_writes_durations_and_staleness
+        checks that its countdown shows 0s). Resultata if red: the expired window still looks spendable."""
         w = ud.Window("168h", 10, NOW - dt.timedelta(milliseconds=500), duration_s=7 * 86400)
-        row = self.rows(ud.html_page([ud.Card("OpenAI Codex", [w], NOW)], at=NOW))["Codex"]
-        self.assertIn("0s</span>", row)
         self.assertIsNone(ud.required_pace(w, NOW))
+
+    def test_server_leaves_durations_to_tick(self):
+        """Replicata: render a timed bar, then look inside each element whose text tick() rewrites.
+        Expectata: the server leaves each one empty; any words around it sit outside it.
+        Resultata if red: Python formats durations again, which tick() overwrites as the page loads,
+        so edits to that second formatter never reach the screen."""
+        w = ud.Window("168h", 10, NOW + dt.timedelta(days=2), duration_s=7 * 86400)
+        page = ud.html_page([ud.Card("OpenAI Codex", [w], NOW)], at=NOW)
+        # The attributes tick() reads to rewrite an element's text: countdown, reading age.
+        for attr in ("data-resets-at", "data-as-of"):
+            texts = re.findall(rf'<(\w+) [^>]*{attr}="\d+"[^>]*>(.*?)</\1>', page)
+            self.assertTrue(texts, attr)
+            for _, text in texts:
+                self.assertEqual(text, "", attr)
+
+    def test_tick_writes_durations_and_staleness(self):
+        """Replicata: freeze the browser clock the day before spring-forward, then load a page whose
+        countdowns and reading age sit at known offsets, including resets just past, with the reading
+        fetched STALE_S ago.
+        Expectata: after tick(), each <time> shows its exact duration: thin spaces (\\u2009) between units,
+        inner zeros kept after the leading unit, 0s once a reset has passed, 23h across the switch to PDT.
+        Every reading age is marked stale.
+        Resultata if red: a countdown or age on screen is misformatted or off, or stale readings look current."""
+        frozen = dt.datetime(2027, 3, 13, 12, tzinfo=ud.TZ).astimezone(UTC)
+        countdowns = {  # seconds from the frozen clock to each reset: what its countdown shows
+            6 * 86400 + 7 * 3600 + 8 * 60 + 9: "6d\u20097h\u20098m\u20099s",
+            3605: "1h\u20090m\u20095s",
+            60: "1m\u20090s",
+            10: "10s",
+            0: "0s",
+            -0.5: "0s",
+            -5: "0s",
+        }
+        windows = [ud.Window(f"w{i}", 10, frozen + dt.timedelta(seconds=s), duration_s=30 * 86400)
+                   for i, s in enumerate(countdowns)]
+        spring = dt.datetime(2027, 3, 14, 12, tzinfo=ud.TZ)
+        windows.append(ud.Window("spring", 10, spring, duration_s=30 * 86400))
+        reading = frozen - dt.timedelta(seconds=63)
+        fetched = frozen - dt.timedelta(seconds=ud.STALE_S)
+        page = ud.html_page([ud.Card("plan", windows, reading)], at=frozen, fetched={"plan": fetched})
+
+        def ms(t):
+            return int(t.timestamp() * 1000)
+        expected = {("data-resets-at", ms(frozen + dt.timedelta(seconds=s))): text for s, text in countdowns.items()}
+        expected["data-resets-at", ms(spring)] = "23h\u20090m\u20090s"
+        expected["data-as-of", ms(reading)] = "1m\u20093s"
+        dom = browser_dom(page, frozen)
+        shown = {}
+        # The first data attribute holds the time a duration is measured from; data-fetched-at follows it.
+        for attr, stamp, text in re.findall(r'<time [^>]*?(data-[a-z-]+)="(\d+)"[^>]*>([^<]*)</time>', dom):
+            # Every row of the card repeats its age, so repeats must agree.
+            self.assertEqual(shown.setdefault((attr, int(stamp)), text), text)
+        self.assertEqual(shown, expected)
+        self.assertEqual(set(re.findall(r'<time class="([^"]*)" data-as-of=', dom)), {"age is-stale"})
+
+    def test_failed_poll_waits_a_full_interval(self):
+        """Replicata: serve a page whose last fetch is a full interval old, fail every POST,
+        and let ten seconds of browser time pass with the clock frozen.
+        Expectata: exactly one POST /poll: the poll fires at once, and after it fails the next one waits.
+        Resultata if red: the poll never fires, or a failed poll repeats every second."""
+        reset = NOW + dt.timedelta(days=4)
+        card = ud.Card("OpenAI Codex", [ud.Window("168h", 10, reset, duration_s=604800)], NOW)
+        page = ud.html_page([card], at=NOW, fetched={"OpenAI Codex": NOW - dt.timedelta(seconds=ud.POLL_S)})
+        self.assertEqual(browser_posts(page, NOW, 10), ["/poll"])
+
+    def test_pct_labels_hug_the_fill_and_clear_both_ticks(self):
+        """Replicata: render small, ordinary, and untimed percentages at desktop and phone widths.
+        Expectata: each number hugs the fill edge on the side with room and clears both ticks.
+        Resultata if red: a number drifts to the track end, straddles the fill, or obscures a tick."""
+        reset = NOW + dt.timedelta(days=3.5)
+        page = ud.html_page([
+            ud.Card("OpenAI Codex", [ud.Window("168h", 23, reset, 604800)], NOW),
+            ud.Card("GitHub Copilot", [ud.Window("premium_interactions", 0.6, reset, 604800)], NOW),
+            ud.Card("Claude Duet", [ud.Window("credit", 11.3, None)], NOW),
+        ], at=NOW)
+        # The result is added to the page rather than replacing its body: Chrome's --dump-dom
+        # has been seen to hang when a script replaces the body.
+        checks = """
+<script>
+const errors = [];
+const meters = document.querySelectorAll(".row-meter");
+for (const width of [550, 218]) {
+  for (const meter of meters) meter.style.width = width + "px";
+  window.dispatchEvent(new Event("resize"));
+  for (const meter of meters) {
+    const fill = meter.querySelector(".fill").getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(meter.querySelector(".pct"));
+    const text = range.getBoundingClientRect();
+    const gap = fill.width >= text.width + 12 ? fill.right - text.right : text.left - fill.right;
+    if (gap < 3 || gap > 9) errors.push([width, range.toString(), gap]);
+  }
+}
+const timed = document.querySelector(".now").closest(".row-meter");
+timed.querySelector(".fill").style.width = "54%";
+timed.querySelector(".now").style.left = "45%";
+window.dispatchEvent(new Event("resize"));
+const label = timed.querySelector(".pct").getBoundingClientRect();
+for (const tick of timed.querySelectorAll(".now, .ghost")) {
+  const mark = tick.getBoundingClientRect();
+  if (label.right > mark.left + 2 && label.left < mark.right - 2) errors.push(tick.className);
+}
+const result = document.createElement("output");
+result.id = "bars";
+result.textContent = JSON.stringify([meters.length, errors]);
+document.body.append(result);
+</script>
+"""
+        dom = browser_dom(page, NOW, checks)
+        result = json.loads(html.unescape(re.search(r'<output id="bars">(.*?)</output>', dom, re.S)[1]))
+        self.assertEqual(result, [3, []])
 
     def test_negative_pct_bar_clamped_to_zero(self):
         """Replicata: window with negative used_pct. Expectata: bar width clamped to 0.0%."""
