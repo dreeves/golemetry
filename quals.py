@@ -214,7 +214,7 @@ CODEX_METU_FIXTURE = {
 
 def codex_reply(service, limits):
     """The app-server's answer to the rate-limits question for the login the dashboard shows as `service`:
-    `limits` plus the id of the account they belong to, which every real answer carries."""
+    `limits` plus the id of the account they belong to, which each real answer on Dec 16 carried."""
     return {"result": dict(limits, accountId=ud.CODEX_LOGINS[service].account)}
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Usage dashboard for Claude Duet, Claude plan, Claude METU, OpenAI Codex, Antigravity, and GitHub Copilot.
+"""Usage dashboard for Claude Duet, Claude plan, Claude METU, OpenAI Codex, Codex METU, Antigravity, and GitHub Copilot.
 
-    python3 quotidian.py   # fetch all six, open http://127.0.0.1:8765/, serve refresh/Duet edits
+    python3 quotidian.py   # fetch all seven, open http://127.0.0.1:8765/, serve refresh/Duet edits
     python3 -W error quals.py    # run the quals
 
 Standard library only, Python 3.11+. Zero command-line parameters. Reads each CLI's existing login;

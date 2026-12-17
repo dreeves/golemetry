@@ -115,7 +115,7 @@ CLAUDE_LOGINS = {
 class CodexLogin:
     """One Codex login the dashboard reads."""
     home: str  # The CODEX_HOME it was made with, relative to HOME.
-    account: str  # Id of the ChatGPT account whose quota its bar shows. Every rate-limits reply names its account.
+    account: str  # Id of the ChatGPT account whose quota its bar shows, as the rate-limits reply's accountId.
 
 
 # Each Codex login the dashboard reads, by service. Both are the dashboard's own, apart from the login in
@@ -531,9 +531,10 @@ def codex_rate_limits(login):
         send({"method": "initialized"})
         send({"id": 1, "method": "account/rateLimits/read"})
         r = reply(1)
-        # Signing in again can put another account's login in a folder, and each reply names its own account.
+        # Signing in again can put another account's login in a folder. The reply names the account it describes.
         found = r["accountId"]
-        assert found == login.account, L["codex_wrong_account"].format(folder=folder, found=found, expected=login.account)
+        assert found == login.account, L["codex_wrong_account"].format(
+            folder=folder, found=found, expected=login.account)
         return r
     except queue.Empty:
         raise TimeoutError(L["codex_timeout"].format(s=CODEX_TIMEOUT_S)) from None

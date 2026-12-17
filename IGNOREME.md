@@ -3,11 +3,11 @@
 
 # Usage dashboard
 
-Shows where you stand on six limits: Claude Duet credit, your Claude plan and your METU Atlas Group seat (each non-Fable and Fable), OpenAI Codex, Antigravity (both Gemini models and Claude/GPT models), and GitHub Copilot. Fetches all six, writes `dashboard.html` in the project directory, opens `http://127.0.0.1:8765/`, and stays running so the refresh button and inline `Claude Duet` entry work with zero command-line parameters.
+Shows where you stand on seven limits: Claude Duet credit, your Claude plan and your METU Atlas Group seat (each non-Fable and Fable), Codex on your own ChatGPT plan and on your METU ATLAS Workspace seat, Antigravity (both Gemini models and Claude/GPT models), and GitHub Copilot. Fetches all seven, writes `dashboard.html` in the project directory, opens `http://127.0.0.1:8765/`, and stays running so the refresh button and inline `Claude Duet` entry work with zero command-line parameters.
 
-Python 3.11+, standard library only. Embeds no secrets. Each CLI's login is read on your machine and sent only to that CLI's own server. The two Claude logins are the dashboard's own, made and refreshed by Claude Code.
+Python 3.11+, standard library only. Embeds no secrets. Each CLI's login is read on your machine and sent only to that CLI's own server. The two Claude logins are the dashboard's own, made and refreshed by Claude Code. The two Codex logins are the dashboard's own too, made and refreshed by Codex.
 
-    python3 quotidian.py   # fetch all six, open http://127.0.0.1:8765/, serve refresh/Duet edits
+    python3 quotidian.py   # fetch all seven, open http://127.0.0.1:8765/, serve refresh/Duet edits
     python3 -W error quals.py    # no network, no real accounts; needs Google Chrome in /Applications
 
 The browser quals in `quals.py` run the page's own script in headless Chrome with sample readings, a frozen clock and a temporary profile. They check the live durations, the stale color, the five-minute poll, and percentage placement at two bar widths, including collisions with the ticks.
@@ -23,11 +23,23 @@ Human-specified copy in the HTML dashboard (model names and the words around the
 | Claude Duet | `duet.json` in this directory (click the `Claude Duet` `%` / `—` in the browser and type `USED/LIMIT`, e.g. `56.40/500`) | manual | Only the number you typed, dated when you typed it. No OAuth API exposes Duet credit. |
 | Claude plan | `GET https://api.anthropic.com/api/oauth/usage` with the dashboard's own Claude Code login for the personal organization, made with `CLAUDE_CONFIG_DIR=/Users/dreeves/.claude-personal` (macOS Keychain item `Claude Code-credentials-b3dbe950`: the suffix is the first 8 hex digits of the SHA-256 of that exact path, so a trailing slash names a different, empty login; elsewhere `~/.claude-personal/.credentials.json`) | unofficial | HTML ranks non-Fable and Fable against half of the shared week each. This endpoint is undocumented and can change without notice. |
 | Claude METU | The same endpoint with the dashboard's own login for the METU Atlas Group, made with `CLAUDE_CONFIG_DIR=/Users/dreeves/.claude-metu` (Keychain item `Claude Code-credentials-00d451fd`; elsewhere `~/.claude-metu/.credentials.json`) | unofficial | The same two halves as Claude plan, for the METU Atlas Group's Team plan. |
-| OpenAI Codex | `codex app-server`, JSON-RPC `account/rateLimits/read` | official | `168h` (`Codex`). Codex refreshes its own login. |
+| OpenAI Codex | `codex app-server`, JSON-RPC `account/rateLimits/read`, started with `CODEX_HOME=~/.codex-personal`: the dashboard's own Codex login for the personal ChatGPT account | official | `168h` (`Codex`). Codex refreshes its own login. |
+| Codex METU | The same, started with `CODEX_HOME=~/.codex-metu`: the dashboard's own Codex login for the METU ATLAS Workspace | official | `168h` (`METU Codex`). |
 | Antigravity | `agy usage --json` (`PATH` or `~/.gemini/bin`) | official | Weekly `Gemini Models` (`Gemini`) and `Claude and GPT models` (`Antigravity Opus/GPT`). |
 | GitHub Copilot | `gh api copilot_internal/user` | unofficial | Monthly `premium_interactions` (`Copilot`). Undocumented; can change without notice. |
 
 Neither Claude row reads the login in Claude Code's default folder, `~/.claude`, which `/` → Switch account replaces, so the account VS Code is on never changes a row. Run no Claude Code sessions in the dashboard's two folders. An access token lasts 8 hours. When a stored one has expired, the reader runs `claude -p /usage` with that folder as `CLAUDE_CONFIG_DIR`, which makes Claude Code refresh its own login without a model call (0 turns and 0 tokens on Dec 16), and then reads the new token. `claude` is taken from `PATH`, else from the newest `~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary`. A refresh does not extend the login itself: each needs a new browser sign-in about every four weeks.
+
+Neither Codex row reads the login in Codex's default folder, `~/.codex`, which the Codex CLI, its VS Code extension and the ChatGPT app share, and which signing in from any of them replaces. Each row starts `codex app-server` with its own folder as `CODEX_HOME`. The rate-limits reply names the account it describes (`accountId`, which the protocol marks optional but codex 0.177.3 sent in every reply on Dec 16), and the reader checks it against `CODEX_LOGINS`, so a bar can't show another account's numbers. Run no Codex sessions in the dashboard's two folders.
+
+Codex refreshes each of those logins itself. The rate-limits read goes through Codex's `AuthManager::auth()`, which refreshes a ChatGPT login whose access token has expired or will within 5 minutes, before the read is answered (codex 0.177.3 source). An access token lasts 10 days. On Dec 16 the METU login's token was marked expired: the next dashboard read took 2.3 seconds and left a new token pair in the folder. A refresh replaces the refresh token too, which is why each folder has its own browser sign-in rather than a copy of another folder's login. How long a Codex login lasts before it needs a new sign-in is unknown.
+
+Each of the two folders has a `config.toml`, which is machine setup and not in the repo. It sets `forced_chatgpt_workspace_id`, so `codex login` asks the sign-in page for that account alone (`allowed_workspace_id` in the sign-in URL). It also turns off Codex's `plugins` and `remote_plugin` features. With them on, Codex downloaded plugin bundles into the folders it was started in: 34 MB in the personal folder within minutes of its first reads. Codex ignores settings it doesn't recognize, with a warning. To remake a folder, write its `config.toml` before signing in, with that row's account id from `CODEX_LOGINS`:
+
+    forced_chatgpt_workspace_id = "<account id>"
+    [features]
+    plugins = false
+    remote_plugin = false
 
 At startup, the terminal prints the local URL on stdout and each failed service with its error on stderr. A failed fetch also marks the affected bars with `—` and stores the error in `data-error`. When the server stops, the exit code is 1 if any service failed at startup and 0 otherwise.
 
@@ -51,7 +63,7 @@ The solid tick stays at the time of that reading. The taller, translucent tick a
 
 The default order uses the fraction of spendable quota left divided by the fraction of the window left. For example, with 60% left halfway through a week, you need to use 1.2× the normal pace.
 
-Open **Assumptiones** below the bars to estimate how much work each full allowance buys. One unit is a full week of Codex. Each Claude estimate covers its own half of the shared week. The dashboard ranks estimates by work left divided by days left. For example, if a full Copilot month is worth 0.1 Codex weeks and half remains with ten days left, the target is 0.5% of a Codex week per day.
+Open **Assumptiones** below the bars to estimate how much work each full allowance buys. One unit is a full week of Codex on your own plan. The METU Codex week gets an estimate of its own. Each Claude estimate covers its own half of the shared week. The dashboard ranks estimates by work left divided by days left. For example, if a full Copilot month is worth 0.1 Codex weeks and half remains with ten days left, the target is 0.5% of a Codex week per day.
 
 The gray placeholder is the default size in weeks, about 4.43 for a 31-day month. Clear an estimate and press **Serva** to restore that default. A dot beside **Assumptiones** indicates unsaved changes. Refreshes wait while edits are pending. Saving reorders the cached bars without fetching usage or moving the polling deadline.
 
@@ -70,6 +82,10 @@ The server redraws the cached readings and keeps the original polling deadline. 
 - Claude plan or Claude METU: an error saying the login expired and Claude Code did not refresh it means the login itself ran out, about four weeks after its browser sign-in, or Claude Code could not reach the sign-in server. Run the command the error gives (`CLAUDE_CONFIG_DIR=<that folder> <claude> auth login`), pick that row's organization in the browser, then click `↻`. macOS may ask once for permission to read the Keychain item.
 - `claude auth status` does not refresh an expired token in a folder it has already cached a profile for: given a made-up expired login, Claude Code 2.1.348 made no network connection (Dec 16). `claude -p /usage` does: on Dec 16 it replaced a real login marked expired with a token good for 8 more hours.
 - Claude plan or Claude METU: an error naming two organization UUIDs means that folder's login belongs to another organization than its bars are labeled for: the browser sign-in picked the wrong one. Sign that folder in again, then click `↻`.
+- Codex or METU Codex: an error giving a `CODEX_HOME` folder and the app-server's own words, such as `codex account authentication required to read rate limits`, means that folder's login is missing or has lapsed. Run the command the error ends with (`CODEX_HOME=<that folder> codex login`), then click `↻`. The folder's `config.toml` limits the sign-in to that row's account.
+- Codex or METU Codex: an error naming two account ids means that folder's login belongs to another account than its bar is labeled for. Sign that folder in again, then click `↻`.
+- Codex or METU Codex: an error saying a login folder is missing ends with the commands that make it. Write the folder's `config.toml` (above) before the sign-in.
+- Codex or METU Codex: an error naming `None` as the account means the rate-limits reply stopped naming its account, after a Codex update. Both Codex rows then fail until the reader is changed.
 - Codex: an API-key login has no plan windows, so none will appear.
 - Antigravity: if `agy` is not signed in, run `agy login` and refresh.
 - GitHub Copilot: if `gh` is not signed in, run `gh auth login` and refresh.
@@ -82,7 +98,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned:
 2. `read_claude_login`: macOS reads the Keychain item named for the login's folder, other systems read `.credentials.json` in it. `claude_token` has one branch: for a login whose stored `expiresAt` has passed it runs `claude -p /usage` and rereads the login. Then, refreshed or not, it asserts the login is unexpired and that its `organizationUuid` is the one `CLAUDE_LOGINS` expects. `claude_exe` searches `PATH`, then the VS Code extension's version folders, newest first.
 3. `parse_claude` reads windows with `utilization` and `resets_at`. Each bar uses the tenths in `utilization_precise`, or `percent_precise` for a scoped limit, because the whole-number fields round up (38 for 37.4). A missing precise field, or one more than a point from its whole number, fails loudly. It marks `five_hour` as a burst and uses seven days for `seven_day_*`. A reported start in `seven_day_breakdown` supplies the exact weekly duration. Scoped limits get their own windows. Matching weekly shares must be numeric. For enabled `extra_usage` with spend, limit and utilization, `check_extra_usage` checks those numbers and any currency precision.
 4. `parse_codex` skips null windows and marks windows of up to 360 minutes as bursts. `check_optional_dict` accepts objects or null for `credits` and `rateLimitResetCredits`.
-5. `codex_rate_limits`: skips notifications/server requests until integer reply id arrives, EOF raises `codex_eof`, deadline raises `TimeoutError`.
+5. `codex_rate_limits` has no branch per login. It asserts the login's folder exists and starts the app-server with that folder as `CODEX_HOME`. It skips notifications/server requests until integer reply id arrives, EOF raises `codex_eof`, deadline raises `TimeoutError`. An error reply is quoted beside the folder, and the reply's `accountId` must be the one `CODEX_LOGINS` expects.
 6. `parse_antigravity`: missing `remaining_fraction` stays `None` (rendered as an error row, not hidden); `5h` buckets are marked `burst`.
 7. `parse_copilot` skips unlimited snapshots and uses the latest timestamp among the limited snapshots, or fetch time when none is dated. `month_duration_s` calculates a UTC calendar month only for resets on day 1.
 8. `priority_rows` excludes burst windows and sorts exhausted or elapsed windows below usable ones. `PriorityRow.priority` scales the pace multiple by estimated size divided by window length in weeks. Earlier UTC resets break ties. Windows missing usage, reset time or duration go to `unranked`. `required_pace` returns `None` when exhausted or past reset.
@@ -103,6 +119,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned:
 - Claude `/api/oauth/usage` request and response shape (open-source monitor): https://raw.githubusercontent.com/jens-duttke/usage-monitor-for-claude/main/usage_monitor_for_claude/api.py
 - Claude Code status line `rate_limits` (the official alternative): https://code.claude.com/docs/en/statusline
 - Codex `account/rateLimits/read`: openai/codex `codex-rs/app-server-protocol/src/protocol/v2/account.rs`, `codex-rs/app-server-protocol/src/protocol/common.rs`, `codex-rs/app-server/README.md`; underlying URL `/backend-api/wham/usage` in `codex-rs/backend-client/src/client/rate_limit_resets.rs`
+- Codex refreshing a login during the rate-limits read: openai/codex at tag `rust-v0.177.3`, `codex-rs/login/src/auth/manager.rs` (`proactive_refresh_reason`, `AuthManager::auth`) and `codex-rs/app-server/src/request_processors/account_processor.rs` (`get_account_rate_limits_response`)
 - Antigravity quota: `agy usage --json`
 - GitHub Copilot quota: `gh api copilot_internal/user`
 - Rules followed: https://raw.githubusercontent.com/beeminder/road/master/AGENTS.md
