@@ -190,6 +190,31 @@ CODEX_FIXTURE = {
     "rateLimitResetCredits": {"availableCount": 1},
 }
 
+# The METU seat's limits as its own login's app-server (codex 0.177.3) reported them on Dec 16, trimmed.
+# Both windows were at 0% then; here they are 3% and 7% so that a qual can tell them from nothing.
+CODEX_METU_FIXTURE = {
+    "ordinaryUsageAllowed": True,
+    "rateLimits": {
+        "limitId": "codex",
+        "primary": {"usedPercent": 3, "windowDurationMins": 300, "resetsAt": epoch(4)},
+        "secondary": {"usedPercent": 7, "windowDurationMins": 10080, "resetsAt": epoch(120)},
+        "credits": {"hasCredits": False, "unlimited": False, "balance": None},
+        "individualLimit": None,
+        "spendControlReached": False,
+        "planType": "sci_plus",
+        "rateLimitReachedType": None,
+    },
+    "rateLimitResetCredits": {"availableCount": 0, "credits": []},
+    "rateLimitUpsell": None,
+}
+
+
+def codex_reply(service, limits):
+    """The app-server's answer to the rate-limits question for the login the dashboard shows as `service`:
+    `limits` plus the id of the account they belong to, which every real answer carries."""
+    return {"result": dict(limits, accountId=ud.CODEX_LOGINS[service].account)}
+
+
 AGY_FIXTURE = {
     "status": "SUCCESS",
     "command": {
@@ -243,16 +268,22 @@ COPILOT_FIXTURE = {
     },
 }
 
+# Stands in for `codex app-server`: logs the login folder it ran with (as with the real one, CODEX_HOME
+# or else ~/.codex), then answers the rate-limits question with the reply stored for that folder.
 FAKE_CODEX = r'''#!PYTHON
-import json, sys
+import json, os, sys
 assert sys.argv[1:] == ["app-server"], sys.argv
+folder = os.environ.get("CODEX_HOME", os.path.join(os.environ["HOME"], ".codex"))
+with open(LOG, "a") as f:
+    f.write(json.dumps(folder) + "\n")
+reply = REPLIES[os.path.relpath(folder, os.environ["HOME"])]
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("method") == "initialize":
         print(json.dumps({"id": m["id"], "result": {"userAgent": "fake"}}), flush=True)
     if m.get("method") == "account/rateLimits/read":
         print(json.dumps({"method": "account/rateLimits/updated", "params": {}}), flush=True)
-        print(json.dumps({"id": m["id"], "result": RESULT}), flush=True)
+        print(json.dumps(dict(reply, id=m["id"])), flush=True)
 '''
 
 FAKE_AGY = r'''#!PYTHON
@@ -300,8 +331,10 @@ class Home:
                                                (metu, ".claude-metu", "FAKE-METU", "Claude METU")]:
             if wanted:
                 self.write_login(folder, token, service)
+        # The dashboard's own two Codex logins, made with CODEX_HOME=~/.codex-personal and ~/.codex-metu.
         if codex:
-            self._write_bin("codex", FAKE_CODEX.replace("PYTHON", sys.executable).replace("RESULT", repr(CODEX_FIXTURE)))
+            self.fake_codex({".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE),
+                             ".codex-metu": codex_reply("Codex METU", CODEX_METU_FIXTURE)})
         if agy:
             self._write_bin("agy", FAKE_AGY.replace("PYTHON", sys.executable).replace("RESULT", repr(AGY_FIXTURE)))
         if gh:
@@ -334,6 +367,24 @@ class Home:
         """Each run of a stand-in for Claude Code: [its path, its CLAUDE_CONFIG_DIR]."""
         with open(os.path.join(self.dir, "claude.log")) as f:
             return [[os.path.realpath(exe), folder] for exe, folder in map(json.loads, f)]
+
+    def fake_codex(self, replies):
+        """Put a stand-in for `codex` on PATH and make each login folder in `replies`, which maps a
+        CODEX_HOME (relative to HOME) to the JSON-RPC reply its app-server gives the rate-limits question."""
+        for folder in replies:
+            os.makedirs(os.path.join(self.dir, folder), exist_ok=True)
+        self._write_bin("codex", FAKE_CODEX.replace("PYTHON", sys.executable).replace("REPLIES", repr(replies))
+                        .replace("LOG", repr(os.path.join(self.dir, "codex.log"))))
+
+    def codex_script(self, script):
+        """Put `script` on PATH as `codex`, with the dashboard's personal Codex login folder to run in."""
+        os.makedirs(os.path.join(self.dir, ".codex-personal"))
+        self._write_bin("codex", script)
+
+    def codex_runs(self):
+        """The login folder of each run of the stand-in for `codex`, relative to HOME."""
+        with open(os.path.join(self.dir, "codex.log")) as f:
+            return [os.path.relpath(folder, self.dir) for folder in map(json.loads, f)]
 
     def _write_bin(self, name, content):
         p = os.path.join(self.bin, name)
@@ -702,9 +753,83 @@ class CodexQuals(unittest.TestCase):
     def test_fake_app_server_end_to_end(self):
         """Replicata: a fake `codex app-server` on PATH. Expectata: the card shows its windows and no error."""
         with Home().env():
-            c = ud.codex_card()
+            c = ud.codex_card("OpenAI Codex")
         self.assertIsNone(c.error)
         self.assertEqual(by_name(c)["168h"].used_pct, 44)
+
+    def test_each_codex_login_has_its_own_card(self):
+        """Replicata: HOME holds the logins made with CODEX_HOME=~/.codex-personal and ~/.codex-metu, and
+        `codex app-server` answers from each folder with that account's limits.
+        Expectata: the OpenAI Codex card shows the personal login's week (44%) and the Codex METU card
+        shows METU's (7%).
+        Resultata if red: one account's numbers appear under both names, hiding the other account's quota."""
+        with Home().env():
+            cards = {s: ud.readers()[s]() for s in ("OpenAI Codex", "Codex METU")}
+        self.assertEqual({s: (c.error, by_name(c)["168h"].used_pct) for s, c in cards.items()},
+                         {"OpenAI Codex": (None, 44), "Codex METU": (None, 7)})
+
+    def test_codex_default_folder_is_never_read(self):
+        """Replicata: signing in to METU in the Codex CLI, its VS Code extension or the ChatGPT app puts a
+        METU login in Codex's default folder, ~/.codex. The dashboard's own two folders are as before.
+        Expectata: each card starts `codex` with its own folder as CODEX_HOME, and the personal card still
+        shows the personal week (44%).
+        Resultata if red: the personal bar follows whichever account Codex was last signed in to, the bug
+        reported for Claude on Dec 16."""
+        h = Home(codex=False)
+        h.fake_codex({".codex": codex_reply("Codex METU", CODEX_METU_FIXTURE),
+                      ".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE),
+                      ".codex-metu": codex_reply("Codex METU", CODEX_METU_FIXTURE)})
+        with h.env():
+            own, metu = ud.readers()["OpenAI Codex"](), ud.readers()["Codex METU"]()
+            runs = h.codex_runs()
+        self.assertEqual(runs, [".codex-personal", ".codex-metu"])
+        self.assertEqual([(c.error, by_name(c)["168h"].used_pct) for c in (own, metu)], [(None, 44), (None, 7)])
+
+    def test_codex_login_of_another_account_is_an_error_card(self):
+        """Replicata: the personal folder's login belongs to the METU account (the browser sign-in picked
+        the wrong one), so its app-server answers with METU's limits and METU's account id.
+        Expectata: the OpenAI Codex card is an error with no windows, and the error names the folder to
+        sign in to again. The Codex METU card reads METU's 7%.
+        Resultata if red: METU's numbers appear under the personal bar's label."""
+        h = Home(codex=False)
+        metu = codex_reply("Codex METU", CODEX_METU_FIXTURE)
+        h.fake_codex({".codex-personal": metu, ".codex-metu": metu})
+        with h.env():
+            own, other = ud.readers()["OpenAI Codex"](), ud.readers()["Codex METU"]()
+        self.assertEqual(own.windows, [])
+        self.assertIn(os.path.join(h.dir, ".codex-personal"), own.error)
+        self.assertEqual((other.error, by_name(other)["168h"].used_pct), (None, 7))
+
+    def test_missing_codex_login_folder_is_named_and_spares_the_other(self):
+        """Replicata: ~/.codex-personal holds a login but ~/.codex-metu was never made.
+        Expectata: only the Codex METU card fails, and its error names the missing folder.
+        Resultata if red: one missing login blanks both Codex rows, or the error (codex quitting without
+        a reply) doesn't say which login to make."""
+        h = Home(codex=False)
+        h.fake_codex({".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
+        with h.env():
+            own, metu = ud.readers()["OpenAI Codex"](), ud.readers()["Codex METU"]()
+        self.assertIsNone(own.error)
+        self.assertEqual(metu.windows, [])
+        self.assertIn(os.path.join(h.dir, ".codex-metu"), metu.error)
+
+    def test_signed_out_codex_folder_is_named_with_the_app_servers_words(self):
+        """Replicata: ~/.codex-metu exists but holds no login, so its app-server refuses the rate-limits
+        question the way codex 0.177.3 did on Dec 16: error -32600, "codex account authentication required
+        to read rate limits".
+        Expectata: only the Codex METU card fails. Its error carries the app-server's words and names the
+        folder to sign in to.
+        Resultata if red: the error doesn't say which of the two logins has lapsed."""
+        said = "codex account authentication required to read rate limits"
+        h = Home(codex=False)
+        h.fake_codex({".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE),
+                      ".codex-metu": {"error": {"code": -32600, "message": said}}})
+        with h.env():
+            own, metu = ud.readers()["OpenAI Codex"](), ud.readers()["Codex METU"]()
+        self.assertIsNone(own.error)
+        self.assertEqual(metu.windows, [])
+        self.assertIn(said, metu.error)
+        self.assertIn(os.path.join(h.dir, ".codex-metu"), metu.error)
 
     def test_no_silent_fallback_to_session_logs(self):
         """Replicata: no codex on PATH, but an old session log with rate limits exists.
@@ -716,7 +841,7 @@ class CodexQuals(unittest.TestCase):
             f.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
                 "primary": {"used_percent": 9.0, "window_minutes": 300, "resets_at": epoch(1)}}}}) + "\n")
         with h.env():
-            c = ud.codex_card()
+            c = ud.codex_card("OpenAI Codex")
         self.assertTrue(c.error)
         self.assertEqual(c.windows, [])
 
@@ -724,11 +849,11 @@ class CodexQuals(unittest.TestCase):
         """Replicata: codex exits 1 immediately. Expectata: error card well before CODEX_TIMEOUT_S,
         and no unclosed-pipe ResourceWarning."""
         h = Home(codex=False)
-        h._write_bin("codex", "#!/bin/sh\nexit 1\n")
+        h.codex_script("#!/bin/sh\nexit 1\n")
         with warnings.catch_warnings(record=True) as caught, h.env(), mock.patch.object(ud, "CODEX_TIMEOUT_S", 5):
             warnings.simplefilter("always", ResourceWarning)
             t0 = time.monotonic()
-            c = ud.codex_card()
+            c = ud.codex_card("OpenAI Codex")
             elapsed = time.monotonic() - t0
             gc.collect()
         self.assertIn(ud.L["codex_eof"], c.error)
@@ -748,12 +873,12 @@ class CodexQuals(unittest.TestCase):
             "    if m.get('method') == 'account/rateLimits/read':\n"
             "        print(json.dumps({'id': 1, 'method': 'server/ping', 'params': {}}), flush=True)\n"
             "        print(json.dumps({'id': True, 'result': {'wrong': 1}}), flush=True)\n"
-            f"        print(json.dumps({{'id': 1, 'result': {CODEX_FIXTURE!r}}}), flush=True)\n"
+            f"        print(json.dumps(dict({codex_reply('OpenAI Codex', CODEX_FIXTURE)!r}, id=1)), flush=True)\n"
         )
         h = Home(codex=False)
-        h._write_bin("codex", script)
+        h.codex_script(script)
         with h.env():
-            c = ud.codex_card()
+            c = ud.codex_card("OpenAI Codex")
         self.assertIsNone(c.error)
         self.assertEqual(by_name(c)["168h"].used_pct, 44)
 
@@ -773,12 +898,12 @@ class CodexQuals(unittest.TestCase):
             "        while time.monotonic() < end:\n"
             "            sys.stdout.write(chunk)\n"
             "            sys.stdout.flush()\n"
-            f"        print(json.dumps({{'id': 1, 'result': {CODEX_FIXTURE!r}}}), flush=True)\n"
+            f"        print(json.dumps(dict({codex_reply('OpenAI Codex', CODEX_FIXTURE)!r}, id=1)), flush=True)\n"
         )
         h = Home(codex=False)
-        h._write_bin("codex", script)
+        h.codex_script(script)
         with h.env(), mock.patch.object(ud, "CODEX_TIMEOUT_S", 0.2):
-            c = ud.codex_card()
+            c = ud.codex_card("OpenAI Codex")
         self.assertIsNotNone(c.error)
         self.assertIn("TimeoutError", c.error)
 
@@ -1128,6 +1253,43 @@ class OutputQuals(unittest.TestCase):
                       for s in ("Claude plan", "Claude METU"))
         self.assertEqual(len(metu), 1)
         self.assertFalse(metu.keys() & (split.keys() | plan.keys() | {NON_FABLE, "Claude Fable"}))
+
+    @staticmethod
+    def codex_week(service, used):
+        """One Codex login's week, halfway through."""
+        return ud.Card(service, [ud.Window("168h", used, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)], NOW)
+
+    def test_each_codex_login_gets_its_own_bar(self):
+        """Replicata: the personal Codex week is 44% used and METU's 7%; separately, METU's read fails.
+        Expectata: one bar per login, named apart, each with its own whole-number percentage. The failed
+        read marks a bar of the same name as the successful one.
+        Resultata if red: METU's bar is missing, shares the personal bar's name, or goes by its raw window
+        name (168h), so the two accounts can't be told apart."""
+        page = ud.html_page([self.codex_week("OpenAI Codex", 44), self.codex_week("Codex METU", 7)], at=NOW)
+        own, metu = self.service_rows(page, "OpenAI Codex"), self.service_rows(page, "Codex METU")
+        self.assertEqual(list(own), ["Codex"])
+        [(label, row)] = metu.items()
+        self.assertNotIn(label, {"Codex", "168h"})
+        self.assertIn(">44%<", own["Codex"])
+        self.assertIn(">7%<", row)
+        failed = self.service_rows(ud.html_page([ud.Card("Codex METU", [], NOW, error="HTTP 401")], at=NOW),
+                                   "Codex METU")
+        self.assertEqual(list(failed), [label])
+
+    def test_metu_codex_week_takes_an_estimate_in_personal_codex_weeks(self):
+        """Replicata: both Codex weeks are halfway through, the personal one 50% used and METU's 40%.
+        Expectata: METU, further behind pace, leads, and Settings offers an estimate for its week alone:
+        the personal Codex week is the unit of every estimate. Once METU's week is estimated to buy half
+        a personal week, the personal week leads.
+        Resultata if red: the two accounts' weeks can only be ranked as if they bought the same work."""
+        cards = [self.codex_week("OpenAI Codex", 50), self.codex_week("Codex METU", 40)]
+        before = ud.html_page(cards, at=NOW)
+        [metu] = self.service_rows(before, "Codex METU")
+        self.assertEqual(list(self.rows(before)), [metu, "Codex"])
+        footer = before[before.index("<footer"):before.index("<script>")]
+        self.assertEqual(re.findall(r'<input name="([^"]+)"', footer), ["Codex METU/168h"])
+        after = ud.html_page(cards, at=NOW, sizes={"Codex METU/168h": 0.5})
+        self.assertEqual(list(self.rows(after)), ["Codex", metu])
 
     def test_fable_warning_before_any_loss(self):
         """Replicata: halfway through a week, non-Fable has used 80% and Fable 30%.
@@ -1553,8 +1715,8 @@ class OutputQuals(unittest.TestCase):
         self.assertIn(ud.L["no_cli_args"], str(ctx.exception))
 
     def test_minimal_ui_models_colors_ordering_and_strict_visible_text(self):
-        """Replicata: run write_dashboard() with all six services (including Claude seven_day_breakdown and 5h bursts).
-        Expectata: exact 9 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
+        """Replicata: run write_dashboard() with all seven services (including Claude seven_day_breakdown and 5h bursts).
+        Expectata: exact 10 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
         live thin-space countdowns + refresh button + editable Claude Duet button, reading ages in their
         usual color right after a fetch, closed assumptions section and ZERO extra visible words."""
         class VisibleText(html.parser.HTMLParser):
@@ -1618,9 +1780,10 @@ class OutputQuals(unittest.TestCase):
             "Antigravity Opus/GPT": "--c-purple",
             "Claude Duet": "--c-yellow",
             "Copilot": "--c-teal",
-            # TODO: the METU names await the human's approval (see CLAUDE_LOGINS in quotidiguts.py).
+            # TODO: the METU names await the human's approval (see CLAUDE_LOGINS and CODEX_LOGINS in quotidiguts.py).
             "METU Fable": "--c-orange",
             "METU non-Fable": "--c-pink",
+            "METU Codex": "--c-blue",
         }
         for label, var in expected_models.items():
             self.assertRegex(
@@ -1662,7 +1825,7 @@ class OutputQuals(unittest.TestCase):
         vt.texts.remove(ud.L["assumptions"])
         percentages = {NON_FABLE: "44.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
                        "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%",
-                       "METU non-Fable": "44.0%", "METU Fable": "72.0%"}
+                       "METU non-Fable": "44.0%", "METU Fable": "72.0%", "METU Codex": "7%"}
         for label, pct in percentages.items():
             self.assertIn(f">{pct}<", rows[label])
             vt.texts.remove(pct)

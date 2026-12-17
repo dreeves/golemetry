@@ -12,10 +12,11 @@ python3 quotidian.py
 - [EXT] Need to see extra usage as well.
 - [FIV] Add the five-hour usage quotas as needed but mostly i don't care about them. maybe some subtle very down-popped way to be aware if i'm about to have to wait for some number of hours for something?
 - [TOO] Proper tooltips that work on mobile instead of title text
-- [GRY] Why are all the refresh buttons graying out when one of them is pressed? Can this be fixed by making the code more elegant and having fewer if-statements?
+- [GRY] Why are all the refresh buttons graying out when one of them is pressed? Can this be fixed by making the code more elegant and having fewer if-statements? Relatedly, let's try just killing the refresh-all button altogether, with the corresponding simplifications to the code.
 - [ACC] Show quotas for additional Claude account.
 - [PER] Are we only able to get integer precentages for Codex usage?
 - [EXP] Don't let logins expire or make it seamless to renew them.
+- [TOK] Show actual tokens the best we can. Replace the dumb relative multipliers we currently have in in the Settings section at the bottom.
 
 
 [I think the stuff below is sorted now]

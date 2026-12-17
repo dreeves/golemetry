@@ -72,6 +72,17 @@ L = { # stringles
     "codex_timeout": "codex app-server non respondit intra {s} secundas.",
     # "codex app-server quit without replying."
     "codex_eof": "codex app-server sine responso exiit.",
+    # "No Codex login found: {folder} is missing. To make one: mkdir {folder} && CODEX_HOME={folder} codex login"
+    "codex_no_folder": ("Nulla tessera Codex inventa: {folder} deest. Ut fiat: "
+                        "mkdir {folder} && CODEX_HOME={folder} codex login"),
+    # "codex app-server, run with CODEX_HOME={folder}, answered: {error}. If the login is missing or has
+    # lapsed, sign in again: CODEX_HOME={folder} codex login"
+    "codex_refused": ("codex app-server, cui CODEX_HOME={folder}, respondit: {error}. Si tessera deest aut "
+                      "exspiravit, iterum intra: CODEX_HOME={folder} codex login"),
+    # "The Codex login in {folder} belongs to account {found}, not {expected}. Sign in again and pick the
+    # other account: CODEX_HOME={folder} codex login"
+    "codex_wrong_account": ("Tessera Codex ({folder}) rationis {found} est, non {expected}. Iterum intra et "
+                            "alteram rationem elige: CODEX_HOME={folder} codex login"),
     # "Can't find `agy`."
     "agy_missing": "Programma `agy` non inventum.",
     # "Can't find `gh` on PATH."
@@ -97,6 +108,23 @@ CLAUDE_LOGINS = {
     "Claude METU": ClaudeLogin(".claude-metu", "e93a0f06-c81a-4c16-a925-458115d363d5", "METU"),
 }
 
+@dataclasses.dataclass(frozen=True)
+class CodexLogin:
+    """One Codex login the dashboard reads."""
+    home: str  # The CODEX_HOME it was made with, relative to HOME.
+    account: str  # Id of the ChatGPT account whose quota its bar shows. Every rate-limits reply names its account.
+
+
+# Each Codex login the dashboard reads, by service. Both are the dashboard's own, apart from the login in
+# Codex's default folder, ~/.codex, which signing in from the Codex CLI, its VS Code extension or the
+# ChatGPT app replaces.
+CODEX_LOGINS = {
+    "OpenAI Codex": CodexLogin(".codex-personal", "7b0d0bad-68cc-43bc-981f-3a5df4a32504"),
+    # TODO: METU names proposed by Fable, awaiting the human's approval: this service's name, and its
+    # bar's label in BAR_META.
+    "Codex METU": CodexLogin(".codex-metu", "a1f2d114-7ac7-4426-954e-3482d2549ca7"),
+}
+
 # Exact display names and color tokens for each quota bar in the HTML UI (SPOT).
 BAR_META = {
     ("Claude plan", "Fable weekly"): ("Claude Fable", "--c-orange"),
@@ -104,6 +132,7 @@ BAR_META = {
     ("Claude METU", "Fable weekly"): ("METU Fable", "--c-orange"),
     ("Claude METU", "seven_day"): ("METU non-Fable", "--c-pink"),
     ("OpenAI Codex", "168h"): ("Codex", "--c-blue"),
+    ("Codex METU", "168h"): ("METU Codex", "--c-blue"),
     ("Antigravity", "Gemini Models weekly"): ("Gemini", "--c-green"),
     ("Antigravity", "Claude and GPT models weekly"): ("Antigravity Opus/GPT", "--c-purple"),
     ("Claude Duet", "credit"): ("Claude Duet", "--c-yellow"),
@@ -238,7 +267,7 @@ def used_2dp(p):
 
 # Decimal places supported even at a whole percentage. Codex reports whole points,
 # Claude and Copilot report tenths, and the other two sources give ratios.
-PCT_PLACES = {**dict.fromkeys(CLAUDE_LOGINS, 1), "OpenAI Codex": 0, "GitHub Copilot": 1,
+PCT_PLACES = {**dict.fromkeys(CLAUDE_LOGINS, 1), **dict.fromkeys(CODEX_LOGINS, 0), "GitHub Copilot": 1,
               "Antigravity": 2, "Claude Duet": 2}
 
 
@@ -451,12 +480,15 @@ def dashboard_card(card):
 
 # ------------------------------------------------------------------ Codex (official app-server)
 
-def codex_rate_limits():
-    """Ask `codex app-server` (JSON-RPC over stdio, one JSON object per line) for account/rateLimits/read."""
+def codex_rate_limits(login):
+    """Ask `codex app-server` (JSON-RPC over stdio, one JSON object per line) for account/rateLimits/read,
+    signed in as the login in `login`'s folder. Codex refreshes that login itself."""
     exe = shutil.which("codex")
     assert exe, L["codex_missing"]
-    p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, text=True)
+    folder = home(login.home)
+    assert os.path.isdir(folder), L["codex_no_folder"].format(folder=folder)
+    p = subprocess.Popen([exe, "app-server"], env={**os.environ, "CODEX_HOME": folder}, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     lines = queue.Queue()
 
     def pump():
@@ -486,7 +518,7 @@ def codex_rate_limits():
             assert raw is not None, L["codex_eof"]
             msg = json.loads(raw)
             if msg.get("id") == rid and type(msg.get("id")) is int and "method" not in msg:
-                assert "error" not in msg, f"codex app-server: {msg['error']}"
+                assert "error" not in msg, L["codex_refused"].format(folder=folder, error=msg["error"])
                 return msg["result"]
 
     try:
@@ -495,7 +527,11 @@ def codex_rate_limits():
         reply(0)
         send({"method": "initialized"})
         send({"id": 1, "method": "account/rateLimits/read"})
-        return reply(1)
+        r = reply(1)
+        # Signing in again can put another account's login in a folder, and each reply names its own account.
+        found = r["accountId"]
+        assert found == login.account, L["codex_wrong_account"].format(folder=folder, found=found, expected=login.account)
+        return r
     except queue.Empty:
         raise TimeoutError(L["codex_timeout"].format(s=CODEX_TIMEOUT_S)) from None
     finally:
@@ -523,8 +559,8 @@ def parse_codex(r):
     return windows, now()
 
 
-def codex_card():
-    return make_card("OpenAI Codex", lambda: parse_codex(codex_rate_limits()))
+def codex_card(service):
+    return make_card(service, lambda: parse_codex(codex_rate_limits(CODEX_LOGINS[service])))
 
 
 # ------------------------------------------------------------------ Antigravity (official agy CLI)
@@ -637,7 +673,8 @@ def duet_card():
 
 def readers():
     claude = {service: functools.partial(claude_card, service) for service in CLAUDE_LOGINS}
-    return {"Claude Duet": duet_card, **claude, "OpenAI Codex": codex_card,
+    codex = {service: functools.partial(codex_card, service) for service in CODEX_LOGINS}
+    return {"Claude Duet": duet_card, **claude, **codex,
             "Antigravity": antigravity_card, "GitHub Copilot": copilot_card}
 
 
