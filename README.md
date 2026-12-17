@@ -8,11 +8,14 @@ python3 quotidian.py
 - [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
 - [LNK] Favicon and link preview.
 - [BEE] An expand/collapse triangle to the left of each progress bar. When expanded, show a simplified and stylized Beeminder-style graph of usage over time where the bright red line indicates perfectly paced linear usage that hits the limit exactly at the reset time.
-- [RES] Seeing how many free resets I have is important.
+- [RES] Seeing how many free resets I have is important. Can the rank order depend on this? If I have a free reset about to expire for provider foo then I want to hurry and hit 100% on foo and then use that reset in time to still hit 100% again before foo's time-based reset happens.
 - [EXT] Need to see extra usage as well.
 - [FIV] Add the five-hour usage quotas as needed but mostly i don't care about them. maybe some subtle very down-popped way to be aware if i'm about to have to wait for some number of hours for something?
 - [TOO] Proper tooltips that work on mobile instead of title text
-
+- [GRY] Why are all the refresh buttons graying out when one of them is pressed? Can this be fixed by making the code more elegant and having fewer if-statements?
+- [ACC] Show quotas for additional Claude account.
+- [PER] Are we only able to get integer precentages for Codex usage?
+- [EXP] Don't let logins expire or make it seamless to renew them.
 
 
 [I think the stuff below is sorted now]

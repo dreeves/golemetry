@@ -150,6 +150,33 @@ CLAUDE_FIXTURE = {
     ],
 }
 
+# The METU Atlas Group's Team-plan reply of Dec 16, trimmed, with its times moved relative to NOW.
+METU_FIXTURE = {
+    "five_hour": {"utilization": 4.0, "utilization_precise": 4.0, "resets_at": iso(5), "limit_dollars": None,
+                  "used_dollars": None, "remaining_dollars": None, "locked_reason": None},
+    "seven_day": {"utilization": 1.0, "utilization_precise": 0.7, "resets_at": iso(20), "limit_dollars": None,
+                  "used_dollars": None, "remaining_dollars": None, "locked_reason": None},
+    "seven_day_opus": None,
+    "extra_usage": {"is_enabled": False, "monthly_limit": None, "used_credits": None, "utilization": None,
+                    "currency": None, "decimal_places": None, "user_disabled": True},
+    "limits": [
+        {"kind": "session", "group": "session", "percent": 4, "severity": "normal", "resets_at": iso(5),
+         "scope": None, "is_active": True, "percent_precise": 4.0},
+        {"kind": "weekly_all", "group": "weekly", "percent": 1, "severity": "normal", "resets_at": iso(20),
+         "scope": None, "is_active": False, "percent_precise": 0.7},
+        {"kind": "weekly_scoped", "group": "weekly", "percent": 2, "severity": "normal", "resets_at": iso(20),
+         "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}, "is_active": False,
+         "percent_precise": 1.7, "scope_key": "fable"},
+    ],
+    "seven_day_breakdown": {
+        "as_of": iso(0),
+        "window_started_at": iso(20 - 168),
+        "rows": [{"key": "claude_code", "display_name": "Claude Code", "percent": 0, "percent_of_limit": 0},
+                 {"key": "chat", "display_name": "Chats", "percent": 100, "percent_of_limit": 1}],
+    },
+    "weekly_scoped_shares": [{"limit_index": 2, "used_percent_of_weekly": 1, "allowance_percent_of_weekly": 50}],
+}
+
 CODEX_FIXTURE = {
     "ordinaryUsageAllowed": True,
     "rateLimits": {
@@ -234,6 +261,26 @@ assert sys.argv[1:] == ["usage", "--json"], sys.argv
 print(json.dumps(RESULT))
 '''
 
+# Stands in for Claude Code asked for usage: logs the run, then updates the login in its config folder
+# with REFRESHED, as a token refresh does. With nothing in REFRESHED the login stays as it was.
+FAKE_CLAUDE = r'''#!PYTHON
+import json, os, sys
+assert sys.argv[1:] == ["-p", "/usage"], sys.argv
+folder = os.environ["CLAUDE_CONFIG_DIR"]
+with open(LOG, "a") as f:
+    f.write(json.dumps([os.path.abspath(__file__), folder]) + "\n")
+path = os.path.join(folder, ".credentials.json")
+with open(path) as f:
+    stored = json.load(f)
+stored["claudeAiOauth"].update(REFRESHED)
+with open(path, "w") as f:
+    json.dump(stored, f)
+print("You are currently using your subscription to power your Claude Code usage")
+'''
+
+# A login's expiresAt, in epoch milliseconds: the year 2100, and 1970.
+FRESH, EXPIRED = 4102444800000, 0
+
 FAKE_GH = r'''#!PYTHON
 import json, sys
 assert sys.argv[1:] == ["api", "copilot_internal/user"], sys.argv
@@ -244,14 +291,15 @@ print(json.dumps(RESULT))
 class Home:
     """A throwaway HOME and data_dir with whichever login files and fake CLIs a qual asks for."""
 
-    def __init__(self, claude=True, codex=True, agy=True, gh=True, duet=None):
+    def __init__(self, claude=True, metu=True, codex=True, agy=True, gh=True, duet=None):
         self.dir = tempfile.mkdtemp()
         self.bin = os.path.join(self.dir, "bin")
         os.makedirs(self.bin)
-        if claude:
-            os.makedirs(os.path.join(self.dir, ".claude"))
-            with open(os.path.join(self.dir, ".claude", ".credentials.json"), "w") as f:
-                json.dump({"claudeAiOauth": {"accessToken": "FAKE-CLAUDE"}}, f)
+        # The dashboard's own two logins, made with CLAUDE_CONFIG_DIR=~/.claude-personal and ~/.claude-metu.
+        for wanted, folder, token, service in [(claude, ".claude-personal", "FAKE-CLAUDE", "Claude plan"),
+                                               (metu, ".claude-metu", "FAKE-METU", "Claude METU")]:
+            if wanted:
+                self.write_login(folder, token, service)
         if codex:
             self._write_bin("codex", FAKE_CODEX.replace("PYTHON", sys.executable).replace("RESULT", repr(CODEX_FIXTURE)))
         if agy:
@@ -261,6 +309,31 @@ class Home:
         if duet is not None:
             with open(os.path.join(self.dir, "duet.json"), "w") as f:
                 json.dump(duet, f)
+
+    def write_login(self, folder, token, service, expires_ms=FRESH):
+        """Store a login in `folder` as Claude Code does: a token beside its expiry and the organization
+        it belongs to, here the one the dashboard shows as `service`."""
+        os.makedirs(os.path.join(self.dir, folder))
+        with open(os.path.join(self.dir, folder, ".credentials.json"), "w") as f:
+            json.dump({"claudeAiOauth": {"accessToken": token, "expiresAt": expires_ms,
+                                         "organizationUuid": ud.CLAUDE_LOGINS[service].org}}, f)
+
+    def fake_claude(self, refreshed, folder=None):
+        """Put a stand-in for Claude Code in `folder` (default: on PATH). Returns its path."""
+        folder = self.bin if folder is None else os.path.join(self.dir, folder)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "claude")
+        content = (FAKE_CLAUDE.replace("PYTHON", sys.executable).replace("REFRESHED", repr(refreshed))
+                   .replace("LOG", repr(os.path.join(self.dir, "claude.log"))))
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        return os.path.realpath(path)
+
+    def claude_runs(self):
+        """Each run of a stand-in for Claude Code: [its path, its CLAUDE_CONFIG_DIR]."""
+        with open(os.path.join(self.dir, "claude.log")) as f:
+            return [[os.path.realpath(exe), folder] for exe, folder in map(json.loads, f)]
 
     def _write_bin(self, name, content):
         p = os.path.join(self.bin, name)
@@ -283,9 +356,10 @@ class Home:
 def fake_fetch(url, headers):
     """Stands in for the network. Asserts each request is the one the real service expects."""
     if url == ud.CLAUDE_USAGE_URL:
-        assert headers["Authorization"] == "Bearer FAKE-CLAUDE", headers
+        plans = {"Bearer FAKE-CLAUDE": CLAUDE_FIXTURE, "Bearer FAKE-METU": METU_FIXTURE}
+        assert headers["Authorization"] in plans, headers
         assert headers["anthropic-beta"] == "oauth-2025-04-20", headers
-        return CLAUDE_FIXTURE
+        return plans[headers["Authorization"]]
     raise AssertionError(url)
 
 
@@ -369,7 +443,7 @@ class ClaudeQuals(unittest.TestCase):
     def test_missing_login_is_an_error_card(self):
         """Replicata: no Claude Code credentials. Expectata: the card has an error and no windows."""
         with Home(claude=False).env(), mock.patch.object(ud, "fetch_json", fake_fetch):
-            c = ud.claude_card()
+            c = ud.claude_card("Claude plan")
         self.assertTrue(c.error)
         self.assertEqual(c.windows, [])
 
@@ -466,15 +540,132 @@ class ClaudeQuals(unittest.TestCase):
     def test_empty_token_fails_loudly(self):
         """Replicata: Claude credentials have accessToken: None. Expectata: error card, no network call."""
         h = Home(claude=False)
-        os.makedirs(os.path.join(h.dir, ".claude"))
-        with open(os.path.join(h.dir, ".claude", ".credentials.json"), "w") as f:
-            json.dump({"claudeAiOauth": {"accessToken": None}}, f)
+        h.write_login(".claude-personal", None, "Claude plan")
         def no_fetch(*a, **k):
             raise AssertionError("must not call the network with an empty token")
         with h.env(), mock.patch.object(ud, "fetch_json", no_fetch):
-            c = ud.claude_card()
+            c = ud.claude_card("Claude plan")
         self.assertTrue(c.error)
         self.assertNotIn("must not call", c.error)
+
+    def test_each_login_has_its_own_card(self):
+        """Replicata: HOME holds the logins made with CLAUDE_CONFIG_DIR=~/.claude-personal and
+        ~/.claude-metu, and the usage endpoint answers each token with its own plan.
+        Expectata: the Claude plan card shows the personal login's week (58%) and the Claude METU card
+        shows METU's (0.7%).
+        Resultata if red: one account's numbers appear under both names, hiding the other account's quota."""
+        with Home().env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            cards = {s: ud.readers()[s]() for s in ("Claude plan", "Claude METU")}
+        self.assertEqual({s: (c.error, by_name(c)["seven_day"].used_pct) for s, c in cards.items()},
+                         {"Claude plan": (None, 58.0), "Claude METU": (None, 0.7)})
+
+    def test_missing_login_names_its_folder_and_spares_the_other(self):
+        """Replicata: the personal login exists but ~/.claude-metu holds none.
+        Expectata: only the Claude METU card fails, and its error names the METU folder's credentials file.
+        Resultata if red: one missing login blanks both Claude rows, or the error doesn't say which login to fix."""
+        with Home(metu=False).env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            plan, metu = ud.readers()["Claude plan"](), ud.readers()["Claude METU"]()
+        self.assertIsNone(plan.error)
+        self.assertIn(os.path.join(".claude-metu", ".credentials.json"), metu.error)
+
+    def test_login_of_another_organization_is_an_error_card(self):
+        """Replicata: the personal folder's login belongs to the METU Atlas Group (the browser sign-in
+        picked the wrong organization), and the usage endpoint answers its token with METU's plan.
+        Expectata: the Claude plan card is an error with no windows. The Claude METU card reads METU's 0.7%.
+        Resultata if red: METU's numbers appear under the personal plan's labels, as reported on Dec 16,
+        when both accounts' non-Fable rows showed the same percentage."""
+        h = Home(claude=False)
+        h.write_login(".claude-personal", "FAKE-METU", "Claude METU")
+        with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            plan, metu = ud.readers()["Claude plan"](), ud.readers()["Claude METU"]()
+        self.assertTrue(plan.error)
+        self.assertEqual(plan.windows, [])
+        self.assertEqual((metu.error, by_name(metu)["seven_day"].used_pct), (None, 0.7))
+
+    def test_keychain_items_are_the_ones_claude_code_made(self):
+        """Replicata: on macOS, read the logins made with CLAUDE_CONFIG_DIR=/Users/dreeves/.claude-personal
+        and /Users/dreeves/.claude-metu.
+        Expectata: the Keychain items "Claude Code-credentials-b3dbe950" and "Claude Code-credentials-00d451fd",
+        the names Claude Code 2.1.348 gave them on Dec 16. The suffix is the first 8 hex digits of the
+        SHA-256 of the folder's exact path; with a trailing slash Claude Code finds no login.
+        Resultata if red: a row reads the other account's login, VS Code's own, or finds no login at all."""
+        items = []
+        orgs = {"Claude Code-credentials-b3dbe950": ud.CLAUDE_LOGINS["Claude plan"].org,
+                "Claude Code-credentials-00d451fd": ud.CLAUDE_LOGINS["Claude METU"].org}
+
+        def security(cmd, **kwargs):
+            assert cmd[:2] == ["security", "find-generic-password"], cmd
+            items.append(cmd[cmd.index("-s") + 1])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(
+                {"claudeAiOauth": {"accessToken": "FAKE-CLAUDE", "expiresAt": FRESH,
+                                   "organizationUuid": orgs[items[-1]]}}))
+        with mock.patch.dict(os.environ, {"HOME": "/Users/dreeves"}), \
+                mock.patch("platform.system", return_value="Darwin"), \
+                mock.patch.object(ud.subprocess, "run", security), \
+                mock.patch.object(ud, "fetch_json", fake_fetch):
+            cards = [ud.readers()[s]() for s in ("Claude plan", "Claude METU")]
+        self.assertEqual([c.error for c in cards], [None, None])
+        self.assertEqual(items, ["Claude Code-credentials-b3dbe950", "Claude Code-credentials-00d451fd"])
+
+    def test_vs_code_login_is_never_read(self):
+        """Replicata: `/` → Switch account in VS Code puts a METU login in Claude Code's default folder,
+        ~/.claude, as on Dec 16. The dashboard's own two logins are as they were.
+        Expectata: both cards read their own logins: the personal week at 58% and METU's at 0.7%.
+        Resultata if red: switching accounts in VS Code blanks the personal rows or fills them with
+        METU's numbers."""
+        h = Home()
+        h.write_login(".claude", "FAKE-METU", "Claude METU")
+        with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            cards = {s: ud.readers()[s]() for s in ("Claude plan", "Claude METU")}
+        self.assertEqual({s: (c.error, by_name(c)["seven_day"].used_pct) for s, c in cards.items()},
+                         {"Claude plan": (None, 58.0), "Claude METU": (None, 0.7)})
+
+    def test_expired_login_is_refreshed_by_claude_code(self):
+        """Replicata: the METU login's access token expired (they last 8 hours and nothing else uses this
+        login). Claude Code is on PATH and, asked for usage, refreshes the login in its config folder.
+        Expectata: the dashboard asks Claude Code once, with CLAUDE_CONFIG_DIR set to the METU folder,
+        then reads METU's 0.7% with the new token. The personal login, still fresh, costs no run.
+        Resultata if red: the METU rows turn into HTTP 401 errors 8 hours after their last refresh."""
+        h = Home(metu=False)
+        h.write_login(".claude-metu", "EXPIRED", "Claude METU", EXPIRED)
+        exe = h.fake_claude({"accessToken": "FAKE-METU", "expiresAt": FRESH})
+        with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            cards = {s: ud.readers()[s]() for s in ("Claude plan", "Claude METU")}
+            runs = h.claude_runs()
+        self.assertEqual({s: (c.error, by_name(c)["seven_day"].used_pct) for s, c in cards.items()},
+                         {"Claude plan": (None, 58.0), "Claude METU": (None, 0.7)})
+        self.assertEqual(runs, [[exe, os.path.join(h.dir, ".claude-metu")]])
+
+    def test_login_claude_code_cannot_refresh_names_its_folder(self):
+        """Replicata: the METU login expired and Claude Code, asked for usage, leaves it expired (the
+        whole login has run out and needs a new browser sign-in).
+        Expectata: only the Claude METU card fails, and its error names the METU folder's credentials file.
+        Resultata if red: an HTTP 401 that doesn't say which login to sign in again, or both accounts' rows fail."""
+        h = Home(metu=False)
+        h.write_login(".claude-metu", "EXPIRED", "Claude METU", EXPIRED)
+        h.fake_claude({})
+        with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            plan, metu = ud.readers()["Claude plan"](), ud.readers()["Claude METU"]()
+        self.assertIsNone(plan.error)
+        self.assertEqual(metu.windows, [])
+        self.assertIn(os.path.join(".claude-metu", ".credentials.json"), metu.error)
+
+    def test_claude_code_is_found_in_its_vs_code_extension(self):
+        """Replicata: `claude` is not on PATH, as on the machine this runs on. The VS Code extension
+        folder holds versions 2.1.99 and 2.1.348 of Claude Code. The METU login has expired.
+        Expectata: the dashboard asks version 2.1.348 to refresh it and reads METU's 0.7%.
+        Resultata if red: with no `claude` on PATH an expired login is never refreshed, or a version left
+        behind by an update runs."""
+        h = Home(metu=False)
+        h.write_login(".claude-metu", "EXPIRED", "Claude METU", EXPIRED)
+        old, new = (h.fake_claude({"accessToken": "FAKE-METU", "expiresAt": FRESH}, os.path.join(
+            ".vscode", "extensions", f"anthropic.claude-code-{v}-darwin-arm64", "resources", "native-binary"))
+            for v in ("2.1.99", "2.1.348"))
+        with h.env(), mock.patch.object(ud, "fetch_json", fake_fetch):
+            metu = ud.readers()["Claude METU"]()
+            runs = h.claude_runs()
+        self.assertEqual((metu.error, by_name(metu)["seven_day"].used_pct), (None, 0.7))
+        self.assertEqual([exe for exe, _ in runs], [new])
 
 
 class CodexQuals(unittest.TestCase):
@@ -788,9 +979,9 @@ class OutputQuals(unittest.TestCase):
         with Home(**home).env(), mock.patch.object(ud, "fetch_json", fake_fetch):
             return ud.all_cards()
 
-    def claude_rows(self, total, fable):
-        """Render a weekly snapshot alongside Codex, all with the same pace tick.
-        As in the live payloads of Dec 16, each whole-number percentage is the precise one rounded up."""
+    @staticmethod
+    def claude_card(service, total, fable):
+        """One Claude login's weekly snapshot with a Fable limit, whole numbers rounded up from the precise ones."""
         payload = {
             "seven_day": {"utilization": math.ceil(total), "utilization_precise": total, "resets_at": iso(84)},
             "limits": [{"group": "weekly", "percent": math.ceil(fable), "percent_precise": fable,
@@ -800,7 +991,18 @@ class OutputQuals(unittest.TestCase):
             ],
         }
         windows, _ = ud.parse_claude(payload)
-        claude = ud.Card("Claude plan", windows, NOW)
+        return ud.Card(service, windows, NOW)
+
+    @staticmethod
+    def service_rows(page, service):
+        """The rows whose refresh button rereads `service`, keyed by label."""
+        path = html.escape(ud.refresh_path(service))
+        return {label: row for label, row in OutputQuals.rows(page).items() if f'data-refresh="{path}"' in row}
+
+    def claude_rows(self, total, fable):
+        """Render a weekly snapshot alongside Codex, all with the same pace tick.
+        As in the live payloads of Dec 16, each whole-number percentage is the precise one rounded up."""
+        claude = self.claude_card("Claude plan", total, fable)
         codex = ud.Card("OpenAI Codex", [
             ud.Window("168h", 6, NOW + dt.timedelta(hours=84), duration_s=7 * 86400),
         ], NOW)
@@ -892,6 +1094,40 @@ class OutputQuals(unittest.TestCase):
         self.assertIn(">10.0%<", row)
         self.assertNotIn("50%", "".join(re.findall(r'title="([^"]+)"', row)))
         self.assertNotIn('class="fable-limit"', row)
+
+    def test_each_claude_login_gets_its_own_split_bars(self):
+        """Replicata: the personal plan has used 9% of its week and 16% of Fable; METU 20% and 30%.
+        Expectata: two METU bars named apart from the personal plan's: non-Fable at 2 × 20 − 30 = 10.0%
+        with the Fable bracket, and Fable at 30.0%. The personal bars stay at 2.0% and 16.0%.
+        Resultata if red: METU's weekly total shows as its non-Fable use (20%), or METU's bars are missing
+        or share the personal plan's names."""
+        page = ud.html_page([self.claude_card("Claude plan", 9, 16), self.claude_card("Claude METU", 20, 30)], at=NOW)
+        plan, metu = self.service_rows(page, "Claude plan"), self.service_rows(page, "Claude METU")
+        self.assertEqual(sorted(plan), sorted([NON_FABLE, "Claude Fable"]))
+        self.assertEqual(len(metu), 2)
+        self.assertFalse(plan.keys() & metu.keys())
+        [other] = [row for row in metu.values() if 'class="fable-limit"' in row]
+        [fable] = [row for row in metu.values() if 'class="fable-limit"' not in row]
+        self.assertIn(">10.0%<", other)
+        self.assertIn(">30.0%<", fable)
+        self.assertIn(">2.0%<", plan[NON_FABLE])
+        self.assertIn(">16.0%<", plan["Claude Fable"])
+
+    def test_claude_login_keeps_its_own_names_when_failed_or_unsplit(self):
+        """Replicata: METU's fetch fails; separately, METU reports a weekly total with no Fable limit.
+        Expectata: the failure marks METU's two bars, named as when it succeeds; the lone total is one
+        bar named apart from all four split bars.
+        Resultata if red: a failed or unsplit METU bar borrows the personal plan's name or the bare
+        service name, so it can't be told apart."""
+        split = self.service_rows(ud.html_page([self.claude_card("Claude METU", 20, 30)], at=NOW), "Claude METU")
+        failed = self.service_rows(ud.html_page([ud.Card("Claude METU", [], NOW, error="HTTP 401")], at=NOW),
+                                   "Claude METU")
+        self.assertEqual(sorted(failed), sorted(split))
+        windows, _ = ud.parse_claude({"seven_day": {"utilization": 10, "utilization_precise": 10, "resets_at": iso(84)}})
+        plan, metu = (self.service_rows(ud.html_page([ud.Card(s, windows, NOW)], at=NOW), s)
+                      for s in ("Claude plan", "Claude METU"))
+        self.assertEqual(len(metu), 1)
+        self.assertFalse(metu.keys() & (split.keys() | plan.keys() | {NON_FABLE, "Claude Fable"}))
 
     def test_fable_warning_before_any_loss(self):
         """Replicata: halfway through a week, non-Fable has used 80% and Fable 30%.
@@ -1317,8 +1553,8 @@ class OutputQuals(unittest.TestCase):
         self.assertIn(ud.L["no_cli_args"], str(ctx.exception))
 
     def test_minimal_ui_models_colors_ordering_and_strict_visible_text(self):
-        """Replicata: run write_dashboard() with all five services (including Claude seven_day_breakdown and 5h bursts).
-        Expectata: exact 7 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
+        """Replicata: run write_dashboard() with all six services (including Claude seven_day_breakdown and 5h bursts).
+        Expectata: exact 9 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
         live thin-space countdowns + refresh button + editable Claude Duet button, reading ages in their
         usual color right after a fetch, closed assumptions section and ZERO extra visible words."""
         class VisibleText(html.parser.HTMLParser):
@@ -1382,6 +1618,9 @@ class OutputQuals(unittest.TestCase):
             "Antigravity Opus/GPT": "--c-purple",
             "Claude Duet": "--c-yellow",
             "Copilot": "--c-teal",
+            # TODO: the METU names await the human's approval (see CLAUDE_LOGINS in quotidiguts.py).
+            "METU Fable": "--c-orange",
+            "METU non-Fable": "--c-pink",
         }
         for label, var in expected_models.items():
             self.assertRegex(
@@ -1422,7 +1661,8 @@ class OutputQuals(unittest.TestCase):
         self.assertTrue(vt.texts)
         vt.texts.remove(ud.L["assumptions"])
         percentages = {NON_FABLE: "44.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
-                       "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%"}
+                       "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%",
+                       "METU non-Fable": "44.0%", "METU Fable": "72.0%"}
         for label, pct in percentages.items():
             self.assertIn(f">{pct}<", rows[label])
             vt.texts.remove(pct)

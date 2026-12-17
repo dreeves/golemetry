@@ -11,6 +11,9 @@ import contextlib
 import dataclasses
 import datetime as dt
 import decimal
+import functools
+import glob
+import hashlib
 import html
 import http.server
 import json
@@ -47,7 +50,7 @@ L = { # stringles
     "assumptions": "Settings",
     "size_help": "Estimates of relative amounts of total tokens in each quota.",
     "save": "Save",
-    "weekly_total": "Claude · {total:g}% of total weekly quota used",
+    "weekly_total": "{total:g}% of total weekly quota used",
     "bad_split": "Some kind of error about how Fable should be allocated half the weekly Claude quota.",
     # "No number yet. Click the — to enter used/limit."
     "duet_missing": "Nullus numerus adhuc. Preme — in linea Claude Duet ut CONSUMPTUM/LIMES scribas.",
@@ -55,6 +58,14 @@ L = { # stringles
     "duet_bad_numbers": "Numeri Duet vitiosi (consumptum >= 0, limes > 0): {used}, {limit}",
     # "No Claude Code login found ({where})."
     "claude_no_login": "Nulla tessera Claude Code inventa: {where}",
+    # "The Claude Code login at {where} belongs to organization {found}, not {expected}."
+    "claude_wrong_org": "Tessera Claude Code ({where}) societatis {found} est, non {expected}.",
+    # "The Claude Code login at {where} has expired and Claude Code did not refresh it. Sign in again:
+    # CLAUDE_CONFIG_DIR={folder} {exe} auth login. Claude Code said: {said}"
+    "claude_stale_login": ("Tessera Claude Code ({where}) exspiravit nec a Claude Code renovata est. Iterum intra: "
+                           "CLAUDE_CONFIG_DIR={folder} {exe} auth login. Claude Code dixit: {said}"),
+    # "Can't find Claude Code (`claude`) on PATH or in its VS Code extension."
+    "claude_missing": "Programma `claude` nec in PATH nec in extensione VS Code inventum.",
     # "Can't find `codex` on PATH."
     "codex_missing": "Programma `codex` in PATH non inventum.",
     # "codex app-server didn't respond in {s} seconds."
@@ -69,10 +80,29 @@ L = { # stringles
     "no_cli_args": "Nulla argumenta admittuntur; curre: python3 quotidian.py",
 }
 
+@dataclasses.dataclass(frozen=True)
+class ClaudeLogin:
+    """One Claude Code login the dashboard reads."""
+    config_dir: str  # The CLAUDE_CONFIG_DIR it was made with, relative to HOME.
+    org: str  # UUID of the organization whose quota its bars show. Claude Code stores it beside the token.
+    pool: str  # Label of its weekly pool when no Fable limit splits the pool in two.
+
+
+# Each Claude Code login the dashboard reads, by service. Both are the dashboard's own, apart from the
+# login in Claude Code's default folder, ~/.claude, which `/` → Switch account replaces.
+CLAUDE_LOGINS = {
+    "Claude plan": ClaudeLogin(".claude-personal", "b97f0e93-1763-4e81-8cf4-64989d5c3510", "Claude"),
+    # TODO: METU labels proposed by Opus, awaiting the human's approval: the METU Atlas Group login's
+    # weekly pool here, and its Fable and non-Fable halves in BAR_META.
+    "Claude METU": ClaudeLogin(".claude-metu", "e93a0f06-c81a-4c16-a925-458115d363d5", "METU"),
+}
+
 # Exact display names and color tokens for each quota bar in the HTML UI (SPOT).
 BAR_META = {
     ("Claude plan", "Fable weekly"): ("Claude Fable", "--c-orange"),
     ("Claude plan", "seven_day"): ("Claude non-Fable", "--c-pink"),
+    ("Claude METU", "Fable weekly"): ("METU Fable", "--c-orange"),
+    ("Claude METU", "seven_day"): ("METU non-Fable", "--c-pink"),
     ("OpenAI Codex", "168h"): ("Codex", "--c-blue"),
     ("Antigravity", "Gemini Models weekly"): ("Gemini", "--c-green"),
     ("Antigravity", "Claude and GPT models weekly"): ("Antigravity Opus/GPT", "--c-purple"),
@@ -208,7 +238,7 @@ def used_2dp(p):
 
 # Decimal places supported even at a whole percentage. Codex reports whole points,
 # Claude and Copilot report tenths, and the other two sources give ratios.
-PCT_PLACES = {"Claude plan": 1, "OpenAI Codex": 0, "GitHub Copilot": 1,
+PCT_PLACES = {**dict.fromkeys(CLAUDE_LOGINS, 1), "OpenAI Codex": 0, "GitHub Copilot": 1,
               "Antigravity": 2, "Claude Duet": 2}
 
 
@@ -270,17 +300,55 @@ def token_str(tok, msg):
 
 # ------------------------------------------------------------------ Claude plan (unofficial)
 
-def claude_token():
-    """Claude Code keeps its login in the macOS Keychain, elsewhere in ~/.claude/.credentials.json."""
+def read_claude_login(login):
+    """One stored Claude Code login and where it is. Claude Code keeps a login made with CLAUDE_CONFIG_DIR
+    in a macOS Keychain item suffixed with the first 8 hex digits of the SHA-256 of that exact path (as
+    Claude Code 2.1.348 named them on Dec 16), elsewhere in .credentials.json in that folder."""
+    folder = home(login.config_dir)
     if platform.system() == "Darwin":
-        where = "Keychain: Claude Code-credentials"
-        r = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        where = f"Keychain: Claude Code-credentials-{hashlib.sha256(folder.encode()).hexdigest()[:8]}"
+        r = subprocess.run(["security", "find-generic-password", "-s", where.removeprefix("Keychain: "), "-w"],
                            capture_output=True, text=True, timeout=15)
         assert r.returncode == 0, L["claude_no_login"].format(where=where)
-        return token_str(json.loads(r.stdout)["claudeAiOauth"]["accessToken"], L["claude_no_login"].format(where=where))
-    path = home(".claude", ".credentials.json")
-    assert os.path.exists(path), L["claude_no_login"].format(where=path)
-    return token_str(read_json(path)["claudeAiOauth"]["accessToken"], L["claude_no_login"].format(where=path))
+        stored = json.loads(r.stdout)
+    else:
+        where = os.path.join(folder, ".credentials.json")
+        assert os.path.exists(where), L["claude_no_login"].format(where=where)
+        stored = read_json(where)
+    return where, stored["claudeAiOauth"]
+
+
+def claude_exe():
+    """Claude Code's own program: on PATH, or in its VS Code extension, which has one folder per version."""
+    def version(folder):
+        return [int(n) for n in re.search(r"claude-code-(\d+)\.(\d+)\.(\d+)", folder).groups()]
+    extensions = sorted(glob.glob(home(".vscode", "extensions", "anthropic.claude-code-*", "resources", "native-binary")),
+                        key=version, reverse=True)
+    exe = shutil.which("claude", path=os.pathsep.join(filter(None, [os.environ.get("PATH"), *extensions])))
+    assert exe, L["claude_missing"]
+    return exe
+
+
+def claude_token(login):
+    """The access token of one of the dashboard's Claude Code logins, checked to be unexpired and to
+    belong to the organization its bars are labeled for."""
+    folder = home(login.config_dir)
+    where, oauth = read_claude_login(login)
+    said = ""
+    # An access token lasts 8 hours and no session uses these logins. Asked for usage, which takes no
+    # model call, Claude Code refreshes an expired token itself.
+    if epoch(oauth["expiresAt"] / 1000) <= now():
+        r = subprocess.run([claude_exe(), "-p", "/usage"], env={**os.environ, "CLAUDE_CONFIG_DIR": folder}, cwd=folder,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CLI_TIMEOUT_S)
+        said = (r.stderr.strip() or r.stdout.strip())[:300]
+        where, oauth = read_claude_login(login)
+    assert epoch(oauth["expiresAt"] / 1000) > now(), L["claude_stale_login"].format(
+        where=where, folder=folder, exe=claude_exe(), said=said)
+    token = token_str(oauth["accessToken"], L["claude_no_login"].format(where=where))
+    # Switching accounts in Claude Code replaces the login a folder holds, and each token reports its own organization.
+    found = oauth["organizationUuid"]
+    assert found == login.org, L["claude_wrong_org"].format(where=where, found=found, expected=login.org)
+    return token
 
 
 def check_extra_usage(eu):
@@ -351,18 +419,18 @@ def parse_claude(d):
     return windows, now()
 
 
-def claude_card():
+def claude_card(service):
     def read():
-        token = claude_token()
+        token = claude_token(CLAUDE_LOGINS[service])
         return parse_claude(fetch_json(CLAUDE_USAGE_URL, {
             "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
             "Content-Type": "application/json", "User-Agent": "usage-dashboard"}))
-    return make_card("Claude plan", read)
+    return make_card(service, read)
 
 
 def dashboard_card(card):
-    """Split Claude's weekly pool for the dashboard. Keep cached readings intact across redraws."""
-    if card.service != "Claude plan":
+    """Split a Claude login's weekly pool for the dashboard. Keep cached readings intact across redraws."""
+    if card.service not in CLAUDE_LOGINS:
         return card
     windows = {w.name: dataclasses.replace(w) for w in card.windows}
     if "Fable weekly" in windows:
@@ -568,7 +636,8 @@ def duet_card():
 
 
 def readers():
-    return {"Claude Duet": duet_card, "Claude plan": claude_card, "OpenAI Codex": codex_card,
+    claude = {service: functools.partial(claude_card, service) for service in CLAUDE_LOGINS}
+    return {"Claude Duet": duet_card, **claude, "OpenAI Codex": codex_card,
             "Antigravity": antigravity_card, "GitHub Copilot": copilot_card}
 
 
@@ -644,8 +713,8 @@ def priority_rows(cards, at=None, sizes=None):
 def bar_meta(card, win_name):
     key = card.service, win_name
     label, color = BAR_META.get(key, (win_name, "--text-muted"))
-    if key == ("Claude plan", "seven_day") and fable_window(card) is None:
-        label = "Claude"
+    if card.service in CLAUDE_LOGINS and win_name == "seven_day" and fable_window(card) is None:
+        label = CLAUDE_LOGINS[card.service].pool
     return label, color
 
 
