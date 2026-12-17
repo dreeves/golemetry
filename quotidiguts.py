@@ -35,6 +35,8 @@ from zoneinfo import ZoneInfo
 assert sys.version_info >= (3, 11), "needs Python 3.11+ (for datetime.fromisoformat on ISO 8601 with Z)"
 
 TZ = ZoneInfo("America/Los_Angeles")
+DEFAULT_PORT = 8765
+DASHBOARD_URL = f"http://127.0.0.1:{DEFAULT_PORT}/"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_TIMEOUT_S = 25
 CLI_TIMEOUT_S = 25
@@ -46,6 +48,7 @@ SOURCE = os.path.abspath(__file__)
 REVISION = os.stat(SOURCE).st_mtime_ns
 
 L = { # stringles
+    "preview_alt": "A Q-shaped clock with progress bars",
     "fable_limit": "Exceeding this eats into Fable's quota (this is wasteful if we prefer Fable to Opus)",
     "assumptions": "Settings",
     "size_help": "Estimates of relative amounts of total tokens in each quota.",
@@ -844,8 +847,20 @@ def html_page(cards, at=None, fetched=None, sizes=None):
     # The page is dated by its oldest fetch, which schedules its next poll.
     # Refreshing every row one at a time therefore counts the same as refreshing them all.
     fetched_ms = int(min(fetched.values(), default=at).timestamp() * 1000)
+    title = "quotidian"
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>quotidian</title><style>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<meta property="og:title" content="{title}">
+<meta property="og:type" content="website">
+<meta property="og:url" content="{DASHBOARD_URL}">
+<meta property="og:image" content="{DASHBOARD_URL}preview.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{e(L["preview_alt"])}">
+<meta name="twitter:card" content="summary_large_image">
+<style>
 :root {{
   color-scheme: light dark;
   --bg: #FFFFFF;
@@ -1437,6 +1452,12 @@ LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$")
 def request_handler(snapshot):
     read = readers()
     every = list(read)
+    folder = os.path.dirname(SOURCE)
+    files = {
+        "/": (html_path(), "text/html; charset=utf-8"),
+        "/favicon.svg": (os.path.join(folder, "favicon.svg"), "image/svg+xml"),
+        "/preview.png": (os.path.join(folder, "preview.png"), "image/png"),
+    }
     # Each POST rereads the services named here, unless the oldest of their readings is younger than the
     # max age beside them (-inf: any age). Then it redraws.
     # Tabs that become visible together share the first tab's new snapshot.
@@ -1464,10 +1485,10 @@ def request_handler(snapshot):
                 if self.path == "/revision":
                     body = snapshot.handler.revision
                     content_type = "text/plain"
-                elif self.path == "/":
-                    with open(html_path(), "rb") as f:
+                elif self.path in files:
+                    path, content_type = files[self.path]
+                    with open(path, "rb") as f:
                         body = f.read()
-                    content_type = "text/html; charset=utf-8"
                 else:
                     self.send_error(404)
                     return

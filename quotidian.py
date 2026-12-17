@@ -20,7 +20,7 @@ import webbrowser
 
 import quotidiguts as guts
 
-DEFAULT_PORT = 8765
+DEFAULT_PORT = guts.DEFAULT_PORT
 
 
 class DashboardServer(http.server.ThreadingHTTPServer):
@@ -75,7 +75,7 @@ def make_server(host="127.0.0.1", port=DEFAULT_PORT, *, cards=(), fetched_at=Non
 
 def main(argv):
     assert not argv, guts.L["no_cli_args"]
-    url = f"http://127.0.0.1:{DEFAULT_PORT}/"
+    url = guts.DASHBOARD_URL
     cards, at = guts.write_dashboard()
     failed = [c for c in cards if c.error]
     for card in failed:

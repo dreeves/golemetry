@@ -21,6 +21,7 @@ import runpy
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,9 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import urllib.parse
 import warnings
+import xml.etree.ElementTree as ET
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1888,7 +1891,7 @@ class OutputQuals(unittest.TestCase):
         self.assertNotIn('" onmouseover="x', page)
 
     @staticmethod
-    def send(handler_cls, raw):
+    def send_bytes(handler_cls, raw):
         class FakeSocket:
             def __init__(self, raw):
                 self._in = io.BytesIO(raw)
@@ -1904,7 +1907,57 @@ class OutputQuals(unittest.TestCase):
         lines = head.decode("iso-8859-1").split("\r\n")
         status = int(lines[0].split()[1])
         headers = {k.lower(): v.strip() for line in lines[1:] for k, _, v in [line.partition(":")]}
+        return status, headers, body
+
+    def send(self, handler_cls, raw):
+        status, headers, body = self.send_bytes(handler_cls, raw)
         return status, headers, body.decode("utf-8", errors="replace")
+
+    def test_favicon_and_link_preview(self):
+        """Replicata: inspect the dashboard head without running JavaScript and follow its image links.
+        Expectata: a square tab icon and a large preview with dimensions matching the PNG.
+        Resultata if red: a missing icon, a broken link or a mis-sized preview."""
+        head = ud.html_page([], at=NOW).split("</head>")[0]
+        origin = f"http://127.0.0.1:{quotidian.DEFAULT_PORT}/"
+        icon = re.search(r'<link rel="icon"[^>]* href="([^"]+)"', head)
+        self.assertIsNotNone(icon)
+        meta = dict(re.findall(r'<meta (?:property|name)="([^"]+)" content="([^"]+)"', head))
+        self.assertEqual(meta["og:title"], re.search(r"<title>([^<]+)</title>", head)[1])
+        self.assertEqual(meta["og:url"], origin)
+        self.assertEqual(meta["twitter:card"], "summary_large_image")
+        self.assertEqual(meta["og:image"], urllib.parse.urljoin(origin, "preview.png"))
+        self.assertEqual(urllib.parse.urljoin(origin, icon[1]), origin + "favicon.svg")
+
+        handler = quotidian.make_handler()
+
+        def fetch(path, mime):
+            code, headers, body = self.send_bytes(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())
+            self.assertEqual(code, 200)
+            self.assertEqual(headers["content-type"], mime)
+            self.assertEqual(int(headers["content-length"]), len(body))
+            return body
+
+        svg = ET.fromstring(fetch("/favicon.svg", "image/svg+xml"))
+        self.assertEqual(svg.tag, "{http://www.w3.org/2000/svg}svg")
+        _, _, w, h = svg.attrib["viewBox"].split()
+        self.assertEqual(w, h)
+        png = fetch("/preview.png", "image/png")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        size = struct.unpack_from(">II", png, 16)
+        self.assertEqual(size, (1200, 630))
+        self.assertEqual(size, (int(meta["og:image:width"]), int(meta["og:image:height"])))
+
+    def test_artwork_access(self):
+        """Replicata: request the artwork with a foreign Host and probe neighboring files locally.
+        Expectata: the Host guard still applies and only the intended images are available.
+        Resultata if red: the file handler exposes local data or accepts a foreign Host."""
+        handler = quotidian.make_handler()
+        for path in ("/favicon.svg", "/preview.png"):
+            self.assertEqual(self.send_bytes(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())[0], 200)
+            request = f"GET {path} HTTP/1.1\r\nHost: evil.com\r\n\r\n".encode()
+            self.assertEqual(self.send(handler, request)[0], 403)
+        for path in ("/quotidiguts.py", "/duet.json", "/../quotidian/quotidian.py"):
+            self.assertEqual(self.send(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())[0], 404)
 
     def test_save_reloads_the_page_and_readers_without_refetching(self):
         """Replicata: save two same-size edits within a second, then refresh just Duet.

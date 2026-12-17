@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <clipPath id="dial"><circle cx="30" cy="30" r="29"/></clipPath>
+  <g clip-path="url(#dial)">
+    <path fill="#11131f" d="M0 0H60V60H0Z"/>
+    <path fill="#ffb737" d="M0 0H60V19H0Z"/>
+    <path fill="#ff6345" d="M0 21H60V32H0Z"/>
+    <path fill="#f44881" d="M0 34H60V44H0Z"/>
+    <path fill="#8f72ff" d="M0 46H60V60H0Z"/>
+    <circle fill="#11131f" cx="30" cy="30" r="17"/>
+  </g>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#11131f" stroke-width="12" d="M30 19V30L57 57"/>
+    <path stroke="#fffdf4" stroke-width="7.5" d="M30 19V30L57 57"/>
+  </g>
+</svg>
