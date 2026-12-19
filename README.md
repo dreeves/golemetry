@@ -3,6 +3,48 @@ Agent-generated stuff in IGNOREME.md
 Run this with:
 python3 quotidian.py
 
+## Defining the urgency function
+
+[begin slop]  
+Let:
+- $q = 1 - (\text{used} + \text{lost}) / 100$ be the fraction of spendable quota remaining,
+- $D$ be the full window duration (in days),
+- $t = T - \tau$ be the time left until reset $T$ at current wall-clock time $\tau$ (in days).
+
+**Required pace** (multiple of normal rate needed to finish by reset):
+
+$$
+p(\tau) = \frac{q D}{T - \tau}
+$$
+
+**Urgency** (pace velocity — how fast required pace is rising per day if ignored right now, in $\times/\text{day}$):
+
+$$
+u = \frac{dp}{d\tau} = \frac{p}{t} = \frac{q D}{t^2}
+$$
+
+
+**Boundary and multi-deadline cases:**
+
+- **Exhausted** ($q \le 0$): no urgency (`None`).
+- **Overdue / unstarted rolling clock** ($q > 0$, $t \le 0$): $u = +\infty$ (an unstarted rolling window whose provider omits `reset_time` carries its last elapsed deadline from `history.sqlite`).
+- **Banked resets** expiring at future times $T_0 < T_1 < \dots$ before $T$ (0-indexed): spend remaining $q$ before $T_0$, plus one full refill per additional expiry before reset:
+
+$$
+u = \max\left(\frac{q D}{(T - \tau)^2},\; \max_{T_i < T} \frac{(q + i) D}{(T_i - \tau)^2}\right)
+$$
+
+**Row sort order:**
+
+1. Usable (defined $u$) before exhausted (`None`)
+2. Not burst-blocked before burst-blocked
+3. Higher $u$ first ($+\infty$ at top)
+4. Earlier reset $T$ first (orders longest-overdue first when $u = +\infty$)
+5. More remaining quota $q$ first
+6. Unranked rows (missing usage, duration, or reset timestamp — e.g., Claude Duet) at the bottom
+
+[end slop]
+
 ## How to visualize Claude usage with separate Fable quota
 
 This was confusing.
@@ -38,7 +80,6 @@ ie, i always want to max out my fable usage.
 
 ## Possible Next Tasks
 
-- [HIL] Highlight progress bars corresponding to accounts I'm currently signed into.
 - [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
 - [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
 - [WHO] What's a reasonable way to let other people use quotidian.dreev.es like if there's some public place each person's quotidian.py script can send their data and then alice can go to quotidian.dreev.es/alice or something to see it. We probably aren't worried about passwords or anything. Nothing too sensitive about one's token usage.

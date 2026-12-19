@@ -358,5 +358,6 @@ class GraphQuals(unittest.TestCase):
         self.assertIn('class="reset is-muted">— till reset</span>', rows["Claude Duet"])
         dom = browser_dom(page, after)
         dom_rows = OutputQuals.rows(dom)
-        self.assertIn("−2h\u20090m\u20090s</time> till reset", dom_rows["Antigravity Opus/GPT"])
+        self.assertIn("−2h\u20090m\u20090s</time> idle", dom_rows["Antigravity Opus/GPT"])
+        self.assertIn(q.L["idle_tip"], dom_rows["Antigravity Opus/GPT"])
         self.assertIn('class="now" style="left:100.0%"', dom_rows["Antigravity Opus/GPT"])

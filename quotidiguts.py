@@ -6,6 +6,7 @@ Terminology:
   burst   = short-term nested throttle cap (e.g. 5h inside 7d); excluded from waste-priority ranking.
   as-of   = when the service's numbers were true: fetch/snapshot time for live sources, entry time for Duet.
   pace    = rate needed to use the remaining quota by reset, as a multiple of the normal rate over the full window.
+  urgency = pace velocity dp/dt (required pace divided by days left, in ×/day); ranks rows highest-first.
 """
 import contextlib
 import dataclasses
@@ -54,6 +55,15 @@ REVISION = os.stat(SOURCE).st_mtime_ns
 L = { # stringles
     # Accessible action for refreshing the source of this row.
     "refresh": "Refresh · {label}",
+    "reset_suffix": "till reset",
+    "idle_suffix": "idle",
+    # Optional blurb appended on a new line to the reset-date tooltip for positive ("till reset") countdowns.
+    # Leave "" to show only the reset date/time, or write a blurb here.
+    "reset_tip": "",
+    # Blurb appended on a new line to the reset-date tooltip for negative ("idle") countdowns.
+    # The prior reset already passed and the next
+    # rolling clock has not started yet (or the next poll has not run yet).
+    "idle_tip": "This is actually counting up from the last time we could've started the clock on this usage window. It starts when the next prompt happens.",
     "resets": "Free resets: {count}",
     # Link to check reset inventory in Claude's usage settings.
     "claude_resets": "Check Claude free resets ↗",
@@ -219,7 +229,7 @@ def fable_window(card):
 class PriorityRow:
     card: Card
     window: Window
-    pace: float | None
+    urgency: float | None
 
 
 # ------------------------------------------------------------------ shared helpers
@@ -836,6 +846,25 @@ def all_cards():
     return [read() for read in readers().values()]
 
 
+def active_services():
+    """Multi-account services matching the default CLI login (~/.claude.json, ~/.codex/auth.json)."""
+    active = set()
+    claude_cfg = home(".claude.json")
+    if os.path.exists(claude_cfg):
+        org = (read_json(claude_cfg).get("oauthAccount") or {}).get("organizationUuid")
+        active.update(svc for svc, login in CLAUDE_LOGINS.items() if login.org == org)
+    codex_auth = home(".codex", "auth.json")
+    if os.path.exists(codex_auth):
+        acct = (read_json(codex_auth).get("tokens") or {}).get("account_id")
+        active.update(svc for svc, login in CODEX_LOGINS.items() if login.account == acct)
+    return active
+
+
+def reset_tooltip(reset_at, idle):
+    blurb = L["idle_tip"] if idle else L["reset_tip"]
+    return f"{local(reset_at)}\n{blurb}" if blurb else local(reset_at)
+
+
 def refresh_path(service):
     return "/refresh/" + urllib.parse.quote(service, safe="")
 
@@ -857,8 +886,8 @@ def ideal_pct(w, at):
     return clamp(100.0 * diff_s(at, start) / w.duration_s)
 
 
-def required_pace(w, at, expiries=()):
-    """Return the pace multiplier to finish remaining quota before reset, or None."""
+def urgency(w, at, expiries=()):
+    """Return dp/dt (required pace divided by days left, in ×/day), math.inf if elapsed, or None."""
     if w.used_pct is None or w.resets_at is None or w.duration_s is None:
         return None
     assert w.duration_s > 0, f"duration_s must be positive: {w.duration_s!r}"
@@ -874,7 +903,7 @@ def required_pace(w, at, expiries=()):
     deadlines = [(left, seconds_left)]
     deadlines.extend((left + 100 * i, diff_s(expiry, at))
                      for i, expiry in enumerate(expiries) if expiry < w.resets_at)
-    return max(amount * w.duration_s / (100 * seconds) for amount, seconds in deadlines)
+    return max(amount * w.duration_s * 86400 / (100 * seconds ** 2) for amount, seconds in deadlines)
 
 
 def live_benefits(card, at):
@@ -962,10 +991,10 @@ def priority_rows(cards, at=None):
             if w.burst or w.used_pct is None or w.resets_at is None or w.duration_s is None:
                 unranked.append((c, w))
             else:
-                row = PriorityRow(c, w, required_pace(w, at, live_benefits(c, at).expiries))
+                row = PriorityRow(c, w, urgency(w, at, live_benefits(c, at).expiries))
                 ranked.append(row)
-    ranked.sort(key=lambda r: (r.pace is None, waiting(r.card, burst_for(r.card, r.window), at),
-                               -(r.pace or 0), r.window.resets_at.astimezone(dt.timezone.utc),
+    ranked.sort(key=lambda r: (r.urgency is None, waiting(r.card, burst_for(r.card, r.window), at),
+                               -(r.urgency or 0), r.window.resets_at.astimezone(dt.timezone.utc),
                                r.window.used_pct + r.window.lost_pct))
     return ranked, unranked
 
@@ -1404,13 +1433,14 @@ def token_table(cards, at):
             f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
-def html_page(cards, at=None, fetched=None, history=None, deadlines=None):
+def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active=None):
     e = html.escape
     at = now() if at is None else at
     # When each service was last read, keyed by service.
     fetched = {c.service: at for c in cards} if fetched is None else fetched
     assert fetched.keys() == {c.service for c in cards}, "one fetch time per service"
     deadlines = deadlines or {}
+    active = set() if active is None else set(active)
 
     def prepare(card):
         c = dashboard_card(card)
@@ -1433,13 +1463,19 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None):
         used_pct = w.used_pct
         is_error = used_pct is None
         cls = "row is-error" if is_error else ("row is-exhausted" if exhausted(w) else "row")
+        if card.service in active:
+            cls += " is-active"
         err_attr = f' data-error="{e(card.error)}"' if card.error else ""
         if waiting(card, burst_for(card, w), at):
             cls += " waiting"
-        reset_el = ('<span class="reset is-muted">— till reset</span>'
-                    if is_error or w.resets_at is None else
-                    f'<span class="reset" title="{e(local(w.resets_at))}">'
-                    f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time> till reset</span>')
+        if is_error or w.resets_at is None:
+            reset_el = f'<span class="reset is-muted">— {e(L["reset_suffix"])}</span>'
+        else:
+            idle = w.resets_at < at
+            tip = e(reset_tooltip(w.resets_at, idle)).replace("\n", "&#10;")
+            suffix = e(L["idle_suffix"] if idle else L["reset_suffix"])
+            reset_el = (f'<span class="reset" title="{tip}" data-reset-date="{e(local(w.resets_at))}">'
+                        f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time> {suffix}</span>')
         ideal = ideal_pct(w, card.as_of)
         fill_el = "" if is_error else f'<div class="fill" style="width:{clamp(used_2dp(used_pct))}%"></div>'
         limit_el = (f'<div class="fable-limit" title="{e(L["fable_limit"])}"></div>'
@@ -1516,6 +1552,7 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None):
   --callout-bg: rgba(255, 255, 255, 0.96);
   --callout-border: rgba(17, 19, 24, 0.12);
   --callout-shadow: 0 4px 12px rgba(17, 19, 24, 0.08), 0 1px 2px rgba(17, 19, 24, 0.04);
+  --active-mix: 6%;
   /* Solid fills in both themes keep at least 4.5:1 contrast with the white figures. */
   --c-orange: #CA4E10;
   --c-pink: #C72565;
@@ -1543,6 +1580,7 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None):
     --callout-bg: rgba(24, 26, 32, 0.96);
     --callout-border: rgba(255, 255, 255, 0.12);
     --callout-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    --active-mix: 10%;
     --c-orange: #BF4204;
     --c-pink: #C22F6E;
     --c-blue: #2E6CD3;
@@ -1569,6 +1607,8 @@ html, body {{
   padding: clamp(40px, 9vh, 96px) clamp(20px, 5vw, 36px) 48px;
 }}
 .rows {{
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -1579,6 +1619,16 @@ html, body {{
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--refresh-width);
   column-gap: 6px;
+}}
+.row.is-active::before {{
+  content: "";
+  position: absolute;
+  inset: -7px -8px -7px -26px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent) var(--active-mix), transparent);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 72%, transparent);
+  pointer-events: none;
+  z-index: -1;
 }}
 .row-head {{
   display: flex;
@@ -1836,10 +1886,13 @@ span.pct {{ pointer-events: none; }}
   justify-content: flex-end;
   gap: 3px;
 }}
-footer {{ margin-top: 24px; }}
 details {{ color: var(--text-muted); font-size: 13px; }}
 summary {{ width: fit-content; line-height: 26px; cursor: pointer; }}
-footer {{ margin-left: 24px; margin-right: calc(var(--refresh-width) + 6px); }}
+footer {{
+  margin: 44px calc(var(--refresh-width) + 6px) 0 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--track-ring);
+}}
 footer table {{
   border-collapse: collapse;
   font-size: 13px;
@@ -1853,6 +1906,7 @@ footer tbody {{ color: var(--text); }}
 @media (max-width: 520px) {{
   footer {{ margin-inline: 0; }}
   footer table {{ font-size: 11px; }}
+  .row.is-active::before {{ inset: -7px -6px -7px -25px; }}
 }}
 .row .status {{
   grid-column: 2;
@@ -1951,6 +2005,8 @@ footer tbody {{ color: var(--text); }}
   .duet-input:focus {{ outline: 2px solid Highlight; outline-offset: 1px; }}
   .duet-input:disabled, .refresh-btn:disabled {{ opacity: 1; }}
   .duet-input.is-duet-error, .status.is-refresh-error .refresh-btn {{ border-style: dashed; }}
+  .row.is-active::before {{ background: transparent; border-left: 3px solid Highlight; }}
+  footer {{ border-top-color: GrayText; }}
 }}
 {GRAPH_CSS}
 @media (max-width: 520px) {{
@@ -2026,6 +2082,10 @@ footer tbody {{ color: var(--text); }}
   window.addEventListener("scroll", dismiss);
   window.addEventListener("resize", dismiss);
   const THIN = "\\u2009";
+  const RESET_SUFFIX = {json.dumps(L["reset_suffix"]).replace("</", "<\\/")};
+  const IDLE_SUFFIX = {json.dumps(L["idle_suffix"]).replace("</", "<\\/")};
+  const RESET_TIP = {json.dumps(L["reset_tip"]).replace("</", "<\\/")};
+  const IDLE_TIP = {json.dumps(L["idle_tip"]).replace("</", "<\\/")};
   const STALE_S = {STALE_S};
   const POLL_MS = {POLL_S * 1000};
   let nextPoll = Number(document.querySelector("main[data-fetched-at]").dataset.fetchedAt) + POLL_MS;
@@ -2045,7 +2105,16 @@ footer tbody {{ color: var(--text); }}
   function tick() {{
     const now = Date.now();
     document.querySelectorAll("[data-resets-at]").forEach(el => {{
-      el.textContent = fmtHms((Number(el.dataset.resetsAt) - now) / 1000);
+      const left = (Number(el.dataset.resetsAt) - now) / 1000;
+      el.textContent = fmtHms(left);
+      const box = el.closest(".reset");
+      if (box) {{
+        const idle = left < 0;
+        if (el.nextSibling) el.nextSibling.nodeValue = " " + (idle ? IDLE_SUFFIX : RESET_SUFFIX);
+        const blurb = idle ? IDLE_TIP : RESET_TIP;
+        box.dataset.tip = blurb ? box.dataset.resetDate + "\\n" + blurb : box.dataset.resetDate;
+        if (described === box) tip.textContent = box.dataset.tip;
+      }}
     }});
     document.querySelectorAll(".reset-credit[data-expiries]").forEach(badge => {{
       const all = JSON.parse(badge.dataset.expiries);
@@ -2197,7 +2266,9 @@ def write_dashboard(cards=None, fetched=None):
     at = max([now(), *(c.as_of for c in cards)])
     history = record_history(data_dir(), map(dashboard_card, cards))
     deadlines = prior_deadlines(data_dir(), at)
-    atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history, deadlines=deadlines))
+    active = active_services()
+    atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history,
+                                        deadlines=deadlines, active=active))
     return cards, at
 
 

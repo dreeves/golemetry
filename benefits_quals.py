@@ -37,7 +37,7 @@ class BenefitsQuals(unittest.TestCase):
         card = self.codex(self.resets(24))
         ranked, unranked = ud.priority_rows([card, other], NOW)
         self.assertEqual([r.card.service for r in ranked], ["OpenAI Codex", "Codex METU"])
-        self.assertAlmostEqual(ranked[0].pace, .56 * 168 / 24)
+        self.assertAlmostEqual(ranked[0].urgency, (.56 * 168 / 24) / (24 / 24))
         self.assertFalse(unranked)
         self.assertEqual(ranked[0].window.resets_at.timestamp(), epoch(100))
         badges = ud.benefits_html(card, NOW)
@@ -51,7 +51,7 @@ class BenefitsQuals(unittest.TestCase):
         Resultata if red: sorting changes when response order changes, or distant resets inflate urgency."""
         card = self.codex(self.resets(60, 48, 110, 115))
         ranked, _ = ud.priority_rows([card], NOW)
-        self.assertAlmostEqual(ranked[0].pace, 1.56 * 168 / 60)
+        self.assertAlmostEqual(ranked[0].urgency, (1.56 * 168 / 60) / (60 / 24))
         self.assertEqual(ud.live_benefits(card, NOW).resets, 4)
         later = NOW + dt.timedelta(hours=48)
         self.assertEqual(ud.live_benefits(card, later).resets, 3)
@@ -67,7 +67,7 @@ class BenefitsQuals(unittest.TestCase):
             with self.subTest(summary=summary):
                 card = self.codex(summary)
                 ranked, _ = ud.priority_rows([card], NOW)
-                self.assertAlmostEqual(ranked[0].pace, .56 * 168 / 100)
+                self.assertAlmostEqual(ranked[0].urgency, (.56 * 168 / 100) / (100 / 24))
                 badges = ud.benefits_html(card, NOW)
                 self.assertEqual(ud.live_benefits(card, NOW).resets, count)
                 [pill] = re.findall(r'<[^>]*class="benefits-badge reset-credit[^"]*"[^>]*>[^<]*<', badges)

@@ -406,3 +406,29 @@ class DashboardQuals(unittest.TestCase):
         _, dom = quals.browser_session(page, NOW, 1)
         self.assertEqual(len(re.findall(r'<button [^>]*data-refresh=[^>]*disabled', dom)), 1)
         self.assertEqual(len(re.findall(r'<input [^>]*class="duet-input"', dom)), 1)
+
+    def test_reset_crosses_zero_live_to_idle_and_active_row_fits(self):
+        """Replicata: render an active Codex row resetting in +1s, advance the browser clock past zero by 2s
+        via tick(), and check tooltip and layout fit.
+        Expectata: text flips from '1s till reset' to '−1s idle', tooltip updates live from reset date to
+        reset date + idle_tip, and the active row highlight causes no horizontal overflow.
+        Resultata if red: elapsed timer stays 'till reset', tooltip goes stale, or highlight overflows."""
+        reset = NOW + dt.timedelta(seconds=1)
+        card = ud.Card("OpenAI Codex", [ud.Window("168h", 20, reset, duration_s=7 * 86400)], NOW)
+        page = ud.html_page([card], at=NOW, active={"OpenAI Codex"})
+        dom = quals.browser_dom(page, NOW, r"""<output></output><script>
+          const row = document.querySelector('.row.is-active');
+          const box = row.querySelector('.reset');
+          const tip = document.querySelector('[role=tooltip]');
+          const before = [box.textContent.trim(), box.dataset.tip,
+                          document.documentElement.scrollWidth <= window.innerWidth];
+          Date.now = () => Number(box.querySelector('time').dataset.resetsAt) + 1000;
+          window.dispatchEvent(new Event('resize'));
+          box.focus();
+          const after = [box.textContent.trim(), box.dataset.tip, tip.textContent];
+          document.querySelector('output').textContent = JSON.stringify({before, after});
+        </script>""")
+        actual = json.loads(re.search(r"<output>(.*?)</output>", dom)[1])
+        self.assertEqual(actual["before"], ["1s till reset", ud.local(reset), True])
+        want_tip = f'{ud.local(reset)}\n{ud.L["idle_tip"]}'
+        self.assertEqual(actual["after"], ["−1s idle", want_tip, want_tip])

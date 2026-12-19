@@ -1469,30 +1469,37 @@ class OutputQuals(unittest.TestCase):
             ("Antigravity", "Gemini Models weekly"),
             ("Claude plan", "Fable weekly"),
         ])
-        rates = [ud.required_pace(r.window, at) for r in ranked]
+        rates = [ud.urgency(r.window, at) for r in ranked]
         self.assertEqual(rates, sorted(rates, reverse=True))
         self.assertEqual([(c.service, w.name) for c, w in unranked], [("Claude Duet", "credit")])
 
     def test_deadline_pressure(self):
         """Replicata: 10% left in the last 1% of a month vs 70% left halfway through a week.
-        Expectata: the 10× deadline takes precedence over the 1.4× one.
+        Expectata: the imminent 10× deadline (33.3/d urgency) outranks the 1.4× one (0.4/d).
         Resultata if red: a larger gap in percentage points masks the imminent reset."""
         week = ud.Window("week", 30, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)
         month = ud.Window("month", 90, NOW + dt.timedelta(days=0.3), duration_s=30 * 86400)
         card = ud.Card("plan", [week, month], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, month.name)
-        self.assertAlmostEqual(ud.required_pace(month, NOW), 10)
+        self.assertAlmostEqual(ud.urgency(month, NOW), 10 / 0.3)
 
-    def test_compare_different_window_lengths(self):
-        """Replicata: two half-finished windows, with 60% of a month and 50% of a week to spend.
-        Expectata: a month needing 1.2× outranks an on-pace week.
-        Resultata if red: the week wins only because a weekly percentage point is smaller in time."""
+    def test_imminent_window_outranks_distant_window(self):
+        """Replicata: a half-finished week (50% left, 3.5d) vs a behind-pace month (60% left, 15d),
+        plus live-shaped Gemini (91.21% used, 19.8h left) vs METU Fable (7.4% used, 5.65d left) vs
+        Copilot (0.6% used, 12.8d left of 31d).
+        Expectata: urgency (dp/dt = pace / days_left) ranks shorter remaining deadlines higher when
+        pace escalates faster: week beats distant month, and Gemini beats METU Fable beats Copilot.
+        Resultata if red: scale-free pace buries <24h resets beneath distant multi-day windows."""
         week = ud.Window("week", 50, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)
         month = ud.Window("month", 40, NOW + dt.timedelta(days=15), duration_s=30 * 86400)
-        card = ud.Card("plan", [week, month], NOW)
-        ranked, _ = ud.priority_rows([card], NOW)
-        self.assertEqual(ranked[0].window.name, month.name)
+        ranked, _ = ud.priority_rows([ud.Card("plan", [month, week], NOW)], NOW)
+        self.assertEqual(ranked[0].window.name, week.name)
+        gemini = ud.Window("gemini", 91.21, NOW + dt.timedelta(hours=19.83), duration_s=7 * 86400)
+        metu = ud.Window("metu", 7.4, NOW + dt.timedelta(days=5.65), duration_s=7 * 86400)
+        copilot = ud.Window("copilot", 0.6, NOW + dt.timedelta(days=12.82), duration_s=31 * 86400)
+        ranked2, _ = ud.priority_rows([ud.Card("plan", [copilot, metu, gemini], NOW)], NOW)
+        self.assertEqual([r.window.name for r in ranked2], ["gemini", "metu", "copilot"])
 
     def test_count_refresh_changes_only_tokens(self):
         """Replicata: attach a new token reading to a half-spent Codex week alongside a Copilot month.
@@ -1504,7 +1511,7 @@ class OutputQuals(unittest.TestCase):
         page = ud.html_page(cards, at=NOW)
         self.assertIn(">1,000,000<", page)
         after = self.rows(page)
-        self.assertEqual(list(before), ["Copilot", "Codex"])
+        self.assertEqual(list(before), ["Codex", "Copilot"])
         self.assertEqual(list(after), list(before))
         for name in before:
             self.assertEqual(re.findall(r'class="(?:fill|now)" style="[^"]+"', before[name]),
@@ -1565,15 +1572,15 @@ class OutputQuals(unittest.TestCase):
     def test_only_spendable_quota_contributes_to_pace(self):
         """Replicata: halfway through the week, Fable is 40% used and 20% lost to other models;
         another window just hit its reset with 100% left, and a third hit reset exhausted (100% used).
-        Expectata: Fable needs 0.8× normal, the non-exhausted elapsed window gets infinite pace (ranked
-        first), and the exhausted elapsed window has no pace (ranked last).
-        Resultata if red: lost quota inflates pace, elapsed idle quota drops to the bottom, or exhausted rises."""
+        Expectata: Fable has urgency 0.8 / 3.5 per day, the non-exhausted elapsed window gets infinite
+        urgency (ranked first), and the exhausted elapsed window has None (ranked last).
+        Resultata if red: lost quota inflates urgency, elapsed idle quota drops to bottom, or exhausted rises."""
         fable = ud.Window("Fable weekly", 40, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400, lost_pct=20)
         old = ud.Window("old", 0, NOW, duration_s=7 * 86400)
         done = ud.Window("done", 100, NOW, duration_s=7 * 86400)
-        self.assertAlmostEqual(ud.required_pace(fable, NOW), 0.8)
-        self.assertEqual(ud.required_pace(old, NOW), math.inf)
-        self.assertIsNone(ud.required_pace(done, NOW))
+        self.assertAlmostEqual(ud.urgency(fable, NOW), 0.8 / 3.5)
+        self.assertEqual(ud.urgency(old, NOW), math.inf)
+        self.assertIsNone(ud.urgency(done, NOW))
         card = ud.Card("plan", [done, fable, old], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual([r.window.name for r in ranked], ["old", "Fable weekly", "done"])
@@ -1582,7 +1589,7 @@ class OutputQuals(unittest.TestCase):
         """Replicata: two overdue windows (-5h and -2h), a shared-deadline pair (80% vs 20% used),
         and an almost-expiring running window (+10s, 50% used), plus an unfiltered past expiry.
         Expectata: overdue windows rank above running windows, longest-overdue first; identical overdue
-        deadlines prefer more remaining quota; past expiry in required_pace raises AssertionError.
+        deadlines prefer more remaining quota; past expiry in urgency raises AssertionError.
         Resultata if red: overdue order inverts, shared-deadline tie ignores remaining quota, or dead credit passes."""
         idle5 = ud.Window("idle5", 0, NOW - dt.timedelta(hours=5), duration_s=7 * 86400)
         idle2_more = ud.Window("idle2_more", 20, NOW - dt.timedelta(hours=2), duration_s=7 * 86400)
@@ -1592,7 +1599,7 @@ class OutputQuals(unittest.TestCase):
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual([r.window.name for r in ranked], ["idle5", "idle2_more", "idle2_less", "tight"])
         with self.assertRaises(AssertionError):
-            ud.required_pace(tight, NOW, expiries=(NOW,))
+            ud.urgency(tight, NOW, expiries=(NOW,))
 
     def test_ticks_share_a_clock_at_fetch(self):
         """Replicata: a 30-day bar, an untimed bar and a missing reading.
@@ -1622,6 +1629,51 @@ class OutputQuals(unittest.TestCase):
             countdown = re.search(r'<span class="reset"[^>]*>', row)[0]
             self.assertIn(f'title="{ud.local(reset)}"', countdown)
             self.assertIn(reset.astimezone(ud.TZ).tzname(), countdown)
+
+    def test_reset_tooltips_and_footer_separation(self):
+        """Replicata: render both a future reset (with default empty reset_tip and an edited non-empty
+        reset_tip) and an elapsed idle reset, plus inspect footer CSS.
+        Expectata: future countdown uses 'till reset' with optional reset_tip on a new line when non-empty;
+        elapsed countdown uses 'idle' with idle_tip on a new line; footer has top border and >= 40px gap.
+        Resultata if red: idle timer lacks copy/tooltip, reset_tip is ignored, or footer sits flush on rows."""
+        future = ud.Window("168h", 20, NOW + dt.timedelta(hours=5), duration_s=7 * 86400)
+        past = ud.Window("168h", 0, NOW - dt.timedelta(hours=3), duration_s=7 * 86400)
+        page = ud.html_page([ud.Card("OpenAI Codex", [future], NOW), ud.Card("Codex METU", [past], NOW)], at=NOW)
+        rows = self.rows(page)
+        self.assertIn(f'title="{ud.local(future.resets_at)}"', rows["Codex"])
+        self.assertIn("</time> till reset", rows["Codex"])
+        self.assertIn(f'title="{ud.local(past.resets_at)}&#10;{ud.html.escape(ud.L["idle_tip"])}"', rows["METU Codex"])
+        self.assertIn("</time> idle", rows["METU Codex"])
+        with mock.patch.dict(ud.L, {"reset_tip": "Custom reset note."}):
+            custom = self.rows(ud.html_page([ud.Card("OpenAI Codex", [future], NOW)], at=NOW))["Codex"]
+        self.assertIn(f'title="{ud.local(future.resets_at)}&#10;Custom reset note."', custom)
+        style = page[page.index("<style>"):page.index("</style>")]
+        self.assertRegex(style, r"footer\s*\{[^}]*border-top:\s*1px solid var\(--track-ring\)")
+        self.assertRegex(style, r"footer\s*\{[^}]*padding-top:\s*20px")
+
+    def test_active_services_highlights_signed_in_multi_account_rows(self):
+        """Replicata: default ~/.claude.json is signed into Claude plan and ~/.codex/auth.json into Codex METU.
+        Expectata: active_services() returns {'Claude plan', 'Codex METU'}; write_dashboard() adds is-active
+        only to Claude Fable, Claude non-Fable and METU Codex (not inactive siblings or single-account providers);
+        corrupt ~/.claude.json fails loudly instead of silently swallowing JSON errors.
+        Resultata if red: wrong rows are highlighted, single-account rows get highlighted, or errors vanish."""
+        h = Home(duet={"used_usd": 100, "limit_usd": 500, "updated": NOW.isoformat()})
+        with open(os.path.join(h.dir, ".claude.json"), "w", encoding="utf-8") as f:
+            json.dump({"oauthAccount": {"organizationUuid": ud.CLAUDE_LOGINS["Claude plan"].org}}, f)
+        os.makedirs(os.path.join(h.dir, ".codex"), exist_ok=True)
+        with open(os.path.join(h.dir, ".codex", "auth.json"), "w", encoding="utf-8") as f:
+            json.dump({"tokens": {"account_id": ud.CODEX_LOGINS["Codex METU"].account}}, f)
+        with h.env(), mock.patch.object(ud, "fetch_json", lambda u, hdr: CLAUDE_FIXTURE):
+            self.assertEqual(ud.active_services(), {"Claude plan", "Codex METU"})
+            ud.write_dashboard()
+            page = Path(ud.html_path()).read_text(encoding="utf-8")
+            with open(os.path.join(h.dir, ".claude.json"), "w", encoding="utf-8") as f:
+                f.write("{bad json")
+            with self.assertRaises(json.JSONDecodeError):
+                ud.active_services()
+        rows = self.rows(page)
+        active = {label for label, html_row in rows.items() if re.match(r'[^"]*is-active', html_row)}
+        self.assertEqual(active, {"Claude Fable", NON_FABLE, "METU Codex"})
 
     def test_age_and_solid_tick_belong_to_the_reading(self):
         """Replicata: redraw a minute and three seconds after a 2-hour reading at halfway.
@@ -1675,16 +1727,16 @@ class OutputQuals(unittest.TestCase):
         ranked_fb, _ = ud.priority_rows([c_fb], at_fb)
         self.assertEqual([r.window.name for r in ranked_fb], ["earlier_pdt", "later_pst"])
 
-    def test_required_pace_and_dst_window_start(self):
+    def test_urgency_and_dst_window_start(self):
         """Replicata: a normal window, a zero duration, and a window across spring-forward.
-        Expectata: accurate multiplier, rejection of zero duration,
+        Expectata: accurate pace velocity (dp/dt in ×/day), rejection of zero duration,
         and an exact UTC span across DST."""
         from zoneinfo import ZoneInfo
         at = dt.datetime(2026, 12, 13, 0, 0, tzinfo=UTC)
         w = ud.Window("7d", 30.0, at + dt.timedelta(days=3.5), duration_s=7 * 86400)
-        self.assertAlmostEqual(ud.required_pace(w, at), 1.4)
+        self.assertAlmostEqual(ud.urgency(w, at), 1.4 / 3.5)
         with self.assertRaises(AssertionError):
-            ud.required_pace(ud.Window("bad", 10.0, at + dt.timedelta(days=1), duration_s=0), at)
+            ud.urgency(ud.Window("bad", 10.0, at + dt.timedelta(days=1), duration_s=0), at)
         la = ZoneInfo("America/Los_Angeles")
         resets_pdt = dt.datetime(2027, 4, 1, 0, 0, tzinfo=la)
         dur = 31 * 86400
@@ -1696,7 +1748,7 @@ class OutputQuals(unittest.TestCase):
         self.assertEqual(ud.diff_s(t_pdt, t_pst), 23 * 3600)
         w_dst = ud.Window("7d", 0.0, t_pdt, duration_s=7 * 86400)
         self.assertAlmostEqual(ud.ideal_pct(w_dst, t_pst), 100.0 * (1.0 - 23.0 / 168.0), places=4)
-        self.assertAlmostEqual(ud.required_pace(w_dst, t_pst), 168.0 / 23.0, places=4)
+        self.assertAlmostEqual(ud.urgency(w_dst, t_pst), (168.0 / 23.0) / (23.0 / 24.0), places=4)
 
     def test_format_pct(self):
         """Replicata: format_pct across float noise, whole numbers, negative zero, [99.95, 100.0), and >100%.
@@ -1898,7 +1950,8 @@ class OutputQuals(unittest.TestCase):
         allowed_re = re.compile(
             r"^(?:"
             r"—"
-            r"|(?:—|−?(?:\d+[dhms]\u2009)*\d+s) till reset"
+            r"|(?:—|(?:\d+[dhms]\u2009)*\d+s) till reset"
+            r"|−(?:\d+[dhms]\u2009)*\d+s idle"
             r")$"
         )
         self.assertIn('<span class="reset is-muted">— till reset</span>', rows["Claude Duet"])
@@ -2143,7 +2196,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
                 self.assertIn(self.send(handler, request.encode() + body)[0], (403, 404))
             ud.write_dashboard(cards, fetched={c.service: at for c in cards})
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
-            self.assertEqual(next(iter(self.rows(page))), "Copilot")
+            self.assertEqual(next(iter(self.rows(page))), "Codex")
             self.assertEqual(self.fetched_ms(page), int(NOW.timestamp() * 1000))
             self.assertEqual(path.read_text(), original)
             fetch.assert_not_called()
@@ -2490,12 +2543,12 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
     def test_countdown_subsecond_past_is_past(self):
         """Replicata: a reset 0.5s ago (one with 90% left, one exhausted at 100%).
-        Expectata: the unspent window gets infinite pace (and tick shows −1s); the exhausted one has None.
+        Expectata: the unspent window gets infinite urgency (and tick shows −1s); the exhausted one has None.
         Resultata if red: a just-past reset drops out of top urgency or raises ZeroDivisionError."""
         w = ud.Window("168h", 10, NOW - dt.timedelta(milliseconds=500), duration_s=7 * 86400)
         done = ud.Window("168h", 100, NOW - dt.timedelta(milliseconds=500), duration_s=7 * 86400)
-        self.assertEqual(ud.required_pace(w, NOW), math.inf)
-        self.assertIsNone(ud.required_pace(done, NOW))
+        self.assertEqual(ud.urgency(w, NOW), math.inf)
+        self.assertIsNone(ud.urgency(done, NOW))
 
     def test_server_leaves_durations_to_tick(self):
         """Replicata: render a timed bar, then look inside each element whose text tick() rewrites.
