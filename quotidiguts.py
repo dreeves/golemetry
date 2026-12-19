@@ -22,7 +22,6 @@ import os
 import platform
 import queue
 import re
-import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -53,37 +52,23 @@ SOURCE = os.path.abspath(__file__)
 REVISION = os.stat(SOURCE).st_mtime_ns
 
 L = { # stringles
-    # TODO: Accessible action for refreshing the source of this row.
-    "refresh": "Renova · {label}",
-    # TODO: Latest expected time the stored login will work.
-    "login_until": "Tessera valet ad summum usque ad {date}",
-    "copy_login": "Command to log in again",
-    "copied": "Copied! Run that, then hit ↻",
-    # TODO: The browser denied clipboard access. Select and copy the command by hand.
-    "copy_failed": "Mandatum manu exscribe.",
+    # Accessible action for refreshing the source of this row.
+    "refresh": "Refresh · {label}",
     "resets": "Free resets: {count}",
-    # TODO: Time left to redeem the free reset.
-    "expires": "Exspirat post",
-    # TODO: Link to check reset inventory in Claude's usage settings.
-    "claude_resets": "Renovationes gratuitae apud Claude ↗",
-    # TODO: Extra usage billed to the account, shared by all its models.
-    "extra": "Usus additus totius rationis: {amount}",
-    # TODO: Unscaled provider units when currency precision isn't specified.
-    "units": "unitates",
-    # TODO: Credits as the unit of the individual spending cap.
-    "credits": "credita",
-    # TODO: Remaining paid credit balance, distinct from spend.
-    "balance": "Credita reliqua: {amount}",
+    # Link to check reset inventory in Claude's usage settings.
+    "claude_resets": "Check Claude free resets ↗",
+    # Extra usage billed to the account, shared by all its models.
+    "extra": "Extra usage: {amount}",
+    # Unscaled provider units when currency precision isn't specified.
+    "units": "units",
+    # Credits as the unit of the individual spending cap.
+    "credits": "credits",
     "preview_alt": "A Q-shaped clock with progress bars",
     "fable_limit": "Exceeding this eats into Fable's quota (this is wasteful if we prefer Fable to Opus)",
     "tokens": "Tokens consumed",
-    # TODO: Account, previous seven calendar days, lifetime.
-    "account": "Ratio",
+    "account": "Account",
     "recent": "Last 7 days",
     "lifetime": "All time",
-    # TODO: Fraction of days reported. Daily counts can lag and don't measure quota. A dash means no data.
-    "token_help": ("n/7 = dies relati. Numeri dierum serius advenire possunt. "
-                   "Hi numeri limites non indicant. — Nulla data."),
     "weekly_total": "{total:g}% of total weekly quota used",
     "bad_split": "Some kind of error about how Fable should be allocated half the weekly Claude quota.",
     # "No number yet. Click the — to enter used/limit."
@@ -104,8 +89,8 @@ L = { # stringles
     "codex_missing": "Programma `codex` in PATH non inventum.",
     # "codex app-server didn't respond in {s} seconds."
     "codex_timeout": "codex app-server non respondit intra {s} secundas.",
-    # TODO: Codex could not return token counts, with the failing RPC and kind of error.
-    "token_error": "Numerus signorum deest (account/usage/read · {error}).",
+    # Codex could not return token counts, with the failing RPC and kind of error.
+    "token_error": "Codex error: {error}",
     # "codex app-server quit without replying."
     "codex_eof": "codex app-server sine responso exiit.",
     # "No Codex login found: {folder} is missing. To make one: mkdir {folder} && CODEX_HOME={folder} codex login"
@@ -139,8 +124,7 @@ class ClaudeLogin:
 # login in Claude Code's default folder, ~/.claude, which `/` → Switch account replaces.
 CLAUDE_LOGINS = {
     "Claude plan": ClaudeLogin(".claude-personal", "b97f0e93-1763-4e81-8cf4-64989d5c3510", "Claude"),
-    # TODO: METU labels proposed by Opus, awaiting the human's approval: the METU Atlas Group login's
-    # weekly pool here, and its Fable and non-Fable halves in BAR_META.
+    # See README about generalizing / not hardcoding these.
     "Claude METU": ClaudeLogin(".claude-metu", "e93a0f06-c81a-4c16-a925-458115d363d5", "METU"),
 }
 
@@ -156,8 +140,7 @@ class CodexLogin:
 # ChatGPT app replaces.
 CODEX_LOGINS = {
     "OpenAI Codex": CodexLogin(".codex-personal", "7b0d0bad-68cc-43bc-981f-3a5df4a32504"),
-    # TODO: METU names proposed by Fable, awaiting the human's approval: this service's name, and its
-    # bar's label in BAR_META.
+    # See README about generalizing / not hardcoding these.
     "Codex METU": CodexLogin(".codex-metu", "a1f2d114-7ac7-4426-954e-3482d2549ca7"),
 }
 
@@ -196,13 +179,19 @@ class TokenUsage:
     error: str | None = None
 
 
+# Web usage settings page linked by each service's header pill(s), when one exists.
+USAGE_URL = {
+    **dict.fromkeys((*CLAUDE_LOGINS, "Claude Duet"), "https://claude.ai/settings/usage"),
+    **dict.fromkeys(CODEX_LOGINS, "https://chatgpt.com/codex/settings/usage"),
+    "GitHub Copilot": "https://github.com/settings/billing",
+}
+
 @dataclasses.dataclass(frozen=True)
 class Benefits:
     """Account-wide banked resets and paid usage. Neither is a recurring quota window."""
     resets: int | None = None  # Unknown if the provider omitted the summary.
     expiries: tuple[dt.datetime, ...] = ()  # Earliest first. Codex can return fewer dates than resets.
     extra: str = ""  # Amount spent, with its unit.
-    balance: str | None = None  # Credits left, never counted as spend.
     budget: str = ""  # Cap and fraction spent when known.
 
 
@@ -214,7 +203,6 @@ class Card:
     error: str | None = None
     benefits: Benefits = Benefits()
     tokens: TokenUsage | None = None
-    login_until: dt.datetime | None = None
     allowed: bool | None = None  # Codex's permission for ordinary included usage, independent of rounding.
 
 
@@ -414,9 +402,7 @@ def claude_token(login):
         where, oauth = read_claude_login(login)
     assert epoch(oauth["expiresAt"] / 1000) > now(), L["claude_stale_login"].format(
         where=where, folder=folder, exe=claude_exe(), said=said)
-    token = token_str(oauth["accessToken"], L["claude_no_login"].format(where=where))
-    deadline = oauth.get("refreshTokenExpiresAt")
-    return token, epoch(num(deadline) / 1000) if deadline is not None else None
+    return token_str(oauth["accessToken"], L["claude_no_login"].format(where=where))
 
 
 def check_extra_usage(eu):
@@ -496,19 +482,23 @@ def claude_benefits(eu):
     pct = eu.get("utilization")
     fraction = f"{used_2dp(pct):g}%" if pct is not None else ""
     if eu.get("used_credits") is None:
-        return Benefits(extra=fraction)
+        return Benefits(extra=fraction if pct else "")
     dp = eu.get("decimal_places")
     # A currency code alone cannot tell us how this response encodes minor units.
     scaled = dp is not None and eu.get("currency") is not None
-    unit = eu["currency"] if scaled else L["units"]
+    currency = eu["currency"] if scaled else None
 
     def amount(n):
         return f"{decimal.Decimal(str(n)).scaleb(-dp):.{dp}f}" if scaled else str(n)
 
-    spent = f'{unit} {amount(eu["used_credits"])}'
+    def money(n):
+        return f"${amount(n)}" if currency == "USD" else f"{currency or L['units']} {amount(n)}"
+
+    spent = "" if eu["used_credits"] == 0 and not pct and (currency == "USD" or eu.get("monthly_limit") is None) else money(eu["used_credits"])
     budget = ""
     if eu.get("monthly_limit") is not None:
-        budget += f' / {amount(eu["monthly_limit"])}'
+        cap = f"${amount(eu['monthly_limit'])}" if currency == "USD" else amount(eu["monthly_limit"])
+        budget += f" / {cap}"
     if fraction:
         budget += f" · {fraction}"
     return Benefits(extra=spent, budget=budget)
@@ -516,11 +506,11 @@ def claude_benefits(eu):
 
 def claude_card(service):
     def read():
-        token, until = claude_token(CLAUDE_LOGINS[service])
+        token = claude_token(CLAUDE_LOGINS[service])
         data = fetch_json(CLAUDE_USAGE_URL, {
             "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
             "Content-Type": "application/json", "User-Agent": "usage-dashboard"})
-        return *parse_claude(data), {"benefits": claude_benefits(data.get("extra_usage")), "login_until": until}
+        return *parse_claude(data), {"benefits": claude_benefits(data.get("extra_usage"))}
     return make_card(service, read)
 
 
@@ -687,19 +677,24 @@ def codex_benefits(r):
                                     and c["expiresAt"] is not None))
             assert len(expiries) <= count
     limits = r["rateLimits"]
-    funds = limits["credits"]
-    balance = None
-    if funds is not None and (funds["hasCredits"] or funds["unlimited"]):
-        balance = "∞" if funds["unlimited"] else funds["balance"]
-        assert balance is None or isinstance(balance, str)
     cap = limits.get("individualLimit")
     extra = budget = ""
     if cap is not None:
-        unit = {"usd": "USD", "credit": L["credits"]}[cap.get("unit", "credit")]
-        limit = "∞" if cap["limit"] == "unlimited" else cap["limit"]
-        extra = f'{unit} {cap["used"]}'
-        budget = f' / {limit}'
-    return Benefits(count, expiries, extra, balance, budget)
+        unit = cap.get("unit", "credit")
+        assert unit in ("usd", "credit"), f"unknown individualLimit unit: {unit!r}"
+        used, raw_limit = cap["used"], cap["limit"]
+        assert isinstance(used, (str, int, float)) and not isinstance(used, bool), f"used: {used!r}"
+        assert isinstance(raw_limit, (str, int, float)) and not isinstance(raw_limit, bool), f"limit: {raw_limit!r}"
+        used_num = decimal.Decimal(str(used))
+        assert used_num.is_finite() and used_num >= 0, f"used: {used!r}"
+        limit = "∞" if raw_limit == "unlimited" else raw_limit
+        if unit == "usd":
+            extra = "" if used_num == 0 else f"${used}"
+            budget = f' / {"∞" if limit == "∞" else f"${limit}"}'
+        else:
+            extra = "" if used_num == 0 and limit == "∞" else f'{L["credits"]} {used}'
+            budget = f" / {limit}"
+    return Benefits(count, expiries, extra, budget)
 
 
 def codex_card(service):
@@ -776,7 +771,7 @@ def parse_copilot(d):
 def copilot_benefits(d):
     premium = d["quota_snapshots"].get("premium_interactions", {})
     used = premium.get("overage_count")
-    if used is None or (num(used) == 0 and not premium.get("overage_permitted")):
+    if used is None or num(used) == 0:
         return Benefits()
     return Benefits(extra=f'{L["units"]} {used}')
 
@@ -887,36 +882,44 @@ def live_benefits(card, at):
     return dataclasses.replace(b, resets=b.resets - expired, expiries=live) if expired else b
 
 
+def reset_urgency(resets, expiries, at):
+    """CSS state class for a row's free-reset pill: muted at 0/unknown, orange <= 7d, red <= 1d."""
+    if not resets:
+        return " is-muted"
+    left = diff_s(expiries[0], at) if expiries else math.inf
+    if left <= 86400:
+        return " is-urgent"
+    if left <= 7 * 86400:
+        return " is-soon"
+    return ""
+
+
 def benefits_html(card, at):
-    """Two views of the same account facts, short in the header and complete under the chart."""
+    """Header pills for free resets and extra usage, always shown (grayed out when zero or unreported)."""
     b = live_benefits(card, at)
     e = html.escape
-    badges, details = [], []
+    url = USAGE_URL.get(card.service)
 
-    def badge(kind, text, tip):
-        badges.append(f'<span class="benefits-badge {kind}" data-tip="{e(tip)}" tabindex="0" '
-                      f'aria-label="{e(tip)}">{e(text)}</span>')
+    def pill(cls, text, tip, href=None, attrs=""):
+        t = e(tip)
+        if href:
+            return (f'<a class="benefits-badge {cls}" href="{e(href)}" target="_blank" '
+                    f'rel="noopener noreferrer" data-tip="{t}" aria-label="{t}"{attrs}>{e(text)}</a>')
+        return f'<span class="benefits-badge {cls}" data-tip="{t}" tabindex="0" aria-label="{t}"{attrs}>{e(text)}</span>'
 
-    if b.resets is not None:
-        count = L["resets"].format(count=b.resets)
-        if b.resets:
-            badge("reset-credit", f"↺ {b.resets}", "\n".join([count, *map(local, b.expiries)]))
-        dates = "".join(f'<span class="expiry" data-date="{e(local(t))}">{e(L["expires"])} '
-                        f'<time data-resets-at="{int(t.timestamp() * 1000)}"></time> ({e(local(t))})</span>'
-                        for t in b.expiries)
-        details.append(f'<span class="reset-credit" data-count="{b.resets}"><span>{e(count)}</span>{dates}</span>')
-    if card.service in CLAUDE_LOGINS:
-        details.append('<a class="reset-credit" href="https://claude.ai/settings/usage" target="_blank" '
-                       f'rel="noopener noreferrer">{e(L["claude_resets"])}</a>')
-    if b.extra:
-        spend = L["extra"].format(amount=b.extra + b.budget)
-        badge("extra-usage", b.extra, spend)
-        details.append(f'<span class="extra-usage">{e(spend)}</span>')
-    if b.balance:
-        balance = L["balance"].format(amount=b.balance)
-        badge("extra-usage", f"◈ {b.balance}", balance)
-        details.append(f'<span class="extra-usage">{e(balance)}</span>')
-    return "".join(badges), f'<span class="benefits-details">{"".join(details)}</span>' if details else ""
+    count_str = "—" if b.resets is None else str(b.resets)
+    reset_tip = (L["claude_resets"] if b.resets is None and card.service in CLAUDE_LOGINS
+                 else "\n".join([L["resets"].format(count=count_str), *map(local, b.expiries)]))
+    expiries_json = json.dumps([[int(t.timestamp() * 1000), local(t)] for t in b.expiries], separators=(",", ":"))
+    reset_attrs = "" if b.resets is None else f' data-count="{b.resets}" data-expiries="{e(expiries_json)}"'
+    reset_pill = pill("reset-credit" + reset_urgency(b.resets, b.expiries, at), f"↺ {count_str}",
+                      reset_tip, href=url if card.service in CLAUDE_LOGINS else None, attrs=reset_attrs)
+
+    extra_text = b.extra or "$0"
+    extra_tip = L["extra"].format(amount=extra_text + b.budget)
+    extra_cls = "extra-usage" if b.extra else "extra-usage is-muted"
+    extra_pill = pill(extra_cls, extra_text, extra_tip, href=url)
+    return reset_pill + extra_pill
 
 
 def burst_for(card, w):
@@ -935,19 +938,17 @@ def waiting(card, b, at):
 def burst_html(card, w, at):
     b = burst_for(card, w)
     if w.burst or b is None or b.used_pct is None:
-        return "", ""
+        return ""
     pct = format_pct(b.used_pct, card.service)
     hours = b.duration_s / 3600
-    text = f"{hours:g} h · {pct}"
+    tip = f"{hours:g} h · {pct}"
     countdown = ""
-    tip = text
     if b.resets_at is not None:
         tip += " · " + local(b.resets_at)
         countdown = f'<time data-resets-at="{int(b.resets_at.timestamp() * 1000)}"></time>'
     wait = countdown if exhausted(b) and waiting(card, b, at) else ""
     return (f'<span class="burst" data-tip="{html.escape(tip)}" style="--used:{clamp(b.used_pct)}%">'
-            f'<i aria-hidden="true"></i>{wait}</span>',
-            f'<span class="burst-detail">{text} {countdown}</span>')
+            f'<i aria-hidden="true"></i>{wait}</span>')
 
 
 def priority_rows(cards, at=None):
@@ -1004,8 +1005,8 @@ def record_history(directory, cards):
 def disclosure(card, w, label, history, extra):
     """The disclosure follows its row through reordering and even an error or a quota reset."""
     key = "/".join(urllib.parse.quote(k, safe="") for k in (card.service, label))
-    # TODO: Accessible name for this bar's usage history.
-    name = f"Historia usus · {html.escape(label)}"
+    # Accessible name for this bar's usage history.
+    name = f"Usage history · {html.escape(label)}"
     plot = ""
     if w.used_pct is not None:
         samples = [(card.as_of.timestamp(), w.used_pct)] if history is None else history[history_key(card, w)]
@@ -1025,7 +1026,7 @@ def _plot(samples, w, name, percent):
         samples = [(t, p) for t, p in samples if t >= first]
         target = '<line class="target" x1="0" y1="100" x2="100" y2="{top}"/>'
         # Evenly paced usage at the selected reading.
-        legend = '<span class="pace-key"><b></b></span>'
+        legend = '<span class="pace-key"></span>'
     ceiling = max(100, max(p for _, p in samples))
     top = 100 - 10000 / ceiling
 
@@ -1035,7 +1036,7 @@ def _plot(samples, w, name, percent):
     points = " ".join(f"{x(t):.6f},{100 - 100 * max(0, p) / ceiling:.6f}" for t, p in samples)
     values = html.escape(json.dumps([(int(t * 1000), percent(p)) for t, p in samples], separators=(",", ":")))
     # Actual quota usage at the selected reading.
-    actual = '<span class="usage-key"><b></b></span>'
+    actual = '<span class="usage-key"></span>'
     return (
         f'<figure data-values="{values}" data-start="{int(first * 1000)}" data-end="{int(last * 1000)}">'
         f'<div class="plot" role="slider" tabindex="0" aria-label="{name}" aria-valuemin="0" '
@@ -1101,7 +1102,7 @@ GRAPH_CSS = """
 .trend .dates:not([hidden]) { display: flex; justify-content: space-between; margin: 9px 0 0 36px; font-size: 10px; }
 .trend figcaption { display: flex; flex-wrap: wrap; gap: 3px 12px; align-items: baseline; margin-top: 9px; }
 .trend figcaption > span:first-child { margin-right: auto; }
-.trend figcaption b { font-weight: 500; color: var(--text); }
+.usage-key, .pace-key { font-weight: 500; color: var(--text); }
 @media (max-width: 460px) {
   .trend figcaption > span:first-child { flex-basis: 100%; }
 }
@@ -1144,7 +1145,7 @@ GRAPH_JS = """
     const points = plot.querySelector("polyline").points;
     const dot = plot.querySelector("i");
     const caption = fig.querySelector("figcaption");
-    const target = caption.querySelector(".pace-key b");
+    const target = caption.querySelector(".pace-key");
     const last = values.length - 1;
     let selected;
     function select(index) {
@@ -1154,7 +1155,7 @@ GRAPH_JS = """
       dot.style.top = y + "%";
       const [time, usage] = values[selected];
       caption.firstChild.textContent = sampleDate.format(time);
-      caption.querySelector(".usage-key b").textContent = usage;
+      caption.querySelector(".usage-key").textContent = usage;
       if (target) target.textContent = x.toFixed(1) + "%";
       plot.setAttribute("aria-valuenow", selected);
       plot.setAttribute("aria-valuetext", Array.from(caption.children, c => c.textContent).join(", "));
@@ -1198,43 +1199,11 @@ def error_bars(service):
     return [meta for (svc, _), meta in BAR_META.items() if svc == service] or [(service, "--text-muted")]
 
 
-def login_command(service):
-    """Only fixed commands and local paths. Provider error messages never become shell input."""
-    if service in CLAUDE_LOGINS:
-        folder = shlex.quote(home(CLAUDE_LOGINS[service].config_dir))
-        exe = find_claude()
-        return f"CLAUDE_CONFIG_DIR={folder} {shlex.quote(exe)} auth login" if exe else ""
-    if service in CODEX_LOGINS:
-        folder = shlex.quote(home(CODEX_LOGINS[service].home))
-        return f"CODEX_HOME={folder} codex login"
-    if service == "Antigravity":
-        exe = shutil.which("agy", path=os.pathsep.join([os.environ.get("PATH", ""), home(".gemini", "bin")]))
-        return f"{shlex.quote(exe)} login" if exe else ""
-    return {"GitHub Copilot": "gh auth login"}.get(service, "")
-
-
-def login_html(card):
-    until = getattr(card, "login_until", None)
-    if not card.error and until is None:
-        return ""
-    parts = []
-    if card.error:
-        parts.append('<div class="diagnostic" role="status"></div>')
-    if until:
-        parts.append(html.escape(L["login_until"].format(date=local(until))))
-    command = login_command(card.service)
-    if command:
-        parts.append(f'<button type="button" class="copy-login">{html.escape(L["copy_login"])}</button>'
-                     f'<code class="login-command"{"" if card.error else " hidden"}>{html.escape(command)}</code>')
-    return f'<div class="login">{"".join(parts)}</div>'
-
-
 def token_table(cards, at):
     """Compare reported activity over the same calendar dates, independent of the rolling quotas."""
     e = html.escape
     end = at.astimezone(dt.timezone.utc).date()
     start = end - dt.timedelta(days=7)
-    dates = f"{start} – {end - dt.timedelta(days=1)}"
 
     def count(n):
         return "—" if n is None else f"{n:,}"
@@ -1246,14 +1215,13 @@ def token_table(cards, at):
         t = getattr(c, "tokens", None) or TokenUsage()
         days = [n for day, n in (t.daily or {}).items() if start <= day < end]
         label, _ = bar_meta(c, "168h")
-        recent = f'{count(sum(days))}<small>{len(days)}/7</small>' if days else count(None)
+        recent = count(sum(days)) if days else count(None)
         rows.append(f'<tr><th scope="row">{e(label)}</th><td>{recent}</td>'
                     f'<td>{count(t.lifetime)}</td></tr>')
         if t.error:
             rows.append(f'<tr><td colspan="3" class="diagnostic">{e(t.error)}</td></tr>')
     return (f'<table><thead><tr><th>{e(L["account"])}</th><th>{e(L["recent"])}</th>'
-            f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
-            f'<p>{dates} UTC · {e(L["token_help"])}</p>')
+            f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
 def html_page(cards, at=None, fetched=None, history=None):
@@ -1272,13 +1240,6 @@ def html_page(cards, at=None, fetched=None, history=None):
                 '<path d="M19.08 15.15A7.75 7.75 0 1 1 18.57 7.89"/>'
                 f'<polyline points="18.57 3.29 18.57 7.89 13.97 7.89"/></svg>{age}</button>')
 
-    def fable_marks(w, fable, ideal, filled):
-        stripes = ""
-        # Use the same percentage as the fill so rounding can't trigger a zero-width warning.
-        if ideal is not None and 0 < ideal < 100 and w.resets_at > at and not exhausted(fable) and filled > ideal:
-            stripes = f'<div class="ahead" style="left:{ideal}%;width:{filled - ideal}%"></div>'
-        return stripes, f'<div class="fable-limit" title="{e(L["fable_limit"])}"></div>'
-
     def render_row(card, label, color_var, w):
         used_pct = w.used_pct
         is_error = used_pct is None
@@ -1290,14 +1251,9 @@ def html_page(cards, at=None, fetched=None, history=None):
                     f'<span class="reset" title="{e(local(w.resets_at))}">'
                     f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time> till reset</span>')
         ideal = ideal_pct(w, card.as_of)
-        fill_el = limit_el = ""
-        if not is_error:
-            filled = clamp(used_2dp(used_pct))
-            fill_el = f'<div class="fill" style="width:{filled}%"></div>'
-            if w.name == "seven_day" and (fable := fable_window(card)):
-                stripes, limit_el = fable_marks(w, fable, ideal, filled)
-                fill_el += stripes
-        clip_cls = "clip lost" if w.lost_pct else "clip"
+        fill_el = "" if is_error else f'<div class="fill" style="width:{clamp(used_2dp(used_pct))}%"></div>'
+        limit_el = (f'<div class="fable-limit" title="{e(L["fable_limit"])}"></div>'
+                    if not is_error and w.name == "seven_day" and fable_window(card) else "")
         now_el = ("" if is_error or ideal is None else
                   f'<div class="now" style="left:{ideal}%"></div>'
                   f'<div class="ghost" data-reset-ms="{int(w.resets_at.timestamp() * 1000)}" '
@@ -1310,16 +1266,16 @@ def html_page(cards, at=None, fetched=None, history=None):
         )
         age = (f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" '
                f'data-fetched-at="{int(fetched[card.service].timestamp() * 1000)}"></time>')
-        burst, extra = burst_html(card, w, at)
-        badges, benefits = benefits_html(card, at)
-        trend = disclosure(card, w, label, history, extra + benefits + login_html(card))
+        burst = burst_html(card, w, at)
+        badges = benefits_html(card, at)
+        diag = '<div class="diagnostic" role="status"></div>' if card.error else ""
+        trend = disclosure(card, w, label, history, diag)
         return (
             f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
             f'<div class="row-head">'
             f'<div class="identity"><span class="name" title="{hint}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>{burst}{badges}</div>'
             f'{reset_el}</div>'
-            f'<div class="row-meter"><div class="{clip_cls}" style="--lost:{used_2dp(w.lost_pct)}%">'
-            f'{fill_el}</div>{now_el}{limit_el}'
+            f'<div class="row-meter"><div class="clip">{fill_el}</div>{now_el}{limit_el}'
             f'{pct_el}</div>'
             f'<div class="status">{refresh_button(refresh_path(card.service), age, label)}</div>{trend}</div>'
         )
@@ -1367,7 +1323,6 @@ def html_page(cards, at=None, fetched=None, history=None):
   --err: #D13438;
   --err-bg: #FDF3F3;
   --err-border: rgba(209, 52, 56, 0.42);
-  --err-stripe: rgba(209, 52, 56, 0.14);
   /* Solid fills in both themes keep at least 4.5:1 contrast with the white figures. */
   --c-orange: #CA4E10;
   --c-pink: #C72565;
@@ -1392,7 +1347,6 @@ def html_page(cards, at=None, fetched=None, history=None):
     --err: #EC5B5E;
     --err-bg: #1C1214;
     --err-border: rgba(236, 91, 94, 0.45);
-    --err-stripe: rgba(236, 91, 94, 0.20);
     --c-orange: #BF4204;
     --c-pink: #C22F6E;
     --c-blue: #2E6CD3;
@@ -1459,26 +1413,39 @@ html, body {{
   color: var(--text-muted);
   white-space: nowrap;
 }}
-.benefits-badge:not([hidden]) {{
+[data-tip] {{
+  cursor: help;
+  border-radius: 4px;
+  touch-action: manipulation;
+}}
+[data-tip]:focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
+.benefits-badge {{
   display: inline-flex;
   align-items: center;
   padding: 3px 6px;
   background: var(--hover-bg);
   border-radius: 5px;
+  color: var(--text);
+  text-decoration: none;
 }}
 .benefits-badge.reset-credit {{
-  color: var(--text);
   background: color-mix(in srgb, var(--accent) 10%, var(--bg));
 }}
-.benefits-details {{
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 12px;
-  margin-top: 8px;
+.benefits-badge.is-soon {{
+  color: var(--stale);
+  background: color-mix(in srgb, var(--stale) 14%, var(--bg));
 }}
-.expiry {{ display: block; color: var(--text-muted); }}
-.benefits-details a {{ color: inherit; text-underline-offset: 3px; }}
+.benefits-badge.is-urgent {{
+  color: var(--err);
+  background: color-mix(in srgb, var(--err) 14%, var(--bg));
+}}
+.benefits-badge.is-muted {{
+  color: var(--text-muted);
+  background: var(--hover-bg);
+  opacity: 0.45;
+}}
+.benefits-badge.is-muted:is(:hover, :focus-visible) {{ opacity: 1; }}
+a.benefits-badge {{ cursor: pointer; }}
 .burst i {{
   width: 14px;
   height: 14px;
@@ -1491,25 +1458,7 @@ html, body {{
 .waiting .burst {{ color: var(--stale); }}
 .waiting .row-meter {{ filter: grayscale(1); }}
 .waiting .pct:not(.inside) {{ color: var(--text); }}
-.burst-detail {{ display: block; margin-top: 9px; }}
-.burst-detail time {{ margin-left: 6px; }}
-.login {{ display: grid; justify-items: start; gap: 6px; margin-top: 10px; overflow-wrap: anywhere; }}
-.diagnostic {{ color: var(--err); white-space: pre-wrap; }}
-.login-command {{ padding: 8px; max-width: 100%; background: var(--track); border-radius: 6px; user-select: all; }}
-.copy-login {{
-  background: transparent;
-  color: var(--focus);
-  font: inherit;
-  border: 0;
-  padding: 4px 0;
-  cursor: pointer;
-}}
-[data-tip] {{
-  cursor: help;
-  border-radius: 4px;
-  touch-action: manipulation;
-}}
-[data-tip]:focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
+.diagnostic {{ color: var(--err); white-space: pre-wrap; margin-top: 10px; overflow-wrap: anywhere; }}
 .burst {{ min-width: 24px; justify-content: center; padding-block: 5px; margin-block: -5px; }}
 [role=tooltip] {{
   position: fixed;
@@ -1559,14 +1508,6 @@ html, body {{
   background: var(--track);
   overflow: hidden;
 }}
-.clip::before {{
-  content: "";
-  position: absolute;
-  inset: 0 0 0 auto;
-  width: var(--lost);
-  color: var(--c-pink);
-  background: repeating-linear-gradient(-45deg, currentColor 0 2px, transparent 2px 5px);
-}}
 .clip::after {{
   content: "";
   position: absolute;
@@ -1578,12 +1519,6 @@ html, body {{
 .fill {{
   height: 100%;
   background: var(--accent);
-}}
-.ahead {{
-  position: absolute;
-  inset-block: 0;
-  color: var(--c-orange);
-  background: repeating-linear-gradient(45deg, currentColor 0 3px, var(--bg) 3px 5px);
 }}
 .fable-limit {{
   position: absolute;
@@ -1632,11 +1567,6 @@ span.pct {{ pointer-events: none; }}
 .pct.inside {{ color: white; }}
 .row.is-exhausted .pct.inside {{
   color: color-mix(in srgb, var(--text) 65%, var(--text-muted));
-}}
-.clip:has(.ahead) ~ .pct.inside, .clip.lost ~ .pct:not(.inside) {{
-  color: var(--text);
-  paint-order: stroke fill;
-  -webkit-text-stroke: 3px var(--track);
 }}
 .row-meter:is(:hover, :focus-within) .pct:not(.inside) {{ color: var(--text); }}
 .row-meter:is(:hover, :focus-within) .pct {{ text-shadow: 0 0 currentColor; }}
@@ -1699,7 +1629,6 @@ span.pct {{ pointer-events: none; }}
 }}
 .row.is-error .clip {{
   background-color: var(--err-bg);
-  background-image: repeating-linear-gradient(-45deg, transparent 0 5px, var(--err-stripe) 5px 7px);
   border: 1px dashed var(--err-border);
 }}
 .row.is-error .clip::after {{ display: none; }}
@@ -1724,8 +1653,6 @@ footer table {{
 footer th, footer td {{ padding: 8px 0; border-bottom: 1px solid var(--track-ring); font-weight: 400; }}
 footer th:first-child, footer .diagnostic {{ text-align: left; }}
 footer tbody {{ color: var(--text); }}
-footer small {{ margin-left: 6px; font-size: 10px; color: var(--text-muted); }}
-footer p {{ margin: 9px 0; font-size: 11px; line-height: 1.55; }}
 @media (max-width: 520px) {{
   footer {{ margin-inline: 0; }}
   footer table {{ font-size: 11px; }}
@@ -1814,10 +1741,13 @@ footer p {{ margin: 9px 0; font-size: 11px; line-height: 1.55; }}
   .dot {{ forced-color-adjust: none; background: CanvasText; box-shadow: none; }}
   .row.is-error .dot {{ background: Canvas; box-shadow: inset 0 0 0 2px CanvasText; }}
   .clip {{ border: 1px solid CanvasText; }}
-  .clip::before {{ forced-color-adjust: none; color: CanvasText; }}
   .fill {{ forced-color-adjust: none; background: CanvasText; }}
-  .ahead {{ forced-color-adjust: none; color: CanvasText; --bg: Canvas; }}
   .fable-limit::before {{ border-color: CanvasText; }}
+  .benefits-badge {{ border: 1px solid currentColor; }}
+  .benefits-badge.is-muted {{ opacity: 1; border-style: dotted; }}
+  span.benefits-badge.is-muted {{ color: GrayText; }}
+  .benefits-badge.is-soon {{ border-width: 2px; }}
+  .benefits-badge.is-urgent {{ border-width: 2px; border-style: dashed; }}
   .row.is-exhausted .fill, .row.is-exhausted .dot {{ background: GrayText; opacity: 1; }}
   .now, .row.is-exhausted .now {{ forced-color-adjust: none; background: CanvasText; box-shadow: 0 0 0 1.5px Canvas; }}
   .ghost {{ forced-color-adjust: none; background: CanvasText; }}
@@ -1838,20 +1768,8 @@ footer p {{ margin: 9px 0; font-size: 11px; line-height: 1.55; }}
 <script>
 (() => {{
 {GRAPH_JS}
-  document.querySelectorAll(".login .diagnostic").forEach(el => {{
+  document.querySelectorAll(".trend .diagnostic").forEach(el => {{
     el.textContent = el.closest(".row").dataset.error;
-  }});
-  document.querySelectorAll(".copy-login").forEach(btn => {{
-    btn.onclick = async () => {{
-      const code = btn.nextElementSibling;
-      code.hidden = false;
-      try {{
-        await navigator.clipboard.writeText(code.textContent);
-        btn.textContent = "{L['copied']}";
-      }} catch {{
-        btn.textContent = "{L['copy_failed']}";
-      }}
-    }};
   }});
   const tip = document.getElementById("tip");
   let pinned = null, described = null;
@@ -1880,8 +1798,6 @@ footer p {{ margin: 9px 0; font-size: 11px; line-height: 1.55; }}
     el.removeAttribute("title");
     if (!text) return;
     el.dataset.tip = text;
-    el.tabIndex = 0;
-    el.setAttribute("role", "button");
     if (!el.textContent.trim()) el.setAttribute("aria-label", text);
     el.onfocus = () => describe(el);
     el.onblur = dismiss;
@@ -1889,16 +1805,23 @@ footer p {{ margin: 9px 0; font-size: 11px; line-height: 1.55; }}
       if (event.pointerType === "mouse" && !pinned) describe(el);
     }};
     el.onpointerleave = () => {{ if (!pinned) dismiss(); }};
-    el.onkeydown = event => {{
-      if (event.key === "Enter" || event.key === " ") {{
-        event.preventDefault();
-        el.click();
-      }}
-    }};
+    if (el.tagName !== "A") {{
+      el.tabIndex = 0;
+      el.setAttribute("role", "button");
+      el.onkeydown = event => {{
+        if (event.key === "Enter" || event.key === " ") {{
+          event.preventDefault();
+          el.click();
+        }}
+      }};
+    }}
   }});
   document.addEventListener("click", event => {{
     const el = event.target.closest("[data-tip]");
-    if (!el || el === pinned) return dismiss();
+    if (!el || el.tagName === "A" || el === pinned) {{
+      if (el?.tagName === "A") el.blur();
+      return dismiss();
+    }}
     pinned = el;
     describe(el);
   }});
@@ -1926,19 +1849,23 @@ footer p {{ margin: 9px 0; font-size: 11px; line-height: 1.55; }}
     document.querySelectorAll("[data-resets-at]").forEach(el => {{
       el.textContent = fmtHms((Number(el.dataset.resetsAt) - now) / 1000);
     }});
-    document.querySelectorAll(".expiry time").forEach(el => {{
-      if (now < Number(el.dataset.resetsAt)) return;
-      const inventory = el.closest(".reset-credit");
-      const badge = inventory.closest(".row").querySelector(".benefits-badge.reset-credit");
-      el.parentElement.remove();
-      const n = --inventory.dataset.count;
-      const label = "{L["resets"]}".replace("{{count}}", n);
-      inventory.firstElementChild.textContent = label;
-      badge.hidden = n === 0;
-      badge.textContent = "↺ " + n;
-      const dates = [...inventory.querySelectorAll(".expiry")].map(e => e.dataset.date);
-      badge.dataset.tip = badge.ariaLabel = [label, ...dates].join("\\n");
-      if (described === badge) dismiss();
+    document.querySelectorAll(".reset-credit[data-expiries]").forEach(badge => {{
+      const all = JSON.parse(badge.dataset.expiries);
+      const live = all.filter(([ms]) => ms > now);
+      if (live.length !== all.length) {{
+        const n = Number(badge.dataset.count) - (all.length - live.length);
+        badge.dataset.count = n;
+        badge.dataset.expiries = JSON.stringify(live);
+        badge.textContent = "↺ " + n;
+        const label = {json.dumps(L["resets"]).replace("</", "<\\/")}.replace("{{count}}", n);
+        badge.dataset.tip = badge.ariaLabel = [label, ...live.map(([, d]) => d)].join("\\n");
+        if (described === badge) dismiss();
+      }}
+      const n = Number(badge.dataset.count);
+      const left = live.length ? live[0][0] - now : Infinity;
+      badge.classList.toggle("is-muted", n === 0);
+      badge.classList.toggle("is-urgent", n > 0 && left <= 86400e3);
+      badge.classList.toggle("is-soon", n > 0 && left > 86400e3 && left <= 7 * 86400e3);
     }});
     document.querySelectorAll(".burst time").forEach(el => {{
       el.closest(".row").classList.toggle("waiting", now < Number(el.dataset.resetsAt));

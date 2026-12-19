@@ -88,8 +88,8 @@ for line in sys.stdin:
 
     def test_calendar_coverage(self):
         """Replicata: the source reports two dates including a zero and a third day still in progress.
-        Expectata: show the sum with two days of coverage, beside its UTC date range.
-        Resultata if red: a partial report looks like a complete week, or today leaks into the total."""
+        Expectata: show the sum of completed dates without today's tokens, coverage fraction, or footnote.
+        Resultata if red: today leaks into the total or removed coverage/footnote clutter returns."""
         from quals import NOW, OutputQuals
         date = NOW.date()
         card = OutputQuals.codex_week("OpenAI Codex", 25)
@@ -97,5 +97,6 @@ for line in sys.stdin:
                                          date - dt.timedelta(days=2): 189, date: 305})
         table = ud.token_table([card], NOW)
         self.assertIn("189", table)
-        self.assertIn("2/7", table)
-        self.assertIn("UTC", table)
+        self.assertNotIn("494", table)
+        self.assertNotIn("<small>", table)
+        self.assertNotIn("<p>", table)

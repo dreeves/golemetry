@@ -1354,33 +1354,22 @@ class OutputQuals(unittest.TestCase):
         footer = page[page.index("<footer"):page.index("<script>")]
         counts = dict(re.findall(r'<tr[^>]*><th[^>]*>([^<]+)</th>(.*?)</tr>', footer))
         self.assertEqual(re.findall(r'<td[^>]*>(.*?)</td>', counts["Codex"]),
-                         ["12,375<small>2/7</small>", "123,456,789"])
+                         ["12,375", "123,456,789"])
         self.assertEqual(re.findall(r'<td[^>]*>([^<]+)</td>', counts[label]), ["—", "0"])
 
-    def test_fable_warning_before_any_loss(self):
-        """Replicata: halfway through a week, non-Fable has used 80% and Fable 30%.
-        Expectata: only the 30 points ahead of pace are striped.
-        Resultata if red: risk looks like a loss, or the stripes use combined usage."""
-        rows = self.claude_rows(55, 30)
-        pink = rows[NON_FABLE]
-        self.assertIn('class="ahead" style="left:50.0%;width:30.0%"', pink)
-        self.assertIn('--lost:0.0%', rows["Claude Fable"])
-        for other in ("Claude Fable", "Codex"):
-            self.assertNotIn('class="fable-limit"', rows[other])
-            self.assertNotIn('class="ahead"', rows[other])
-
-    def test_fable_boundary_without_a_future_crossing(self):
+    def test_fable_boundary_only_on_non_fable(self):
         """Replicata: non-Fable is behind, on pace, at the limit, over it, or Fable is spent.
-        Expectata: the boundary remains, with no projected time. Only spendable Fable is at risk.
-        Resultata if red: a made-up crossing time or an alarm for quota already used."""
+        Expectata: the orange boundary bracket appears only on non-Fable, with no projected time.
+        Resultata if red: a made-up crossing time or a bracket on the wrong row."""
         for other, fable in [(0, 20), (40, 20), (50, 20), (100, 20), (120, 20), (80, 100)]:
             with self.subTest(other=other, fable=fable):
-                pink = self.claude_rows((other + fable) / 2, fable)[NON_FABLE]
+                rows = self.claude_rows((other + fable) / 2, fable)
+                pink = rows[NON_FABLE]
                 limit = re.search(r'<div class="fable-limit"[^>]*>', pink)
                 self.assertIsNotNone(limit)
                 self.assertNotRegex(limit[0], r'\d+:\d\d')
-                if other <= 50 or fable == 100:
-                    self.assertNotIn('class="ahead"', pink)
+                for sibling in ("Claude Fable", "Codex"):
+                    self.assertNotIn('class="fable-limit"', rows[sibling])
 
     def test_fable_bracket_always_explains_itself(self):
         """Replicata: non-Fable is behind pace, ahead of it, at its limit, past it, or Fable is spent.
@@ -1392,37 +1381,14 @@ class OutputQuals(unittest.TestCase):
                 pink = self.claude_rows((other + fable) / 2, fable)[NON_FABLE]
                 self.assertEqual(re.findall(r'<div class="fable-limit"([^>]*)>', pink), [hint])
 
-    def test_fable_stripes_use_the_observed_week(self):
-        """Replicata: redraw a cached reading 6h later. At fetch 24h of a 96h window had passed.
-        Expectata: the stripes start at the 25% pace tick of the fetch, independent of redraws.
-        Resultata if red: the warning drifts with another row's refresh or assumes a seven-day week."""
-        reset = NOW + dt.timedelta(hours=72)
-        windows = [ud.Window("seven_day", 35, reset, duration_s=96 * 3600),
-                   ud.Window("Fable weekly", 20, reset, duration_s=96 * 3600)]
-        card = ud.Card("Claude plan", windows, NOW)
-        pink = self.rows(ud.html_page([card], at=NOW + dt.timedelta(hours=6)))[NON_FABLE]
-        self.assertIn('class="ahead" style="left:25.0%;width:25.0%"', pink)
-
-    def test_non_fable_exactly_on_pace(self):
-        """Replicata: 10% non-Fable usage exactly one tenth of the way into the week.
-        Expectata: reaching the limit at reset incurs no risk.
-        Resultata if red: subtracting 0.9 from 1 puts the tick just below 10% and triggers a warning."""
-        reset = NOW + dt.timedelta(days=6.3)
-        for total, fable in [(20, 30), (20.1, 30.2)]:
-            with self.subTest(total=total):
-                windows = [ud.Window("seven_day", total, reset, duration_s=7 * 86400),
-                           ud.Window("Fable weekly", fable, reset, duration_s=7 * 86400)]
-                card = ud.Card("Claude plan", windows, NOW)
-                pink = self.rows(ud.html_page([card], at=NOW))[NON_FABLE]
-                self.assertNotIn('class="ahead"', pink)
-                self.assertNotIn(ud.local(reset), re.search(r'<div class="fable-limit"[^>]*>', pink)[0])
-
     def test_non_fable_at_budget_and_beyond(self):
         """Replicata: Fable has spent 20 points and other models have spent 50, then 60.
-        Expectata: only the 10 excess points hatch the rightmost 20% of Fable.
-        Resultata if red: lost quota appears spendable or counts as orange usage."""
+        Expectata: lost_pct tracks the excess 20 points while Fable's orange bar still shows only actual 40% use.
+        Resultata if red: lost quota disappears from math or counts as orange usage."""
         for total, other, lost in [(70, 100, 0), (80, 120, 20)]:
             with self.subTest(total=total):
+                card = ud.dashboard_card(self.claude_card("Claude plan", total, 40))
+                self.assertEqual(ud.fable_window(card).lost_pct, lost)
                 rows = self.claude_rows(total, 40)
                 pink, orange = rows[NON_FABLE], rows["Claude Fable"]
                 self.assertIn(f'>{other}.0%<', pink)
@@ -1430,27 +1396,28 @@ class OutputQuals(unittest.TestCase):
                 self.assertNotIn('is-exhausted', orange)
                 self.assertIn('>40.0%<', orange)
                 self.assertIn('class="fill" style="width:40.0%"', orange)
-                self.assertIn(f'--lost:{lost}.0%', orange)
 
     def test_no_fable_left_when_shared_quota_runs_out(self):
         """Replicata: the last weekly point goes to a non-Fable model with Fable only 4% used.
-        Expectata: Fable falls behind usable Codex, with 4% orange and 96% hatched.
+        Expectata: Fable falls behind usable Codex, exhausted with 4% orange use and 96% lost_pct.
         Resultata if red: an unavailable model is the first recommendation."""
+        card = ud.dashboard_card(self.claude_card("Claude plan", 100, 4))
+        self.assertEqual(ud.fable_window(card).lost_pct, 96.0)
         rows = self.claude_rows(100, 4)
         self.assertEqual(next(iter(rows)), "Codex")
         self.assertIn('is-exhausted', rows[NON_FABLE])
         self.assertIn('is-exhausted', rows["Claude Fable"])
         self.assertIn('>4.0%<', rows["Claude Fable"])
-        self.assertIn('--lost:96.0%', rows["Claude Fable"])
 
     def test_fractional_fable_at_exhaustion(self):
         """Replicata: Fable has used 0.3% of its half when Claude runs out.
-        Expectata: 99.7% hatched and no available Fable.
+        Expectata: 99.7% lost_pct and no available Fable.
         Resultata if red: subtraction leaves a tiny positive balance and ranks Fable first."""
+        card = ud.dashboard_card(self.claude_card("Claude plan", 100, 0.3))
+        self.assertAlmostEqual(ud.fable_window(card).lost_pct, 99.7)
         rows = self.claude_rows(100, 0.3)
         self.assertIn('is-exhausted', rows["Claude Fable"])
         self.assertIn('>0.3%<', rows["Claude Fable"])
-        self.assertIn('--lost:99.7%', rows["Claude Fable"])
 
     def test_paths_live_in_project_directory(self):
         """Replicata: query html_path and duet_path unpatched.
@@ -1847,7 +1814,7 @@ class OutputQuals(unittest.TestCase):
             "Antigravity Opus/GPT": "--c-purple",
             "Claude Duet": "--c-yellow",
             "Copilot": "--c-teal",
-            # TODO: the METU names await the human's approval (see CLAUDE_LOGINS and CODEX_LOGINS in quotidiguts.py).
+            # See README about generalizing these and not hardcoding them (see also CLAUDE_LOGINS and CODEX_LOGINS in quotidiguts.py).
             "METU Fable": "--c-orange",
             "METU non-Fable": "--c-pink",
             "METU Codex": "--c-blue",
@@ -1891,9 +1858,17 @@ class OutputQuals(unittest.TestCase):
         vt.feed(re.sub(r"</?time\b[^>]*>", "", dom))
         self.assertTrue(vt.texts)
         vt.texts.remove(ud.L["tokens"])
-        [badge] = re.findall(r'<span class="benefits-badge reset-credit"[^>]*>([^<]+)</span>', dom)
-        self.assertEqual(re.findall(r"\d+", badge), [str(CODEX_FIXTURE["rateLimitResetCredits"]["availableCount"])])
-        vt.texts.remove(badge)
+        reset_pills = re.findall(r'<(?:span|a) [^>]*class="benefits-badge reset-credit[^"]*"[^>]*>([^<]+)</(?:span|a)>', dom)
+        self.assertEqual(len(reset_pills), len(rows))
+        self.assertEqual(reset_pills.count(f'↺ {CODEX_FIXTURE["rateLimitResetCredits"]["availableCount"]}'), 1)
+        self.assertEqual(reset_pills.count("↺ 0"), 1)
+        self.assertEqual(reset_pills.count("↺ —"), len(rows) - 2)
+        for pill in reset_pills:
+            vt.texts.remove(pill)
+        extra_pills = re.findall(r'<(?:span|a) [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>([^<]+)</(?:span|a)>', dom)
+        self.assertEqual(extra_pills, ["$0"] * len(rows))
+        for pill in extra_pills:
+            vt.texts.remove(pill)
         percentages = {NON_FABLE: "44.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
                        "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%",
                        "METU non-Fable": "44.0%", "METU Fable": "72.0%", "METU Codex": "7%"}

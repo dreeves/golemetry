@@ -4,7 +4,6 @@ import html
 import json
 import os
 import re
-import shlex
 import threading
 import unittest
 from unittest import mock
@@ -42,7 +41,8 @@ class DashboardQuals(unittest.TestCase):
           const rows = [...document.querySelectorAll('.row')];
           rows.forEach(r => r.querySelector('summary').click());
           const states = () => rows.map(r => [getComputedStyle(r.querySelector('.row-meter')).filter,
-            r.querySelector('.burst time')?.innerText, r.querySelector('.trend .burst-detail')?.innerText]);
+            r.querySelector('.burst time')?.innerText, r.querySelector('.burst')?.dataset.tip,
+            r.querySelector('.trend .burst-detail')]);
           const before = states();
           Date.now = () => """ + str(int(burst.resets_at.timestamp() * 1000)) + """;
           window.dispatchEvent(new Event('resize'));
@@ -54,6 +54,8 @@ class DashboardQuals(unittest.TestCase):
         self.assertIn('4h', b[1])
         self.assertIn('50.00%', a[2])
         self.assertIn('100.00%', b[2])
+        self.assertIsNone(a[3])
+        self.assertIsNone(b[3])
 
     def test_shared_burst(self):
         """Replicata: one Claude session ends with both weekly halves still available.
@@ -156,48 +158,18 @@ class DashboardQuals(unittest.TestCase):
 
     def test_preempt_login_expiry(self):
         """Replicata: a Claude login will expire before the next scheduled poll.
-        Expectata: the official CLI renews only that login. Resultata if red: a near-expired token gets
-        rejected in transit or the wrong organization's credentials get renewed."""
+        Expectata: the official CLI renews only that login, and the token never leaks into HTML.
+        Resultata if red: a near-expired token gets rejected in transit, the wrong org is renewed,
+        or a credential appears in the rendered page."""
         h = Home(metu=False)
         h.write_login(".claude-metu", "OLD", "Claude METU", int((NOW.timestamp()+60)*1000))
         exe = h.fake_claude({"accessToken": "FAKE-METU", "expiresAt": FRESH})
         with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "fetch_json", fake_fetch):
-            for name in ud.CLAUDE_LOGINS:
-                self.assertIsNone(ud.claude_card(name).error)
+            cards = [ud.claude_card(name) for name in ud.CLAUDE_LOGINS]
+            for card in cards:
+                self.assertIsNone(card.error)
             self.assertEqual(h.claude_runs(), [[exe, os.path.join(h.dir, ".claude-metu")]])
-
-    def test_renewal_targets_the_dashboard_login(self):
-        """Replicata: sign-in fails for a dashboard account whose CLI path contains a space.
-        Expectata: a copyable command for its specific login, with no provider-supplied text.
-        Resultata if red: renewing an account switches the default login or executes an injected command."""
-        h = Home()
-        with h.env():
-            exe = h.fake_claude({}, "cli dir")
-            os.environ["PATH"] = os.path.dirname(exe) + os.pathsep + os.environ["PATH"]
-            for name, var, folder, cmd in [
-                ("Claude METU", "CLAUDE_CONFIG_DIR", ".claude-metu", [exe, "auth", "login"]),
-                ("OpenAI Codex", "CODEX_HOME", ".codex-personal", ["codex", "login"]),
-            ]:
-                page = ud.html_page([ud.Card(name, [], NOW, error="401; $(evil)")], at=NOW)
-                code = re.search('<code class="login-command">(.*?)</code>', page)
-                self.assertIsNotNone(code)
-                self.assertEqual(shlex.split(html.unescape(code[1])), [f"{var}={os.path.join(h.dir, folder)}", *cmd])
-
-    def test_login_deadline_is_not_token_expiration(self):
-        """Replicata: a Claude short token is renewed with a longer, separate login deadline.
-        Expectata: display the login deadline from the replacement credential, never its access token.
-        Resultata if red: the user is asked to log in every few hours or misses the real deadline."""
-        h = Home(metu=False)
-        h.write_login(".claude-metu", "OLD", "Claude METU", 0)
-        until = NOW + dt.timedelta(days=27)
-        h.fake_claude({"accessToken": "FAKE-METU", "expiresAt": FRESH,
-                       "refreshTokenExpiresAt": int(until.timestamp()*1000)})
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "fetch_json", fake_fetch):
-            c = ud.claude_card("Claude METU")
-            self.assertIsNone(c.error)
-            page = ud.html_page([c], at=NOW)
-            self.assertIn(ud.local(until), page)
-            self.assertNotIn("FAKE-METU", page)
+            self.assertNotIn("FAKE-METU", ud.html_page(cards, at=NOW))
 
     def test_codex_permission_and_missing_deadlines(self):
         """Replicata: a short usage value rounds to 100 but Codex still permits use, then reports
@@ -238,22 +210,58 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(values, [["reset"], ["fable-limit"], [], True])
 
     def test_lapsed_reset_count_changes_between_polls(self):
-        """Replicata: one of two free resets expires while a tab is open.
-        Expectata: both the badge and the detail count drop to one and only one expiry remains.
-        Resultata if red: a just-expired reset is offered until the next successful fetch."""
+        """Replicata: two free resets expire at +5s and +8d while a tab stays open across those thresholds.
+        Expectata: the pill transitions red -> normal (1 left) -> orange (<=7d) -> red (<=1d) -> grayed
+        out at 0 (never hidden), dropping each expired date from its tooltip.
+        Resultata if red: stale resets persist, urgency colors don't update live, or zero hides the pill."""
         card = quals.OutputQuals.codex_week("OpenAI Codex", 80)
-        card.benefits = ud.Benefits(2, (NOW+dt.timedelta(seconds=5), NOW+dt.timedelta(days=2)))
+        first_exp = NOW + dt.timedelta(seconds=5)
+        second_exp = NOW + dt.timedelta(days=8)
+        card.benefits = ud.Benefits(2, (first_exp, second_exp))
         values = inspect_page([card], r"""
-          document.querySelector('summary').click();
-          const read = () => [document.querySelector('.benefits-badge').innerText.match(/\d+/)[0],
-            document.querySelector('.benefits-details').innerText.match(/\d+/)[0],
-            [...document.querySelectorAll('.benefits-details time')].filter(el=>el.offsetWidth).length];
-          const before = read(), now = Date.now();
-          Date.now = () => now+6000;
-          window.dispatchEvent(new Event('resize'));
-          return [before,read()];
+          const pill = document.querySelector('.benefits-badge.reset-credit');
+          const read = () => [pill.textContent, pill.hidden,
+            ['is-muted', 'is-soon', 'is-urgent'].filter(c => pill.classList.contains(c)),
+            pill.dataset.tip.split('\n').length];
+          const base = Date.now(), out = [read()];
+          for (const dt of [6000, 2 * 86400e3, 7.5 * 86400e3, 8 * 86400e3 + 1000]) {
+            Date.now = () => base + dt;
+            window.dispatchEvent(new Event('resize'));
+            out.push(read());
+          }
+          return out;
         """)
-        self.assertEqual(values, [["2", "2", 2], ["1", "1", 1]])
+        self.assertEqual(values, [
+            ["↺ 2", False, ["is-urgent"], 3],
+            ["↺ 1", False, [], 2],
+            ["↺ 1", False, ["is-soon"], 2],
+            ["↺ 1", False, ["is-urgent"], 2],
+            ["↺ 0", False, ["is-muted"], 1],
+        ])
+
+    def test_pill_links_keep_native_anchor_semantics(self):
+        """Replicata: inspect Claude's linked reset and extra-usage pills in the browser.
+        Expectata: both keep native anchor semantics (no role=button override), show tooltips on focus,
+        and don't stick pinned when clicked.
+        Resultata if red: tooltip wiring turns links into buttons or leaves tooltips stuck after clicking."""
+        card = quals.OutputQuals.claude_card("Claude plan", 10, 16)
+        values = inspect_page([card], r"""
+          const tip = document.querySelector('[role=tooltip]');
+          const pills = [...document.querySelectorAll('.row:first-child a.benefits-badge')];
+          const roles = pills.map(p => [p.tagName, p.getAttribute('href'), p.getAttribute('role')]);
+          pills[0].focus();
+          const onFocus = !tip.hidden;
+          pills[0].addEventListener('click', e => e.preventDefault());
+          pills[0].click();
+          const afterClick = !tip.hidden;
+          const blurred = document.activeElement !== pills[0];
+          return [roles, onFocus, afterClick, blurred];
+        """)
+        self.assertEqual(values, [
+            [["A", "https://claude.ai/settings/usage", None],
+             ["A", "https://claude.ai/settings/usage", None]],
+            True, False, True,
+        ])
 
     def test_reject_wrong_account_before_renewal(self):
         """Replicata: a personal Claude token in the METU folder expires.
@@ -273,7 +281,7 @@ class DashboardQuals(unittest.TestCase):
         Resultata if red: real usage disappears behind an absent amount."""
         data = {"is_enabled": True, "used_credits": None, "utilization": 14.75}
         c = ud.Card("Claude METU", [], NOW, benefits=ud.claude_benefits(data))
-        self.assertIn("14.75%", ud.benefits_html(c, NOW)[1])
+        self.assertIn("14.75%", ud.benefits_html(c, NOW))
 
     def test_quota_without_a_sibling(self):
         """Replicata: Codex reports a lone short quota or a percentage with no window duration.
@@ -295,7 +303,7 @@ class DashboardQuals(unittest.TestCase):
 
     def test_account_with_credits_and_no_recurring_limit(self):
         """Replicata: Codex returns credits but both recurring windows are null.
-        Expectata: its balance, reset and refresh control remain available without a fabricated percent.
+        Expectata: its reset pill, $0 pill, and refresh control remain available without a fabricated percent.
         Resultata if red: the whole account disappears or looks like 0% used."""
         limits = dict(quals.CODEX_FIXTURE["rateLimits"], primary=None, secondary=None,
                       credits={"hasCredits": True, "unlimited": False, "balance": "87.512"})
@@ -306,8 +314,8 @@ class DashboardQuals(unittest.TestCase):
         rows = quals.OutputQuals.service_rows(ud.html_page([card], at=NOW), card.service)
         self.assertEqual(len(rows), 1)
         row = next(iter(rows.values()))
-        self.assertIn("87.512", row)
         self.assertIn('data-count="1"', row)
+        self.assertIn(">$0<", row)
         self.assertIn(">—<", row)
 
     def test_codex_short_block_expires(self):
@@ -333,17 +341,15 @@ class DashboardQuals(unittest.TestCase):
         self.assertFalse(ud.waiting(card, short, short.resets_at))
         self.assertTrue(ud.waiting(other, None, short.resets_at))
 
-    def test_renewal_with_nonrelease_extension_folder(self):
-        """Replicata: a Claude error and a development extension alongside a numbered installation.
-        Expectata: offer the installed executable and keep other rows visible.
-        Resultata if red: a folder without a version number crashes the whole dashboard."""
+    def test_find_claude_skips_nonrelease_extension_folder(self):
+        """Replicata: a development extension folder exists alongside a numbered Claude Code installation.
+        Expectata: find_claude() selects the numbered executable without crashing.
+        Resultata if red: a folder without a version number crashes extension lookup."""
         h = Home()
         with h.env():
             exe = h.fake_claude({}, ".vscode/extensions/anthropic.claude-code-2.3.4/resources/native-binary")
             h.fake_claude({}, ".vscode/extensions/anthropic.claude-code-dev/resources/native-binary")
-            page = ud.html_page([ud.Card("Claude plan", [], NOW, error="401")], at=NOW)
-            command = re.search('<code class="login-command">(.*?)</code>', page)[1]
-            self.assertEqual(os.path.realpath(shlex.split(html.unescape(command))[1]), exe)
+            self.assertEqual(os.path.realpath(ud.find_claude()), exe)
 
     def test_mixed_refresh_outcomes(self):
         """Replicata: two simultaneous refreshes succeed for just one account.

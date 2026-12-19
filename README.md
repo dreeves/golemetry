@@ -38,9 +38,14 @@ ie, i always want to max out my fable usage.
 
 ## Possible Next Tasks
 
-- [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
 - [HIL] Highlight progress bars corresponding to accounts I'm currently signed into.
 - [LOG] Throw away all the clutter about how long until the login will expire. If the login does expire just gray out the whole entry and put the command to log in again on top of it, perhaps with a click-to-copy.
+- [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
+- [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
+- [WHO] What's a reasonable way to let other people use quotidian.dreev.es like if there's some public place each person's quotidian.py script can send their data and then alice can go to quotidian.dreev.es/alice or something to see it. We probably aren't worried about passwords or anything. Nothing too sensitive about one's token usage.
+
+
+## Tentatively Done
 
 - [BEE] An expand/collapse triangle to the left of each progress bar. When expanded, show a simplified and stylized Beeminder-style graph of usage over time where the bright red line indicates perfectly paced linear usage that hits the limit exactly at the reset time.
 - [FIV] Add the five-hour usage quotas as needed. Maybe some subtle very down-popped way to be aware if I'm about to have to wait for some number of hours? Maybe like gray out the whole progress bar and show a countdown till the 5-hour limit is over?
@@ -50,11 +55,3 @@ ie, i always want to max out my fable usage.
 - [TOK] Show actual tokens the best we can. Replace the dumb relative multipliers we currently have in in the Settings section at the bottom.
 - [RES] Seeing how many free resets I have is important. Can the rank order depend on this? If I have a free reset about to expire for provider foo then I want to hurry and hit 100% on foo and then use that reset in time to still hit 100% again before foo's time-based reset happens.
 - [EXT] Need to see extra usage as well.
-- [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
-
-
-[I think the stuff below is sorted now]
-
-How to show Fable vs non-Fable usage:
-[scratch notes so far]
-sanity check: 
