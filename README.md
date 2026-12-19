@@ -39,7 +39,6 @@ ie, i always want to max out my fable usage.
 ## Possible Next Tasks
 
 - [HIL] Highlight progress bars corresponding to accounts I'm currently signed into.
-- [LOG] Throw away all the clutter about how long until the login will expire. If the login does expire just gray out the whole entry and put the command to log in again on top of it, perhaps with a click-to-copy.
 - [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
 - [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
 - [WHO] What's a reasonable way to let other people use quotidian.dreev.es like if there's some public place each person's quotidian.py script can send their data and then alice can go to quotidian.dreev.es/alice or something to see it. We probably aren't worried about passwords or anything. Nothing too sensitive about one's token usage.
@@ -47,6 +46,7 @@ ie, i always want to max out my fable usage.
 
 ## Tentatively Done
 
+- [LOG] Throw away all the clutter about how long until the login will expire. If the login does expire just gray out the whole entry and put the command to log in again on top of it, perhaps with a click-to-copy.
 - [BEE] An expand/collapse triangle to the left of each progress bar. When expanded, show a simplified and stylized Beeminder-style graph of usage over time where the bright red line indicates perfectly paced linear usage that hits the limit exactly at the reset time.
 - [FIV] Add the five-hour usage quotas as needed. Maybe some subtle very down-popped way to be aware if I'm about to have to wait for some number of hours? Maybe like gray out the whole progress bar and show a countdown till the 5-hour limit is over?
 - [TOO] Proper tooltips that work on mobile instead of title text

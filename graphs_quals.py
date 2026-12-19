@@ -165,3 +165,198 @@ class GraphQuals(unittest.TestCase):
         page = q.html_page([q.Card("Claude plan", windows, NOW)], at=NOW)
         starts = re.findall(r'<figure [^>]*data-start="(\d+)"', page)
         self.assertEqual(starts, [str(int((NOW - 26 * HOUR).timestamp() * 1000))] * 2)
+
+    def test_scrub_outside_observed_range(self):
+        """Replicata: scrub into the future (90%) and before first data (5%) on an overage chart (125% max).
+        Expectata: no <figcaption> line; floating callout appears above plot, stays clamped horizontally,
+        shows muted '—' for usage and continuous red-line pace (with overage-adjusted red dot Y), keeps
+        the accent dot visible, and resets on mouse pointerleave.
+        Resultata if red: future/past scrubbing fails, invents a stale %, misplaces the red dot, or overflows."""
+        with tempfile.TemporaryDirectory() as d:
+            q.record_history(d, [reading(42, 24.5)])
+            a = reading(126, 125)
+            markup = piece(a, q.record_history(d, [a]))
+        self.assertNotIn("<figcaption", markup)
+        result = inspect(markup, """
+            const d = document.querySelector("details");
+            d.querySelector("summary").click();
+            const plot = d.querySelector("[role=slider]");
+            const callout = plot.querySelector(".callout");
+            const dot = plot.querySelector("i");
+            const paceDot = plot.querySelector(".pace-dot");
+            const dates = [...d.querySelectorAll(".dates span")].map(s => s.textContent);
+            const box = plot.getBoundingClientRect();
+            const probe = frac => {
+                plot.dispatchEvent(new PointerEvent("pointermove", {
+                    clientX: box.left + frac * box.width, pointerType: "mouse"}));
+                const cbox = callout.getBoundingClientRect();
+                return {
+                    active: plot.classList.contains("is-active"),
+                    outside: plot.classList.contains("is-outside"),
+                    usage: plot.querySelector(".usage-key").textContent,
+                    pace: plot.querySelector(".pace-key").textContent,
+                    aria: plot.getAttribute("aria-valuetext"),
+                    paceTop: parseFloat(paceDot.style.top),
+                    dotVisible: dot.offsetWidth > 0,
+                    clamped: cbox.left >= box.left - 1 && cbox.right <= box.right + 1,
+                    fits: d.scrollWidth <= d.clientWidth,
+                };
+            };
+            const future = probe(0.9);
+            const past = probe(0.05);
+            plot.dispatchEvent(new PointerEvent("pointerleave", {pointerType: "mouse"}));
+            return {
+                dates,
+                future,
+                past,
+                restActive: plot.classList.contains("is-active"),
+                restOutside: plot.classList.contains("is-outside"),
+                restAria: plot.getAttribute("aria-valuetext"),
+            };
+        """)
+        self.assertTrue(all(result["dates"]))
+        self.assertTrue(result["future"]["active"])
+        self.assertTrue(result["future"]["outside"])
+        self.assertEqual(result["future"]["usage"], "—")
+        self.assertEqual(result["future"]["pace"], "90.0%")
+        self.assertIn("—", result["future"]["aria"])
+        self.assertIn("90.0%", result["future"]["aria"])
+        # top = 20% at ceiling 125%; at x = 90%, y = 100 - (100 - 20) * 0.9 = 28%
+        self.assertAlmostEqual(result["future"]["paceTop"], 28.0, places=1)
+        self.assertTrue(result["future"]["dotVisible"])
+        self.assertTrue(result["future"]["clamped"])
+        self.assertTrue(result["future"]["fits"])
+        self.assertTrue(result["past"]["outside"])
+        self.assertEqual(result["past"]["usage"], "—")
+        self.assertEqual(result["past"]["pace"], "5.0%")
+        self.assertTrue(result["past"]["clamped"])
+        self.assertFalse(result["restActive"])
+        self.assertFalse(result["restOutside"])
+        self.assertIn("125%", result["restAria"])
+
+    def test_single_sample_timed_and_untimed(self):
+        """Replicata: a timed post-reset chart with 1 reading (20% elapsed, 12%) and an untimed 1-reading Duet chart.
+        Expectata: timed 1-sample chart stays visible and selectable near 20%, probes '—' in the future, and lets
+        keyboard reach 0%/100% endpoints; untimed chart shows its centered timestamp in .dates and never grays out.
+        Resultata if red: the sole reading disappears or becomes unreachable, or Duet loses its date at rest."""
+        timed = reading(33.6, 12)  # 20% of 168h
+        duet = q.Card("Claude Duet", [q.Window("credit", 55, None)], START)
+        result = inspect(piece(timed) + piece(duet), """
+            const [d1, d2] = document.querySelectorAll("details");
+            d1.querySelector("summary").click();
+            d2.querySelector("summary").click();
+            const p1 = d1.querySelector("[role=slider]"), b1 = p1.getBoundingClientRect();
+            p1.dispatchEvent(new PointerEvent("pointermove", {clientX: b1.left + 0.8 * b1.width, pointerType: "mouse"}));
+            const tFuture = [p1.classList.contains("is-outside"), p1.querySelector(".usage-key").textContent,
+                             p1.querySelector(".pace-key").textContent, p1.querySelector("i").offsetWidth > 0];
+            p1.dispatchEvent(new PointerEvent("pointermove", {clientX: b1.left + 0.2 * b1.width, pointerType: "mouse"}));
+            const tHit = [p1.classList.contains("is-outside"), p1.querySelector(".usage-key").textContent];
+            p1.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowRight"}));
+            const kEnd = [p1.querySelector(".usage-key").textContent, p1.querySelector(".pace-key").textContent];
+            p1.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowLeft"}));
+            const kMid = p1.querySelector(".usage-key").textContent;
+            p1.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowLeft"}));
+            const kStart = [p1.querySelector(".usage-key").textContent, p1.querySelector(".pace-key").textContent];
+
+            const p2 = d2.querySelector("[role=slider]"), b2 = p2.getBoundingClientRect();
+            const duetDates = d2.querySelector(".dates");
+            p2.dispatchEvent(new PointerEvent("pointermove", {clientX: b2.left + 0.9 * b2.width, pointerType: "mouse"}));
+            const uHover = [duetDates.hidden, Boolean(duetDates.firstChild.textContent),
+                            p2.classList.contains("is-outside"), p2.querySelector(".usage-key").textContent];
+            return {tFuture, tHit, kEnd, kMid, kStart, uHover};
+        """)
+        self.assertEqual(result["tFuture"], [True, "—", "80.0%", True])
+        self.assertEqual(result["tHit"], [False, "12%"])
+        self.assertEqual(result["kEnd"], ["—", "100.0%"])
+        self.assertEqual(result["kMid"], "12%")
+        self.assertEqual(result["kStart"], ["—", "0.0%"])
+        self.assertEqual(result["uHover"], [False, True, False, "55.00%"])
+
+    def test_touch_scrub_pin_cancel_and_escape(self):
+        """Replicata: touch-tap in the future (including browser focus on tap), step with ArrowLeft,
+        lift finger, simulate scroll pointercancel, tap again, then dismiss.
+        Expectata: focus after pointerdown keeps the tapped future readout intact, ArrowLeft steps to
+        the latest recorded reading, touch stays pinned after pointerup, resets on pointercancel,
+        and dismisses on Escape or outside tap.
+        Resultata if red: focus clobbers the tapped point, ArrowLeft skips a sample, touch readout
+        vanishes under finger, scroll leaves ghost callouts, or callout can't dismiss."""
+        with tempfile.TemporaryDirectory() as d:
+            q.record_history(d, [reading(42, 24.5)])
+            a = reading(126, 80)
+            markup = piece(a, q.record_history(d, [a]))
+        result = inspect(markup, """
+            const d = document.querySelector("details");
+            d.querySelector("summary").click();
+            const plot = d.querySelector("[role=slider]"), box = plot.getBoundingClientRect();
+            const tap = () => {
+                plot.dispatchEvent(new PointerEvent("pointerdown", {
+                    clientX: box.left + 0.85 * box.width, pointerType: "touch", bubbles: true}));
+                plot.focus();
+                plot.dispatchEvent(new PointerEvent("pointerup", {pointerType: "touch", bubbles: true}));
+            };
+            tap();
+            const pinned = [plot.classList.contains("is-active"), plot.querySelector(".usage-key").textContent,
+                            plot.querySelector(".pace-key").textContent];
+            plot.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowLeft"}));
+            const stepped = plot.querySelector(".usage-key").textContent;
+            tap();
+            plot.dispatchEvent(new PointerEvent("pointercancel", {pointerType: "touch", bubbles: true}));
+            const afterCancel = [plot.classList.contains("is-active"), plot.getAttribute("aria-valuetext")];
+            tap();
+            document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+            const afterEsc = plot.classList.contains("is-active");
+            tap();
+            document.body.dispatchEvent(new PointerEvent("pointerdown", {pointerType: "touch", bubbles: true}));
+            const afterOutside = plot.classList.contains("is-active");
+            return {pinned, stepped, afterCancel, afterEsc, afterOutside};
+        """)
+        self.assertEqual(result["pinned"], [True, "—", "85.0%"])
+        self.assertEqual(result["stepped"], "80%")
+        self.assertFalse(result["afterCancel"][0])
+        self.assertIn("80%", result["afterCancel"][1])
+        self.assertFalse(result["afterEsc"])
+        self.assertFalse(result["afterOutside"])
+
+    def test_prior_deadline_carries_over_for_unstarted_rolling_window(self):
+        """Replicata: Antigravity Opus/GPT reaches 100% before its deadline, then resets to 0% with
+        reset_time omitted while Gemini is still running, Claude Duet is untimed, and Codex resets early
+        before its recorded future deadline.
+        Expectata: prior_deadlines recovers only the already-elapsed Antigravity deadline (skipping the
+        still-future canceled Codex deadline and untimed Duet); html_page ranks Antigravity Opus/GPT #1
+        with a negative countdown, keeps Duet and early-reset Codex muted with '— till reset', and keeps
+        the post-reset 0% graph series separate with no red pace line.
+        Resultata if red: unstarted rolling window drops to bottom with hidden timer, mixes old 100%
+        samples into the new graph, or reuses a still-future canceled deadline."""
+        from quals import OutputQuals, browser_dom
+        old_reset = START + 168 * HOUR
+        after = old_reset + 2 * HOUR
+        future_codex = after + 48 * HOUR
+        pre_agy = q.Card("Antigravity", [
+            q.Window("Claude and GPT models weekly", 100.0, old_reset, duration_s=168 * 3600, group="Claude and GPT models"),
+            q.Window("Gemini Models weekly", 60.0, old_reset + 24 * HOUR, duration_s=168 * 3600, group="Gemini Models"),
+        ], old_reset - HOUR)
+        pre_codex = q.Card("OpenAI Codex", [q.Window("168h", 40.0, future_codex, duration_s=168 * 3600)], old_reset - HOUR)
+        duet = q.Card("Claude Duet", [q.Window("credit", 12.0, None)], after)
+        post_agy = q.Card("Antigravity", [
+            q.Window("Claude and GPT models weekly", 0.0, None, duration_s=168 * 3600, group="Claude and GPT models"),
+            q.Window("Claude and GPT models 5h", 0.0, None, duration_s=5 * 3600, burst=True, group="Claude and GPT models"),
+            q.Window("Gemini Models weekly", 70.0, old_reset + 24 * HOUR, duration_s=168 * 3600, group="Gemini Models"),
+        ], after)
+        post_codex = q.Card("OpenAI Codex", [q.Window("168h", 0.0, None, duration_s=168 * 3600)], after)
+        cards = [post_agy, post_codex, duet]
+        with tempfile.TemporaryDirectory() as d:
+            q.record_history(d, [pre_agy, pre_codex, duet])
+            history = q.record_history(d, cards)
+            deadlines = q.prior_deadlines(d, after)
+        self.assertEqual(deadlines, {("Antigravity", "Claude and GPT models weekly", False): old_reset})
+        self.assertEqual(history[("Antigravity", "Claude and GPT models weekly", False)], [(after.timestamp(), 0.0)])
+        page = q.html_page(cards, at=after, history=history, deadlines=deadlines)
+        rows = OutputQuals.rows(page)
+        self.assertEqual(list(rows), ["Antigravity Opus/GPT", "Gemini", "Codex", "Claude Duet"])
+        self.assertNotIn('class="target"', rows["Antigravity Opus/GPT"])
+        self.assertIn('class="reset is-muted">— till reset</span>', rows["Codex"])
+        self.assertIn('class="reset is-muted">— till reset</span>', rows["Claude Duet"])
+        dom = browser_dom(page, after)
+        dom_rows = OutputQuals.rows(dom)
+        self.assertIn("−2h\u20090m\u20090s</time> till reset", dom_rows["Antigravity Opus/GPT"])
+        self.assertIn('class="now" style="left:100.0%"', dom_rows["Antigravity Opus/GPT"])

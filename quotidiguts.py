@@ -862,10 +862,13 @@ def required_pace(w, at, expiries=()):
     if w.used_pct is None or w.resets_at is None or w.duration_s is None:
         return None
     assert w.duration_s > 0, f"duration_s must be positive: {w.duration_s!r}"
+    assert all(expiry > at for expiry in expiries), "expiries must be in the future"
     left = 100.0 - (w.used_pct + w.lost_pct)
-    seconds_left = diff_s(w.resets_at, at)
-    if left <= 0 or seconds_left <= 0:
+    if left <= 0:
         return None
+    seconds_left = diff_s(w.resets_at, at)
+    if seconds_left <= 0:
+        return math.inf
     # A banked Codex reset can replace the scheduled date. Finish the current allowance
     # by the first expiry, then one more per subsequent expiry inside the current window.
     deadlines = [(left, seconds_left)]
@@ -962,7 +965,8 @@ def priority_rows(cards, at=None):
                 row = PriorityRow(c, w, required_pace(w, at, live_benefits(c, at).expiries))
                 ranked.append(row)
     ranked.sort(key=lambda r: (r.pace is None, waiting(r.card, burst_for(r.card, r.window), at),
-                               -(r.pace or 0), r.window.resets_at.astimezone(dt.timezone.utc)))
+                               -(r.pace or 0), r.window.resets_at.astimezone(dt.timezone.utc),
+                               r.window.used_pct + r.window.lost_pct))
     return ranked, unranked
 
 
@@ -1002,6 +1006,17 @@ def record_history(directory, cards):
     return history
 
 
+def prior_deadlines(directory, at):
+    """Most recent recorded reset timestamp per window series, when already elapsed."""
+    with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db:
+        rows = db.execute("""SELECT service, quota, split, deadline FROM (
+                SELECT service, quota, split, deadline,
+                       ROW_NUMBER() OVER (PARTITION BY service, quota, split ORDER BY observed DESC) AS rn
+                FROM readings WHERE deadline IS NOT NULL)
+            WHERE rn = 1 AND deadline <= ?""", (at.timestamp(),)).fetchall()
+    return {(s, q, bool(sp)): epoch(t) for s, q, sp, t in rows}
+
+
 def disclosure(card, w, label, history, extra):
     """The disclosure follows its row through reordering and even an error or a quota reset."""
     key = "/".join(urllib.parse.quote(k, safe="") for k in (card.service, label))
@@ -1018,15 +1033,15 @@ def disclosure(card, w, label, history, extra):
 def _plot(samples, w, name, percent):
     """Plot the whole period. Without a known period only the observed range has meaning."""
     first, last = samples[0][0], samples[-1][0]
-    target = legend = ""
+    target = pace_dot = pace_key = ""
     # An estimated deadline can put the latest reading outside the stated period.
     start = window_start(w)
     if start is not None and start.timestamp() <= last <= w.resets_at.timestamp():
         first, last = start.timestamp(), w.resets_at.timestamp()
         samples = [(t, p) for t, p in samples if t >= first]
         target = '<line class="target" x1="0" y1="100" x2="100" y2="{top}"/>'
-        # Evenly paced usage at the selected reading.
-        legend = '<span class="pace-key"></span>'
+        pace_dot = '<span class="pace-dot" aria-hidden="true"></span>'
+        pace_key = '<span class="pace-key"></span>'
     ceiling = max(100, max(p for _, p in samples))
     top = 100 - 10000 / ceiling
 
@@ -1035,16 +1050,17 @@ def _plot(samples, w, name, percent):
 
     points = " ".join(f"{x(t):.6f},{100 - 100 * max(0, p) / ceiling:.6f}" for t, p in samples)
     values = html.escape(json.dumps([(int(t * 1000), percent(p)) for t, p in samples], separators=(",", ":")))
-    # Actual quota usage at the selected reading.
-    actual = '<span class="usage-key"></span>'
+    callout = (f'<div class="callout" aria-hidden="true">'
+               f'<div class="callout-time"></div>'
+               f'<div class="callout-vals"><span class="usage-key"></span>{pace_key}</div></div>')
     return (
         f'<figure data-values="{values}" data-start="{int(first * 1000)}" data-end="{int(last * 1000)}">'
         f'<div class="plot" role="slider" tabindex="0" aria-label="{name}" aria-valuemin="0" '
         f'aria-valuemax="{len(samples) - 1}" style="--top:{top}%">'
         '<svg aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none">'
-        f'{target.format(top=top)}<polyline points="{points}"/></svg><i></i></div>'
-        '<div class="dates"><span></span><span></span></div>'
-        f'<figcaption><span></span>{actual}{legend}</figcaption></figure>')
+        f'{target.format(top=top)}<polyline points="{points}"/></svg>'
+        f'<span class="cursor" aria-hidden="true"></span><i></i>{pace_dot}{callout}</div>'
+        '<div class="dates"><span></span><span></span></div></figure>')
 
 
 GRAPH_CSS = """
@@ -1082,6 +1098,8 @@ GRAPH_CSS = """
   box-shadow: inset -1px -1px var(--track-ring);
   cursor: crosshair;
   touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .plot::before, .plot::after { position: absolute; right: calc(100% + 5px); font-size: 10px; }
 .plot::before { content: "100%"; top: var(--top); transform: translateY(-50%); }
@@ -1090,36 +1108,103 @@ GRAPH_CSS = """
 .plot svg > * { fill: none; stroke-width: 2px; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .plot .target { stroke: var(--red); }
 .plot polyline { stroke: var(--accent); stroke-width: 2.75px; }
-.plot i {
+.plot .cursor {
   position: absolute;
+  top: -6px;
+  bottom: 0;
+  width: 0;
+  border-left: 1px dashed var(--text-muted, #636874);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 110ms ease-out;
+}
+.plot:has(.callout.is-inside) .cursor { top: 0; }
+.plot i, .plot .pace-dot {
+  box-sizing: border-box;
+  position: absolute;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.plot i {
+  width: 11px;
+  height: 11px;
+  background: var(--accent);
+  border: 2px solid var(--bg, #fff);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.plot.is-outside i { opacity: 0.35; box-shadow: none; }
+.plot .pace-dot {
   width: 9px;
   height: 9px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 5px color-mix(in srgb, var(--accent) 20%, transparent);
-  transform: translate(-50%, -50%);
+  background: var(--red);
+  border: 1.5px solid var(--bg, #fff);
+  opacity: 0;
+  transition: opacity 110ms ease-out;
 }
-.trend .dates:not([hidden]) { display: flex; justify-content: space-between; margin: 9px 0 0 36px; font-size: 10px; }
-.trend figcaption { display: flex; flex-wrap: wrap; gap: 3px 12px; align-items: baseline; margin-top: 9px; }
-.trend figcaption > span:first-child { margin-right: auto; }
-.usage-key, .pace-key { font-weight: 500; color: var(--text); }
-@media (max-width: 460px) {
-  .trend figcaption > span:first-child { flex-basis: 100%; }
+.plot .callout {
+  box-sizing: border-box;
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 10;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--callout-bg, rgba(255, 255, 255, 0.96));
+  border: 1px solid var(--callout-border, rgba(17, 19, 24, 0.12));
+  box-shadow: var(--callout-shadow, 0 4px 12px rgba(17, 19, 24, 0.08), 0 1px 2px rgba(17, 19, 24, 0.04));
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 110ms ease-out, visibility 0s linear 110ms;
 }
+.plot .callout.is-inside { bottom: auto; top: 6px; }
+.plot.is-active .cursor, .plot.is-active .pace-dot { opacity: 1; transition: opacity 100ms ease-out; }
+.plot.is-active .callout { opacity: 1; visibility: visible; transition: opacity 100ms ease-out, visibility 0s; }
+.callout-time {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--text-muted, #636874);
+  font-feature-settings: "tnum" 1;
+}
+.callout-vals {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 1px;
+  font-size: 12px;
+  line-height: 1.35;
+  font-feature-settings: "tnum" 1;
+}
+.usage-key, .pace-key { display: inline-flex; align-items: center; gap: 5px; color: var(--text, #111318); }
+.usage-key { font-weight: 600; }
+.pace-key { font-weight: 500; }
 .usage-key::before, .pace-key::before {
   content: "";
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 100%;
-  background: var(--accent);
-  margin-right: 5px;
+  box-sizing: border-box;
+  flex-shrink: 0;
 }
-.pace-key::before { width: 12px; height: 2px; vertical-align: middle; border-radius: 0; background: var(--red); }
+.usage-key::before { width: 7px; height: 7px; border-radius: 100%; background: var(--accent); }
+.pace-key::before { width: 11px; height: 2px; background: var(--red); }
+.plot.is-outside .usage-key { color: var(--text-muted, #636874); font-weight: 500; }
+.plot.is-outside .usage-key::before { background: transparent; border: 1.5px solid var(--text-muted, #636874); }
+.trend .dates { display: flex; justify-content: space-between; margin: 9px 0 0 36px; font-size: 10px; }
+.trend .dates.single { justify-content: center; }
+.trend .dates.single span:last-child { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .plot .callout, .plot .cursor, .plot .pace-dot { transition: none; }
+}
 @media (forced-colors: active) {
   .plot .target { stroke: CanvasText; stroke-dasharray: 5 3; }
   .plot polyline { stroke: LinkText; }
-  .plot i { background: LinkText; forced-color-adjust: none; }
+  .plot .cursor { border-left-color: CanvasText; }
+  .plot i { background: LinkText; border-color: Canvas; box-shadow: none; forced-color-adjust: none; }
+  .plot .pace-dot { background: Canvas; border-color: CanvasText; forced-color-adjust: none; }
+  .plot .callout { background: Canvas; color: CanvasText; border-color: CanvasText; box-shadow: none; }
+  .plot.is-outside .usage-key { color: GrayText; }
+  .plot.is-outside .usage-key::before { background: Canvas; border: 1.5px dotted GrayText; }
 }
 """
 
@@ -1129,6 +1214,18 @@ GRAPH_JS = """
                       hour: "2-digit", minute: "2-digit", hourCycle: "h23"};
   const axisDate = new Intl.DateTimeFormat("en-US", graphClock);
   const sampleDate = new Intl.DateTimeFormat("en-US", {...graphClock, timeZoneName: "short"});
+  const fmtAxis = ms => axisDate.format(ms).replace(",", "");
+  const fmtSample = ms => sampleDate.format(ms).replace(",", "");
+  if (!window.__graphDismiss) {
+    window.__graphDismiss = true;
+    const resetAll = target => document.querySelectorAll(".plot.is-active").forEach(p => {
+      if (!target || !p.contains(target)) p._reset?.();
+    });
+    document.addEventListener("pointerdown", e => resetAll(e.target));
+    document.addEventListener("keydown", e => { if (e.key === "Escape") resetAll(); });
+    window.addEventListener("scroll", () => resetAll());
+    window.addEventListener("resize", () => resetAll());
+  }
   document.querySelectorAll("details[data-trend]").forEach(d => {
     const key = d.dataset.trend;
     d.open = history.state?.[key] === true;
@@ -1137,45 +1234,128 @@ GRAPH_JS = """
   document.querySelectorAll(".trend figure").forEach(fig => {
     const start = Number(fig.dataset.start), end = Number(fig.dataset.end);
     const dates = fig.querySelector(".dates");
-    dates.hidden = start === end;
-    dates.firstChild.textContent = axisDate.format(start);
-    dates.lastChild.textContent = axisDate.format(end);
+    if (start === end) {
+      dates.classList.add("single");
+      dates.firstChild.textContent = fmtSample(start);
+      dates.lastChild.textContent = "";
+    } else {
+      dates.firstChild.textContent = fmtAxis(start);
+      dates.lastChild.textContent = fmtAxis(end);
+    }
     const values = JSON.parse(fig.dataset.values);
     const plot = fig.querySelector(".plot");
     const points = plot.querySelector("polyline").points;
     const dot = plot.querySelector("i");
-    const caption = fig.querySelector("figcaption");
-    const target = caption.querySelector(".pace-key");
+    const cursor = plot.querySelector(".cursor");
+    const paceDot = plot.querySelector(".pace-dot");
+    const callout = plot.querySelector(".callout");
+    const timeEl = callout.querySelector(".callout-time");
+    const usageKey = callout.querySelector(".usage-key");
+    const paceKey = callout.querySelector(".pace-key");
+    const topPct = parseFloat(plot.style.getPropertyValue("--top")) || 0;
     const last = values.length - 1;
-    let selected;
-    function select(index) {
-      selected = Math.max(0, Math.min(index, last));
-      const {x, y} = points.getItem(selected);
-      dot.style.left = x + "%";
-      dot.style.top = y + "%";
-      const [time, usage] = values[selected];
-      caption.firstChild.textContent = sampleDate.format(time);
-      caption.querySelector(".usage-key").textContent = usage;
-      if (target) target.textContent = x.toFixed(1) + "%";
-      plot.setAttribute("aria-valuenow", selected);
-      plot.setAttribute("aria-valuetext", Array.from(caption.children, c => c.textContent).join(", "));
+    const obsFirst = values[0][0], obsLast = values[last][0];
+    const stops = [];
+    if (paceKey && start < obsFirst) stops.push({edge: true, x: 0, time: start});
+    for (let i = 0; i <= last; i++) stops.push({edge: false, index: i});
+    if (paceKey && end > obsLast) stops.push({edge: true, x: 100, time: end});
+    plot.setAttribute("aria-valuemax", stops.length - 1);
+    const restStop = stops.findIndex(s => !s.edge && s.index === last);
+    let selected = restStop;
+    function render(xPct, timeMs, usageStr, observed) {
+      const timeTxt = fmtSample(timeMs);
+      timeEl.textContent = timeTxt;
+      usageKey.textContent = usageStr;
+      const parts = [timeTxt, usageStr];
+      if (paceKey) {
+        const paceTxt = xPct.toFixed(1) + "%";
+        paceKey.textContent = paceTxt;
+        parts.push(paceTxt);
+      }
+      plot.classList.toggle("is-outside", !observed);
+      cursor.style.left = xPct + "%";
+      if (paceDot) {
+        paceDot.style.left = xPct + "%";
+        paceDot.style.top = (100 - (100 - topPct) * xPct / 100) + "%";
+      }
+      const plotW = plot.clientWidth;
+      if (plotW) {
+        const tipW = callout.offsetWidth;
+        const left = Math.max(0, Math.min(plotW * xPct / 100 - tipW / 2, plotW - tipW));
+        callout.style.transform = `translate3d(${left}px,0,0)`;
+        callout.classList.toggle("is-inside", plot.getBoundingClientRect().top < callout.offsetHeight + 8);
+      }
+      plot.setAttribute("aria-valuetext", parts.join(", "));
     }
-    select(last);
-    plot.onpointerdown = plot.onpointermove = event => {
+    function selectStop(idx) {
+      selected = Math.max(0, Math.min(idx, stops.length - 1));
+      const stop = stops[selected];
+      plot.setAttribute("aria-valuenow", selected);
+      if (stop.edge) {
+        const p = points.getItem(stop.x === 0 ? 0 : last);
+        dot.style.left = p.x + "%";
+        dot.style.top = p.y + "%";
+        render(stop.x, stop.time, "—", false);
+      } else {
+        const p = points.getItem(stop.index);
+        dot.style.left = p.x + "%";
+        dot.style.top = p.y + "%";
+        render(p.x, values[stop.index][0], values[stop.index][1], true);
+      }
+    }
+    function reset() {
+      plot.classList.remove("is-active");
+      selectStop(restStop);
+    }
+    function scrub(clientX) {
       const rect = plot.getBoundingClientRect();
-      const time = start + (end - start) * (event.clientX - rect.left) / rect.width;
-      let i = 0;
-      while (i < last && (values[i][0] + values[i + 1][0]) / 2 < time) i++;
-      select(i);
+      if (!rect.width) return;
+      const u = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const xPx = u * rect.width;
+      const firstX = points.getItem(0).x * rect.width / 100;
+      const lastX = points.getItem(last).x * rect.width / 100;
+      plot.classList.add("is-active");
+      if (start === end || (xPx >= firstX - 6 && xPx <= lastX + 6)) {
+        const time = start + (end - start) * u;
+        let i = 0;
+        while (i < last && (values[i][0] + values[i + 1][0]) / 2 < time) i++;
+        selectStop(stops.findIndex(s => !s.edge && s.index === i));
+      } else {
+        selected = xPx < firstX ? 0 : stops.length - 1;
+        plot.setAttribute("aria-valuenow", selected);
+        const p = points.getItem(xPx < firstX ? 0 : last);
+        dot.style.left = p.x + "%";
+        dot.style.top = p.y + "%";
+        render(u * 100, start + (end - start) * u, "—", false);
+      }
+    }
+    plot._reset = reset;
+    reset();
+    plot.onpointerdown = event => {
+      scrub(event.clientX);
+      if (event.isTrusted && event.pointerType !== "mouse") plot.setPointerCapture(event.pointerId);
     };
-    plot.onpointerleave = event => { if (event.pointerType === "mouse") select(last); };
-    plot.onblur = () => select(last);
+    plot.onpointermove = event => {
+      if (event.pointerType === "mouse" || plot.classList.contains("is-active")) scrub(event.clientX);
+    };
+    plot.onpointercancel = reset;
+    plot.onpointerleave = event => {
+      if (event.pointerType === "mouse" && !plot.matches(":focus-visible")) reset();
+    };
+    plot.onfocus = () => {
+      if (!plot.classList.contains("is-active")) {
+        plot.classList.add("is-active");
+        selectStop(selected);
+      }
+    };
+    plot.onblur = reset;
     plot.onkeydown = event => {
       const next = {ArrowLeft: selected - 1, ArrowRight: selected + 1, ArrowDown: selected - 1,
-                    ArrowUp: selected + 1, Home: 0, End: last}[event.key];
+                    ArrowUp: selected + 1, Home: 0, End: stops.length - 1}[event.key];
       if (next != null) {
         event.preventDefault();
-        select(next);
+        plot.classList.add("is-active");
+        selectStop(next);
       }
     };
   });
@@ -1224,13 +1404,22 @@ def token_table(cards, at):
             f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
-def html_page(cards, at=None, fetched=None, history=None):
+def html_page(cards, at=None, fetched=None, history=None, deadlines=None):
     e = html.escape
     at = now() if at is None else at
     # When each service was last read, keyed by service.
     fetched = {c.service: at for c in cards} if fetched is None else fetched
     assert fetched.keys() == {c.service for c in cards}, "one fetch time per service"
-    ranked, unranked = priority_rows(map(dashboard_card, cards), at)
+    deadlines = deadlines or {}
+
+    def prepare(card):
+        c = dashboard_card(card)
+        return dataclasses.replace(c, windows=[
+            dataclasses.replace(w, resets_at=w.resets_at or deadlines.get(history_key(c, w)))
+            for w in c.windows
+        ])
+
+    ranked, unranked = priority_rows(map(prepare, cards), at)
 
     def refresh_button(path, age, label):
         return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}" '
@@ -1247,7 +1436,8 @@ def html_page(cards, at=None, fetched=None, history=None):
         err_attr = f' data-error="{e(card.error)}"' if card.error else ""
         if waiting(card, burst_for(card, w), at):
             cls += " waiting"
-        reset_el = ("" if is_error or w.resets_at is None else
+        reset_el = ('<span class="reset is-muted">— till reset</span>'
+                    if is_error or w.resets_at is None else
                     f'<span class="reset" title="{e(local(w.resets_at))}">'
                     f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time> till reset</span>')
         ideal = ideal_pct(w, card.as_of)
@@ -1323,6 +1513,9 @@ def html_page(cards, at=None, fetched=None, history=None):
   --err: #D13438;
   --err-bg: #FDF3F3;
   --err-border: rgba(209, 52, 56, 0.42);
+  --callout-bg: rgba(255, 255, 255, 0.96);
+  --callout-border: rgba(17, 19, 24, 0.12);
+  --callout-shadow: 0 4px 12px rgba(17, 19, 24, 0.08), 0 1px 2px rgba(17, 19, 24, 0.04);
   /* Solid fills in both themes keep at least 4.5:1 contrast with the white figures. */
   --c-orange: #CA4E10;
   --c-pink: #C72565;
@@ -1347,6 +1540,9 @@ def html_page(cards, at=None, fetched=None, history=None):
     --err: #EC5B5E;
     --err-bg: #1C1214;
     --err-border: rgba(236, 91, 94, 0.45);
+    --callout-bg: rgba(24, 26, 32, 0.96);
+    --callout-border: rgba(255, 255, 255, 0.12);
+    --callout-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
     --c-orange: #BF4204;
     --c-pink: #C22F6E;
     --c-blue: #2E6CD3;
@@ -1494,6 +1690,7 @@ a.benefits-badge {{ cursor: pointer; }}
   font-feature-settings: "tnum" 1;
   white-space: nowrap;
 }}
+.reset.is-muted {{ opacity: 0.45; }}
 .row-meter {{
   --pct-right: 0px;
   position: relative;
@@ -1745,7 +1942,7 @@ footer tbody {{ color: var(--text); }}
   .fable-limit::before {{ border-color: CanvasText; }}
   .benefits-badge {{ border: 1px solid currentColor; }}
   .benefits-badge.is-muted {{ opacity: 1; border-style: dotted; }}
-  span.benefits-badge.is-muted {{ color: GrayText; }}
+  span.benefits-badge.is-muted, .reset.is-muted {{ opacity: 1; color: GrayText; }}
   .benefits-badge.is-soon {{ border-width: 2px; }}
   .benefits-badge.is-urgent {{ border-width: 2px; border-style: dashed; }}
   .row.is-exhausted .fill, .row.is-exhausted .dot {{ background: GrayText; opacity: 1; }}
@@ -1835,14 +2032,15 @@ footer tbody {{ color: var(--text); }}
   // The page's only duration formatter: the server leaves every live <time> empty for tick() to fill.
   // Duration as d/h/m/s separated by thin spaces, keeping lower units after the leading unit.
   function fmtHms(s) {{
-    s = Math.max(0, Math.floor(s));
+    const sign = s < 0 ? "−" : "";
+    s = Math.abs(Math.floor(s));
     const d = Math.floor(s / 86400);
     const h = Math.floor(s % 86400 / 3600);
     const m = Math.floor(s % 3600 / 60);
     const sec = s % 60;
     const parts = [[d, "d"], [h, "h"], [m, "m"], [sec, "s"]];
     const i = parts.findIndex(([v], idx) => v > 0 || idx === 3);
-    return parts.slice(i).map(([v, u]) => `${{v}}${{u}}`).join(THIN);
+    return sign + parts.slice(i).map(([v, u]) => `${{v}}${{u}}`).join(THIN);
   }}
   function tick() {{
     const now = Date.now();
@@ -1893,7 +2091,7 @@ footer tbody {{ color: var(--text); }}
     }});
     // Each reading's age shows the stale color once its own fetch is STALE_S old.
     document.querySelectorAll("[data-as-of]").forEach(el => {{
-      el.textContent = fmtHms((now - Number(el.dataset.asOf)) / 1000);
+      el.textContent = fmtHms(Math.max(0, (now - Number(el.dataset.asOf)) / 1000));
       el.classList.toggle("is-stale", now - Number(el.dataset.fetchedAt) >= STALE_S * 1000);
     }});
     if (now >= nextPoll && idle()) {{
@@ -1998,7 +2196,8 @@ def write_dashboard(cards=None, fetched=None):
     cards = all_cards() if cards is None else cards
     at = max([now(), *(c.as_of for c in cards)])
     history = record_history(data_dir(), map(dashboard_card, cards))
-    atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history))
+    deadlines = prior_deadlines(data_dir(), at)
+    atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history, deadlines=deadlines))
     return cards, at
 
 

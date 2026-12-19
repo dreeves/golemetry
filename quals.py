@@ -1563,16 +1563,36 @@ class OutputQuals(unittest.TestCase):
         self.assertEqual(ranked[0].window.name, week.name)
 
     def test_only_spendable_quota_contributes_to_pace(self):
-        """Replicata: halfway through the week, Fable is 40% used and 20% lost to other models.
-        Expectata: the remaining 40% needs 0.8× normal. A past deadline has no usable pace.
-        Resultata if red: lost quota or stale pre-reset data inflates priority."""
+        """Replicata: halfway through the week, Fable is 40% used and 20% lost to other models;
+        another window just hit its reset with 100% left, and a third hit reset exhausted (100% used).
+        Expectata: Fable needs 0.8× normal, the non-exhausted elapsed window gets infinite pace (ranked
+        first), and the exhausted elapsed window has no pace (ranked last).
+        Resultata if red: lost quota inflates pace, elapsed idle quota drops to the bottom, or exhausted rises."""
         fable = ud.Window("Fable weekly", 40, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400, lost_pct=20)
         old = ud.Window("old", 0, NOW, duration_s=7 * 86400)
+        done = ud.Window("done", 100, NOW, duration_s=7 * 86400)
         self.assertAlmostEqual(ud.required_pace(fable, NOW), 0.8)
-        self.assertIsNone(ud.required_pace(old, NOW))
-        card = ud.Card("plan", [old, fable], NOW)
+        self.assertEqual(ud.required_pace(old, NOW), math.inf)
+        self.assertIsNone(ud.required_pace(done, NOW))
+        card = ud.Card("plan", [done, fable, old], NOW)
         ranked, _ = ud.priority_rows([card], NOW)
-        self.assertEqual(ranked[0].window.name, fable.name)
+        self.assertEqual([r.window.name for r in ranked], ["old", "Fable weekly", "done"])
+
+    def test_overdue_windows_rank_longest_idle_first_and_reject_past_expiries(self):
+        """Replicata: two overdue windows (-5h and -2h), a shared-deadline pair (80% vs 20% used),
+        and an almost-expiring running window (+10s, 50% used), plus an unfiltered past expiry.
+        Expectata: overdue windows rank above running windows, longest-overdue first; identical overdue
+        deadlines prefer more remaining quota; past expiry in required_pace raises AssertionError.
+        Resultata if red: overdue order inverts, shared-deadline tie ignores remaining quota, or dead credit passes."""
+        idle5 = ud.Window("idle5", 0, NOW - dt.timedelta(hours=5), duration_s=7 * 86400)
+        idle2_more = ud.Window("idle2_more", 20, NOW - dt.timedelta(hours=2), duration_s=7 * 86400)
+        idle2_less = ud.Window("idle2_less", 80, NOW - dt.timedelta(hours=2), duration_s=7 * 86400)
+        tight = ud.Window("tight", 50, NOW + dt.timedelta(seconds=10), duration_s=7 * 86400)
+        card = ud.Card("plan", [tight, idle2_less, idle2_more, idle5], NOW)
+        ranked, _ = ud.priority_rows([card], NOW)
+        self.assertEqual([r.window.name for r in ranked], ["idle5", "idle2_more", "idle2_less", "tight"])
+        with self.assertRaises(AssertionError):
+            ud.required_pace(tight, NOW, expiries=(NOW,))
 
     def test_ticks_share_a_clock_at_fetch(self):
         """Replicata: a 30-day bar, an untimed bar and a missing reading.
@@ -1878,9 +1898,10 @@ class OutputQuals(unittest.TestCase):
         allowed_re = re.compile(
             r"^(?:"
             r"—"
-            r"|(?:\d+[dhms]\u2009)*\d+s till reset"
+            r"|(?:—|−?(?:\d+[dhms]\u2009)*\d+s) till reset"
             r")$"
         )
+        self.assertIn('<span class="reset is-muted">— till reset</span>', rows["Claude Duet"])
         for age in ages:
             vt.texts.remove(age)
         for text in vt.texts:
@@ -2468,10 +2489,13 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             ud.epoch(True)
 
     def test_countdown_subsecond_past_is_past(self):
-        """Replicata: a reset 0.5s ago. Expectata: no remaining pace (test_tick_writes_durations_and_staleness
-        checks that its countdown shows 0s). Resultata if red: the expired window still looks spendable."""
+        """Replicata: a reset 0.5s ago (one with 90% left, one exhausted at 100%).
+        Expectata: the unspent window gets infinite pace (and tick shows −1s); the exhausted one has None.
+        Resultata if red: a just-past reset drops out of top urgency or raises ZeroDivisionError."""
         w = ud.Window("168h", 10, NOW - dt.timedelta(milliseconds=500), duration_s=7 * 86400)
-        self.assertIsNone(ud.required_pace(w, NOW))
+        done = ud.Window("168h", 100, NOW - dt.timedelta(milliseconds=500), duration_s=7 * 86400)
+        self.assertEqual(ud.required_pace(w, NOW), math.inf)
+        self.assertIsNone(ud.required_pace(done, NOW))
 
     def test_server_leaves_durations_to_tick(self):
         """Replicata: render a timed bar, then look inside each element whose text tick() rewrites.
@@ -2489,10 +2513,11 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
     def test_tick_writes_durations_and_staleness(self):
         """Replicata: freeze the browser clock the day before spring-forward, then load a page whose
-        countdowns and reading age sit at known offsets, including resets just past, with the reading
-        fetched STALE_S ago.
+        countdowns and reading age sit at known offsets, including resets in the past and a slightly-ahead
+        reading timestamp, with the reading fetched STALE_S ago.
         Expectata: after tick(), each <time> shows its exact duration: thin spaces (\\u2009) between units,
-        inner zeros kept after the leading unit, 0s once a reset has passed, 23h across the switch to PDT.
+        inner zeros kept after the leading unit, signed negative countdowns once a reset has passed,
+        non-negative reading age despite clock skew, and 23h across the switch to PDT.
         Every reading age is marked stale.
         Resultata if red: a countdown or age on screen is misformatted or off, or stale readings look current."""
         frozen = dt.datetime(2027, 3, 13, 12, tzinfo=ud.TZ).astimezone(UTC)
@@ -2502,22 +2527,29 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             60: "1m\u20090s",
             10: "10s",
             0: "0s",
-            -0.5: "0s",
-            -5: "0s",
+            -0.5: "−1s",
+            -5: "−5s",
+            -3605: "−1h\u20090m\u20095s",
         }
         windows = [ud.Window(f"w{i}", 10, frozen + dt.timedelta(seconds=s), duration_s=30 * 86400)
                    for i, s in enumerate(countdowns)]
         spring = dt.datetime(2027, 3, 14, 12, tzinfo=ud.TZ)
         windows.append(ud.Window("spring", 10, spring, duration_s=30 * 86400))
         reading = frozen - dt.timedelta(seconds=63)
+        ahead = frozen + dt.timedelta(seconds=2)
         fetched = frozen - dt.timedelta(seconds=ud.STALE_S)
-        page = ud.html_page([ud.Card("plan", windows, reading)], at=frozen, fetched={"plan": fetched})
+        page = ud.html_page([
+            ud.Card("plan", windows, reading),
+            ud.Card("skew", [ud.Window("w", 10, frozen + dt.timedelta(hours=1), duration_s=3600)], ahead),
+        ], at=frozen, fetched={"plan": fetched, "skew": fetched})
 
         def ms(t):
             return int(t.timestamp() * 1000)
         expected = {("data-resets-at", ms(frozen + dt.timedelta(seconds=s))): text for s, text in countdowns.items()}
         expected["data-resets-at", ms(spring)] = "23h\u20090m\u20090s"
+        expected["data-resets-at", ms(frozen + dt.timedelta(hours=1))] = "1h\u20090m\u20090s"
         expected["data-as-of", ms(reading)] = "1m\u20093s"
+        expected["data-as-of", ms(ahead)] = "0s"
         dom = browser_dom(page, frozen)
         shown = {}
         # The first data attribute holds the time a duration is measured from; data-fetched-at follows it.
