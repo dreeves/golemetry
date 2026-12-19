@@ -55,15 +55,15 @@ REVISION = os.stat(SOURCE).st_mtime_ns
 L = { # stringles
     # Accessible action for refreshing the source of this row.
     "refresh": "Refresh · {label}",
-    "reset_suffix": "till reset",
+    "reset_suffix": "", # "till reset"
     "idle_suffix": "idle",
     # Optional blurb appended on a new line to the reset-date tooltip for positive ("till reset") countdowns.
     # Leave "" to show only the reset date/time, or write a blurb here.
-    "reset_tip": "",
+    "reset_tip": "Use it or lose it — tokens go to waste unless used in time!",
     # Blurb appended on a new line to the reset-date tooltip for negative ("idle") countdowns.
     # The prior reset already passed and the next
     # rolling clock has not started yet (or the next poll has not run yet).
-    "idle_tip": "This is actually counting up from the last time we could've started the clock on this usage window. It starts when the next prompt happens.",
+    "idle_tip": "The most recent time we could've started this usage window. The clock starts with the next prompt. Get to it!",
     "resets": "Free resets: {count}",
     # Link to check reset inventory in Claude's usage settings.
     "claude_resets": "Check Claude free resets ↗",
@@ -75,7 +75,7 @@ L = { # stringles
     "credits": "credits",
     "preview_alt": "A Q-shaped clock with progress bars",
     "fable_limit": "Exceeding this eats into Fable's quota (this is wasteful if we prefer Fable to Opus)",
-    "tokens": "Tokens consumed",
+    "tokens": "Total Tokens",
     "account": "Account",
     "recent": "Last 7 days",
     "lifetime": "All time",
@@ -1469,13 +1469,15 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active
         if waiting(card, burst_for(card, w), at):
             cls += " waiting"
         if is_error or w.resets_at is None:
-            reset_el = f'<span class="reset is-muted">— {e(L["reset_suffix"])}</span>'
+            muted = f'— {e(L["reset_suffix"])}' if L["reset_suffix"] else "—"
+            reset_el = f'<span class="reset is-muted">{muted}</span>'
         else:
             idle = w.resets_at < at
             tip = e(reset_tooltip(w.resets_at, idle)).replace("\n", "&#10;")
-            suffix = e(L["idle_suffix"] if idle else L["reset_suffix"])
+            suffix = L["idle_suffix"] if idle else L["reset_suffix"]
+            tail = f" {e(suffix)}" if suffix else ""
             reset_el = (f'<span class="reset" title="{tip}" data-reset-date="{e(local(w.resets_at))}">'
-                        f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time> {suffix}</span>')
+                        f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time>{tail}</span>')
         ideal = ideal_pct(w, card.as_of)
         fill_el = "" if is_error else f'<div class="fill" style="width:{clamp(used_2dp(used_pct))}%"></div>'
         limit_el = (f'<div class="fable-limit" title="{e(L["fable_limit"])}"></div>'
@@ -1710,15 +1712,17 @@ a.benefits-badge {{ cursor: pointer; }}
   position: fixed;
   z-index: 10;
   width: max-content;
-  max-width: min(300px, 100vw - 20px);
-  padding: 9px 12px;
+  max-width: min(340px, 100vw - 20px);
+  padding: 10px 13px;
   border-radius: 8px;
-  font: 12px/1.55 var(--font);
-  background: var(--text);
-  color: var(--bg);
+  font: 13px/1.5 var(--font);
+  font-variant-numeric: tabular-nums;
+  background: var(--callout-bg);
+  color: var(--text);
+  border: 1px solid var(--callout-border);
   white-space: pre-line;
   overflow-wrap: anywhere;
-  box-shadow: 0 3px 14px #0002;
+  box-shadow: var(--callout-shadow);
   pointer-events: none;
 }}
 .dot {{
@@ -2006,6 +2010,7 @@ footer tbody {{ color: var(--text); }}
   .duet-input:disabled, .refresh-btn:disabled {{ opacity: 1; }}
   .duet-input.is-duet-error, .status.is-refresh-error .refresh-btn {{ border-style: dashed; }}
   .row.is-active::before {{ background: transparent; border-left: 3px solid Highlight; }}
+  [role=tooltip] {{ background: Canvas; color: CanvasText; border-color: CanvasText; box-shadow: none; }}
   footer {{ border-top-color: GrayText; }}
 }}
 {GRAPH_CSS}
@@ -2110,7 +2115,9 @@ footer tbody {{ color: var(--text); }}
       const box = el.closest(".reset");
       if (box) {{
         const idle = left < 0;
-        if (el.nextSibling) el.nextSibling.nodeValue = " " + (idle ? IDLE_SUFFIX : RESET_SUFFIX);
+        const suffix = idle ? IDLE_SUFFIX : RESET_SUFFIX;
+        const tail = el.nextSibling || box.appendChild(document.createTextNode(""));
+        tail.nodeValue = suffix ? " " + suffix : "";
         const blurb = idle ? IDLE_TIP : RESET_TIP;
         box.dataset.tip = blurb ? box.dataset.resetDate + "\\n" + blurb : box.dataset.resetDate;
         if (described === box) tip.textContent = box.dataset.tip;

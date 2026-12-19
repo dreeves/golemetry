@@ -5,45 +5,35 @@ python3 quotidian.py
 
 ## Defining the urgency function
 
-[begin slop]  
 Let:
-- $q = 1 - (\text{used} + \text{lost}) / 100$ be the fraction of spendable quota remaining,
-- $D$ be the full window duration (in days),
-- $t = T - \tau$ be the time left until reset $T$ at current wall-clock time $\tau$ (in days).
+- $q = 1 - (\text{used} + \text{unusable}) / 100$ be the fraction of usable quota remaining,
+- $D$ be the full window duration in days,
+- $t = T - \tau$ be the time in days remaining until the reset at time $T$ at current wall-clock time $\tau$.
 
-**Required pace** (multiple of normal rate needed to finish by reset):
+Then the required pace as a function of time is:
 
 $$
 p(\tau) = \frac{q D}{T - \tau}
 $$
 
-**Urgency** (pace velocity — how fast required pace is rising per day if ignored right now, in $\times/\text{day}$):
+We then define urgency as the rate at which the required pace would be rising right now if we weren't using any tokens:
 
 $$
 u = \frac{dp}{d\tau} = \frac{p}{t} = \frac{q D}{t^2}
 $$
 
+Add a bunch of boundary conditions and Bob is your uncle.
 
-**Boundary and multi-deadline cases:**
-
-- **Exhausted** ($q \le 0$): no urgency (`None`).
-- **Overdue / unstarted rolling clock** ($q > 0$, $t \le 0$): $u = +\infty$ (an unstarted rolling window whose provider omits `reset_time` carries its last elapsed deadline from `history.sqlite`).
-- **Banked resets** expiring at future times $T_0 < T_1 < \dots$ before $T$ (0-indexed): spend remaining $q$ before $T_0$, plus one full refill per additional expiry before reset:
+In particular, maybe you have free resets expiring at future times $T_0 < T_1 < \dots$ before $T$.
 
 $$
 u = \max\left(\frac{q D}{(T - \tau)^2},\; \max_{T_i < T} \frac{(q + i) D}{(T_i - \tau)^2}\right)
 $$
 
-**Row sort order:**
+Also sometimes there are 5-hour usage limits inside the weekly limit. Etc.
 
-1. Usable (defined $u$) before exhausted (`None`)
-2. Not burst-blocked before burst-blocked
-3. Higher $u$ first ($+\infty$ at top)
-4. Earlier reset $T$ first (orders longest-overdue first when $u = +\infty$)
-5. More remaining quota $q$ first
-6. Unranked rows (missing usage, duration, or reset timestamp — e.g., Claude Duet) at the bottom
+Basically we try to put them all in whatever order minimizes your chances of letting tokens go to waste if you always use the model at the top of the dashboard.
 
-[end slop]
 
 ## How to visualize Claude usage with separate Fable quota
 
@@ -80,6 +70,10 @@ ie, i always want to max out my fable usage.
 
 ## Possible Next Tasks
 
+- [ALA] Feature request: Click on any countdown to set an alarm. It makes a little bell icon appear and when the countdown hits zero the page gets your attention with the name of the service the alarm was for. Zero words involved in the UI.
+- [TOO] More tooltips, eg, for the now-tick.
+- [EXT] On the graphs, extrapolate the current trend with a dotted line to see how when you'd hit 100% if you kept eating tokens at the current rate. Maybe buried in advanced settings is field for how much history (the last hour, by default?) to use for that extrapolation, or maybe there's a way to be smart/adaptive to get it to do what makes sense from eyeballing the graph?
+- [DRG] Allow dragging the entries to reorder them? Probably we only want this if we can also click a header to re-sort by urgency, by name, by countdown, etc.
 - [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
 - [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
 - [WHO] What's a reasonable way to let other people use quotidian.dreev.es like if there's some public place each person's quotidian.py script can send their data and then alice can go to quotidian.dreev.es/alice or something to see it. We probably aren't worried about passwords or anything. Nothing too sensitive about one's token usage.

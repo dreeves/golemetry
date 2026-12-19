@@ -93,7 +93,8 @@ class DashboardQuals(unittest.TestCase):
           document.body.click();
           return [...values,text()];
         """)
-        self.assertEqual(actual, [ud.L["fable_limit"], True, False, None, ud.local(card.windows[0].resets_at),
+        self.assertEqual(actual, [ud.L["fable_limit"], True, False, None,
+                                  ud.reset_tooltip(card.windows[0].resets_at, False),
                                   True, None, True, None])
 
     def test_different_services_can_refresh_together(self):
@@ -429,6 +430,8 @@ class DashboardQuals(unittest.TestCase):
           document.querySelector('output').textContent = JSON.stringify({before, after});
         </script>""")
         actual = json.loads(re.search(r"<output>(.*?)</output>", dom)[1])
-        self.assertEqual(actual["before"], ["1s till reset", ud.local(reset), True])
-        want_tip = f'{ud.local(reset)}\n{ud.L["idle_tip"]}'
-        self.assertEqual(actual["after"], ["−1s idle", want_tip, want_tip])
+        want_before = f'1s {ud.L["reset_suffix"]}'.strip()
+        want_after = f'−1s {ud.L["idle_suffix"]}'.strip()
+        self.assertEqual(actual["before"], [want_before, ud.reset_tooltip(reset, False), True])
+        want_tip = ud.reset_tooltip(reset, True)
+        self.assertEqual(actual["after"], [want_after, want_tip, want_tip])

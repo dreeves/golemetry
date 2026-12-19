@@ -354,10 +354,12 @@ class GraphQuals(unittest.TestCase):
         rows = OutputQuals.rows(page)
         self.assertEqual(list(rows), ["Antigravity Opus/GPT", "Gemini", "Codex", "Claude Duet"])
         self.assertNotIn('class="target"', rows["Antigravity Opus/GPT"])
-        self.assertIn('class="reset is-muted">— till reset</span>', rows["Codex"])
-        self.assertIn('class="reset is-muted">— till reset</span>', rows["Claude Duet"])
+        muted = f'— {q.L["reset_suffix"]}' if q.L["reset_suffix"] else "—"
+        self.assertIn(f'class="reset is-muted">{muted}</span>', rows["Codex"])
+        self.assertIn(f'class="reset is-muted">{muted}</span>', rows["Claude Duet"])
         dom = browser_dom(page, after)
         dom_rows = OutputQuals.rows(dom)
-        self.assertIn("−2h\u20090m\u20090s</time> idle", dom_rows["Antigravity Opus/GPT"])
+        idle_tail = f' {q.L["idle_suffix"]}' if q.L["idle_suffix"] else ""
+        self.assertIn(f"−2h\u20090m\u20090s</time>{idle_tail}</span>", dom_rows["Antigravity Opus/GPT"])
         self.assertIn(q.L["idle_tip"], dom_rows["Antigravity Opus/GPT"])
         self.assertIn('class="now" style="left:100.0%"', dom_rows["Antigravity Opus/GPT"])

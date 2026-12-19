@@ -1627,23 +1627,29 @@ class OutputQuals(unittest.TestCase):
             c = ud.Card("OpenAI Codex", [w], reset - dt.timedelta(days=2))
             row = self.rows(ud.html_page([c], at=c.as_of))["Codex"]
             countdown = re.search(r'<span class="reset"[^>]*>', row)[0]
-            self.assertIn(f'title="{ud.local(reset)}"', countdown)
+            self.assertIn(ud.local(reset), countdown)
             self.assertIn(reset.astimezone(ud.TZ).tzname(), countdown)
 
     def test_reset_tooltips_and_footer_separation(self):
-        """Replicata: render both a future reset (with default empty reset_tip and an edited non-empty
-        reset_tip) and an elapsed idle reset, plus inspect footer CSS.
-        Expectata: future countdown uses 'till reset' with optional reset_tip on a new line when non-empty;
-        elapsed countdown uses 'idle' with idle_tip on a new line; footer has top border and >= 40px gap.
+        """Replicata: render both a future reset (with empty and non-empty reset_tip) and an elapsed idle
+        reset, plus inspect footer CSS.
+        Expectata: future countdown uses L['reset_suffix'] with optional reset_tip on a new line when non-empty;
+        elapsed countdown uses L['idle_suffix'] with idle_tip on a new line; footer has top border and separation.
         Resultata if red: idle timer lacks copy/tooltip, reset_tip is ignored, or footer sits flush on rows."""
         future = ud.Window("168h", 20, NOW + dt.timedelta(hours=5), duration_s=7 * 86400)
         past = ud.Window("168h", 0, NOW - dt.timedelta(hours=3), duration_s=7 * 86400)
+        esc = lambda s: ud.html.escape(s).replace("\n", "&#10;")
         page = ud.html_page([ud.Card("OpenAI Codex", [future], NOW), ud.Card("Codex METU", [past], NOW)], at=NOW)
         rows = self.rows(page)
-        self.assertIn(f'title="{ud.local(future.resets_at)}"', rows["Codex"])
-        self.assertIn("</time> till reset", rows["Codex"])
-        self.assertIn(f'title="{ud.local(past.resets_at)}&#10;{ud.html.escape(ud.L["idle_tip"])}"', rows["METU Codex"])
-        self.assertIn("</time> idle", rows["METU Codex"])
+        self.assertIn(f'title="{esc(ud.reset_tooltip(future.resets_at, False))}"', rows["Codex"])
+        want_future_tail = f' {ud.L["reset_suffix"]}' if ud.L["reset_suffix"] else ""
+        self.assertIn(f"</time>{want_future_tail}</span>", rows["Codex"])
+        self.assertIn(f'title="{esc(ud.reset_tooltip(past.resets_at, True))}"', rows["METU Codex"])
+        want_idle_tail = f' {ud.L["idle_suffix"]}' if ud.L["idle_suffix"] else ""
+        self.assertIn(f"</time>{want_idle_tail}</span>", rows["METU Codex"])
+        with mock.patch.dict(ud.L, {"reset_tip": ""}):
+            bare = self.rows(ud.html_page([ud.Card("OpenAI Codex", [future], NOW)], at=NOW))["Codex"]
+        self.assertIn(f'title="{ud.local(future.resets_at)}"', bare)
         with mock.patch.dict(ud.L, {"reset_tip": "Custom reset note."}):
             custom = self.rows(ud.html_page([ud.Card("OpenAI Codex", [future], NOW)], at=NOW))["Codex"]
         self.assertIn(f'title="{ud.local(future.resets_at)}&#10;Custom reset note."', custom)
@@ -1947,14 +1953,17 @@ class OutputQuals(unittest.TestCase):
         for label, pct in percentages.items():
             self.assertIn(f">{pct}<", rows[label])
             vt.texts.remove(pct)
+        rs = f' {re.escape(ud.L["reset_suffix"])}' if ud.L["reset_suffix"] else ""
+        isuf = f' {re.escape(ud.L["idle_suffix"])}' if ud.L["idle_suffix"] else ""
         allowed_re = re.compile(
-            r"^(?:"
-            r"—"
-            r"|(?:—|(?:\d+[dhms]\u2009)*\d+s) till reset"
-            r"|−(?:\d+[dhms]\u2009)*\d+s idle"
-            r")$"
+            rf"^(?:"
+            rf"—"
+            rf"|(?:—|(?:\d+[dhms]\u2009)*\d+s){rs}"
+            rf"|−(?:\d+[dhms]\u2009)*\d+s{isuf}"
+            rf")$"
         )
-        self.assertIn('<span class="reset is-muted">— till reset</span>', rows["Claude Duet"])
+        muted_reset = f'— {ud.L["reset_suffix"]}' if ud.L["reset_suffix"] else "—"
+        self.assertIn(f'<span class="reset is-muted">{muted_reset}</span>', rows["Claude Duet"])
         for age in ages:
             vt.texts.remove(age)
         for text in vt.texts:
