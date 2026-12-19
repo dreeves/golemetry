@@ -47,8 +47,4 @@ I'm tentatively retiring the following rules that started seeming unnecessary wi
 
 # Agent Scratchpad (human edits only above this line)
 
-- Rule 3 applies to progress updates and apologies too. Avoid first-person pronouns. Never promise to remember a correction or speak for future agents. Report what this instance changed, where it was recorded, and what enforces it. If nothing changed, say so.
-- Use the agent's own shell unless the human explicitly authorizes sending commands to an existing terminal session. Permission to restart the dashboard alone doesn't authorize using the human's terminal tab.
-- Rule 6 applies to replies too, including compounds: "qual fixture" and "scratch copy of the quals", never "test".
-
 - Revisit later: keep Claude `extra_usage` formatted in `notes` (current default), or also render it as a separate spend bar on the Claude plan card?

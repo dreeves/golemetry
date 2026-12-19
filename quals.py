@@ -110,6 +110,11 @@ def browser_dom(page, now, checks=""):
 def browser_posts(page, now, seconds):
     """Paths the page POSTs in `seconds` of headless Chrome's virtual time, served over HTTP
     (the page disables its buttons under file:) with Date.now() frozen at `now`. Every POST fails."""
+    return browser_session(page, now, seconds)[0]
+
+
+def browser_session(page, now, seconds):
+    """Collect the requests and the final page, including any reloads caused by the page script."""
     body = freeze_clock(page, now).encode()
     posts = []
 
@@ -134,11 +139,11 @@ def browser_posts(page, now, seconds):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        chrome_dom(f"http://127.0.0.1:{server.server_port}/", f"--virtual-time-budget={seconds * 1000}")
+        dom = chrome_dom(f"http://127.0.0.1:{server.server_port}/", f"--virtual-time-budget={seconds * 1000}")
     finally:
         server.shutdown()
         server.server_close()
-    return posts
+    return posts, dom
 
 
 CLAUDE_FIXTURE = {
@@ -273,13 +278,16 @@ COPILOT_FIXTURE = {
 
 # Stands in for `codex app-server`: logs the login folder it ran with (as with the real one, CODEX_HOME
 # or else ~/.codex), then answers the rate-limits question with the reply stored for that folder.
+# It must be started with Codex's plugin features off. With them on, a 3-second run of codex 0.177.3 left an
+# unfinished 30 MB plugin download in its login folder (Dec 17), and the dashboard runs it every 5 minutes.
 FAKE_CODEX = r'''#!PYTHON
 import json, os, sys
-assert sys.argv[1:] == ["app-server"], sys.argv
+assert sys.argv[1:] == ["app-server", "--disable", "plugins", "--disable", "remote_plugin"], sys.argv
 folder = os.environ.get("CODEX_HOME", os.path.join(os.environ["HOME"], ".codex"))
 with open(LOG, "a") as f:
     f.write(json.dumps(folder) + "\n")
 reply = REPLIES[os.path.relpath(folder, os.environ["HOME"])]
+usage = reply.pop("usage", {"result": {"summary": {"lifetimeTokens": None}, "dailyUsageBuckets": None}})
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("method") == "initialize":
@@ -287,6 +295,9 @@ for line in sys.stdin:
     if m.get("method") == "account/rateLimits/read":
         print(json.dumps({"method": "account/rateLimits/updated", "params": {}}), flush=True)
         print(json.dumps(dict(reply, id=m["id"])), flush=True)
+    if m.get("method") == "account/usage/read":
+        assert not m.get("params")
+        print(json.dumps(dict(usage, id=m["id"])), flush=True)
 '''
 
 FAKE_AGY = r'''#!PYTHON
@@ -863,6 +874,52 @@ class CodexQuals(unittest.TestCase):
         self.assertLess(elapsed, 2.0)
         self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
 
+    def test_app_servers_own_words_reach_the_error(self):
+        """Replicata: codex quits before replying and says why on stderr, as codex 0.177.3 did on Dec 17 when
+        given a feature flag it didn't know: "Error: Unknown feature flag: ...", exit code 1.
+        Expectata: the card's error carries codex's words.
+        Resultata if red: the error says only that the app-server quit without replying, not why. A Codex
+        update that drops a flag the dashboard passes would fail both Codex rows with no explanation."""
+        said = "Error: Unknown feature flag: remote_plugin"
+        h = Home(codex=False)
+        h.codex_script(f"#!/bin/sh\necho '{said}' >&2\nexit 1\n")
+        with h.env():
+            c = ud.codex_card("OpenAI Codex")
+        self.assertEqual(c.windows, [])
+        self.assertIn(said, c.error)
+
+    def test_launcher_whose_child_holds_the_pipes_still_returns(self):
+        """Replicata: `codex` on PATH is a launcher that runs the app-server as a child sharing its stdin and
+        stdout, as npm's Node launcher for Codex does. Ending the read kills the launcher but not the child.
+        Expectata: the card comes back at once with the child's numbers.
+        Resultata if red: the read never returns. The server reads under its lock, so the whole dashboard
+        freezes, at startup too."""
+        h = Home()
+        child = os.path.join(h.bin, "codex-child")
+        os.replace(os.path.join(h.bin, "codex"), child)
+        h._write_bin("codex", f'#!/bin/sh\n"{child}" "$@"\n')
+        cards = []
+        with h.env():
+            reading = threading.Thread(target=lambda: cards.append(ud.codex_card("OpenAI Codex")), daemon=True)
+            reading.start()
+            reading.join(timeout=10)
+        self.assertFalse(reading.is_alive(), "the read is still waiting on the app-server's child")
+        [c] = cards
+        self.assertEqual((c.error, by_name(c)["168h"].used_pct), (None, 44))
+
+    def test_reply_without_an_account_id_is_an_error_card(self):
+        """Replicata: the personal folder's app-server answers with `accountId: null`. The protocol marks the
+        field optional ("when supplied by the backend"), and codex 0.177.3 passes an absent one on as null.
+        Expectata: the OpenAI Codex card is an error that names the folder, with no windows.
+        Resultata if red: numbers appear with nothing saying whose they are, e.g. after a change that lets a
+        missing account id stand for the expected one."""
+        h = Home(codex=False)
+        h.fake_codex({".codex-personal": {"result": dict(CODEX_FIXTURE, accountId=None)}})
+        with h.env():
+            c = ud.codex_card("OpenAI Codex")
+        self.assertEqual(c.windows, [])
+        self.assertIn(os.path.join(h.dir, ".codex-personal"), c.error)
+
     def test_ignores_server_request_and_bool_id(self):
         """Replicata: server sends a JSON-RPC request with id=1 and a response with id=True before
         the real id=1 response. Expectata: both skipped, real response parsed."""
@@ -877,6 +934,9 @@ class CodexQuals(unittest.TestCase):
             "        print(json.dumps({'id': 1, 'method': 'server/ping', 'params': {}}), flush=True)\n"
             "        print(json.dumps({'id': True, 'result': {'wrong': 1}}), flush=True)\n"
             f"        print(json.dumps(dict({codex_reply('OpenAI Codex', CODEX_FIXTURE)!r}, id=1)), flush=True)\n"
+            "    if m.get('method') == 'account/usage/read':\n"
+            "        print(json.dumps({'id': m['id'], 'result': {'summary': {'lifetimeTokens': None}, "
+            "'dailyUsageBuckets': None}}), flush=True)\n"
         )
         h = Home(codex=False)
         h.codex_script(script)
@@ -1279,20 +1339,23 @@ class OutputQuals(unittest.TestCase):
                                    "Codex METU")
         self.assertEqual(list(failed), [label])
 
-    def test_metu_codex_week_takes_an_estimate_in_personal_codex_weeks(self):
-        """Replicata: both Codex weeks are halfway through, the personal one 50% used and METU's 40%.
-        Expectata: METU, further behind pace, leads, and Settings offers an estimate for its week alone:
-        the personal Codex week is the unit of every estimate. Once METU's week is estimated to buy half
-        a personal week, the personal week leads.
-        Resultata if red: the two accounts' weeks can only be ranked as if they bought the same work."""
-        cards = [self.codex_week("OpenAI Codex", 50), self.codex_week("Codex METU", 40)]
-        before = ud.html_page(cards, at=NOW)
-        [metu] = self.service_rows(before, "Codex METU")
-        self.assertEqual(list(self.rows(before)), [metu, "Codex"])
-        footer = before[before.index("<footer"):before.index("<script>")]
-        self.assertEqual(re.findall(r'<input name="([^"]+)"', footer), ["Codex METU/168h"])
-        after = ud.html_page(cards, at=NOW, sizes={"Codex METU/168h": 0.5})
-        self.assertEqual(list(self.rows(after)), ["Codex", metu])
+    def test_codex_accounts_keep_their_own_token_counts(self):
+        """Replicata: compare two accounts with very different lifetime totals, one missing daily usage.
+        Expectata: METU leads on quota pace, each token total stays attached to its own account.
+        Resultata if red: one login inherits another's totals or a lifetime count becomes a quota."""
+        own, metu = self.codex_week("OpenAI Codex", 50), self.codex_week("Codex METU", 40)
+        own.tokens = ud.TokenUsage(123456789, {NOW.date() - dt.timedelta(days=1): 12345,
+                                               NOW.date() - dt.timedelta(days=7): 30,
+                                               NOW.date() - dt.timedelta(days=8): 40, NOW.date(): 50})
+        metu.tokens = ud.TokenUsage(0, None)
+        page = ud.html_page([own, metu], at=NOW)
+        [label] = self.service_rows(page, "Codex METU")
+        self.assertEqual(list(self.rows(page)), [label, "Codex"])
+        footer = page[page.index("<footer"):page.index("<script>")]
+        counts = dict(re.findall(r'<tr[^>]*><th[^>]*>([^<]+)</th>(.*?)</tr>', footer))
+        self.assertEqual(re.findall(r'<td[^>]*>(.*?)</td>', counts["Codex"]),
+                         ["12,375<small>2/7</small>", "123,456,789"])
+        self.assertEqual(re.findall(r'<td[^>]*>([^<]+)</td>', counts[label]), ["—", "0"])
 
     def test_fable_warning_before_any_loss(self):
         """Replicata: halfway through a week, non-Fable has used 80% and Fable 30%.
@@ -1464,15 +1527,18 @@ class OutputQuals(unittest.TestCase):
         ranked, _ = ud.priority_rows([card], NOW)
         self.assertEqual(ranked[0].window.name, month.name)
 
-    def test_assumed_capacity_changes_order_only(self):
-        """Replicata: halfway through a month Copilot has 90% left. Codex is on pace.
-        Expectata: Copilot leads by default. If its whole month buys one Codex week, Codex leads.
-        Resultata if red: the month gets counted twice, or the estimate changes the actual readings."""
+    def test_count_refresh_changes_only_tokens(self):
+        """Replicata: attach a new token reading to a half-spent Codex week alongside a Copilot month.
+        Expectata: the new counts appear, with no effect on rankings, usage or pace ticks.
+        Resultata if red: absolute token counts are treated as allowance weights."""
         cards = self.sized_cards()
         before = self.rows(ud.html_page(cards, at=NOW))
+        cards[1].tokens = ud.TokenUsage(1000000, {})
+        page = ud.html_page(cards, at=NOW)
+        self.assertIn(">1,000,000<", page)
+        after = self.rows(page)
         self.assertEqual(list(before), ["Copilot", "Codex"])
-        after = self.rows(ud.html_page(cards, at=NOW, sizes={"GitHub Copilot/premium_interactions": 1}))
-        self.assertEqual(list(after), ["Codex", "Copilot"])
+        self.assertEqual(list(after), list(before))
         for name in before:
             self.assertEqual(re.findall(r'class="(?:fill|now)" style="[^"]+"', before[name]),
                              re.findall(r'class="(?:fill|now)" style="[^"]+"', after[name]))
@@ -1486,40 +1552,38 @@ class OutputQuals(unittest.TestCase):
         return [card("GitHub Copilot", "premium_interactions", 10, 30),
                 card("OpenAI Codex", "168h", 50, 7)]
 
-    def test_assumptions_start_closed(self):
-        """Replicata: open the dashboard before entering any estimates.
-        Expectata: a closed disclosure below the bars, with the implicit monthly size as a hint.
-        Resultata if red: the form crowds the dashboard or persists a rounded default as an estimate."""
-        page = ud.html_page(self.sized_cards(), at=NOW)
+    def test_token_counts_start_closed(self):
+        """Replicata: a server returns a quota but refuses the supplementary usage request.
+        Expectata: the closed footer contains the escaped diagnostic and two unknown totals.
+        Resultata if red: failure looks like zero use or breaks the page."""
+        cards = self.sized_cards()
+        cards[1].tokens = ud.TokenUsage(error="<rpc>")
+        page = ud.html_page(cards, at=NOW)
         footer = page[page.index("<footer"):page.index("<script>")]
         details = re.search(r'<details([^>]*)>.*?</details>', footer, re.S)
         self.assertIsNotNone(details)
         self.assertNotIn("open", details[1])
         self.assertIn("<summary", details[0])
-        inputs = re.findall(r'<input [^>]+>', details[0])
-        self.assertEqual(len(inputs), 1)
-        self.assertIn('name="GitHub Copilot/premium_interactions"', inputs[0])
-        self.assertIn('value=""', inputs[0])
-        self.assertAlmostEqual(float(re.search(r'placeholder="([^"]+)"', inputs[0])[1]), 30 / 7, places=2)
+        self.assertIn("&lt;rpc&gt;", details[0])
+        self.assertEqual(details[0].count(">—<"), 2)
 
-    def test_zero_estimate_still_beats_exhaustion(self):
-        """Replicata: assign Copilot zero work and use up Codex, which resets sooner.
-        Expectata: Copilot remains the only usable quota.
-        Resultata if red: the reset tiebreak promotes an exhausted model."""
+    def test_zero_tokens_still_beats_exhaustion(self):
+        """Replicata: Codex reports zero lifetime tokens and Copilot is exhausted.
+        Expectata: Codex remains usable. Resultata if red: an activity count becomes a quota size."""
         cards = self.sized_cards()
-        cards[1].windows[0].used_pct = 100
-        page = ud.html_page(cards, at=NOW, sizes={"GitHub Copilot/premium_interactions": 0})
-        self.assertEqual(next(iter(self.rows(page))), "Copilot")
+        cards[0].windows[0].used_pct = 100
+        cards[1].tokens = ud.TokenUsage(0, {})
+        self.assertEqual(next(iter(self.rows(ud.html_page(cards, at=NOW)))), "Codex")
 
-    def test_size_of_non_fable_does_not_apply_to_a_combined_reading(self):
-        """Replicata: the Fable reading disappears after an estimate was entered for non-Fable.
+    def test_unsplit_week_uses_full_pool(self):
+        """Replicata: a Fable reading disappears as the week reaches 40%.
         Expectata: the full weekly pool keeps its original pace.
-        Resultata if red: an estimate for half the week is silently applied to the whole week."""
+        Resultata if red: a budget for half the week is silently applied to the whole week."""
         weekly = ud.Window("seven_day", 40, NOW + dt.timedelta(days=3.5), duration_s=604800)
         card = ud.Card("Claude plan", [weekly], NOW)
-        page = ud.html_page([card, self.sized_cards()[1]], at=NOW, sizes={"Claude plan/seven_day": 0.1})
+        page = ud.html_page([card, self.sized_cards()[1]], at=NOW)
         self.assertEqual(list(self.rows(page))[-1], "Codex")
-        self.assertNotIn('name="Claude plan/seven_day"', page)
+        self.assertIn(">40.0%<", next(iter(self.rows(page).values())))
 
     def test_same_pace_prefers_nearer_reset(self):
         """Replicata: a week and a month are both 70% spent and 70% elapsed.
@@ -1721,7 +1785,7 @@ class OutputQuals(unittest.TestCase):
         """Replicata: run write_dashboard() with all seven services (including Claude seven_day_breakdown and 5h bursts).
         Expectata: exact 10 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
         live thin-space countdowns + refresh button + editable Claude Duet button, reading ages in their
-        usual color right after a fetch, closed assumptions section and ZERO extra visible words."""
+        usual color right after a fetch, closed token section and ZERO extra visible words."""
         class VisibleText(html.parser.HTMLParser):
             def __init__(self):
                 super().__init__()
@@ -1803,7 +1867,8 @@ class OutputQuals(unittest.TestCase):
         # Fetched timestamp clamps >= NOW.
         self.assertGreaterEqual(self.fetched_ms(body), int(NOW.timestamp() * 1000))
         self.assertIn('class="refresh-btn"', body)
-        self.assertIn('data-refresh="/refresh"', body.split("<footer", 1)[1])
+        self.assertCountEqual(re.findall('data-refresh="([^"]+)"', body),
+                              [ud.refresh_path(svc) for svc, name in ud.BAR_META])
         self.assertIn("<svg", body)
 
         # Only reading ages can contribute bare durations to the approved visible text.
@@ -1825,7 +1890,10 @@ class OutputQuals(unittest.TestCase):
         # Read each phrase whole, including the live duration a <time> holds.
         vt.feed(re.sub(r"</?time\b[^>]*>", "", dom))
         self.assertTrue(vt.texts)
-        vt.texts.remove(ud.L["assumptions"])
+        vt.texts.remove(ud.L["tokens"])
+        [badge] = re.findall(r'<span class="benefits-badge reset-credit"[^>]*>([^<]+)</span>', dom)
+        self.assertEqual(re.findall(r"\d+", badge), [str(CODEX_FIXTURE["rateLimitResetCredits"]["availableCount"])])
+        vt.texts.remove(badge)
         percentages = {NON_FABLE: "44.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
                        "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%",
                        "METU non-Fable": "44.0%", "METU Fable": "72.0%", "METU Codex": "7%"}
@@ -2059,38 +2127,29 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             script.write_text(source + "\nPOLL_S = 123\n", encoding="utf-8")
             self.assertIn("123000", self.send(handler, get)[2])
 
-    def test_size_edits_persist_without_fetching(self):
-        """Replicata: set an estimate, reload from disk, then clear it between polls.
-        Expectata: only the ranking changes. Reject bad edits and keep the existing refresh deadline.
-        Resultata if red: an edit fetches usage, fabricates a fresh reading, or gets lost on restart."""
+    def test_legacy_estimates_cannot_override_tokens_or_urgency(self):
+        """Replicata: an old tab submits a size edit while the user's old estimate file still exists.
+        Expectata: reject edits, keep the file intact, preserve usage and polling across redraw.
+        Resultata if red: a hidden setting silently reorders the new dashboard or old data is destroyed."""
         key = "GitHub Copilot/premium_interactions"
         fetch = mock.Mock()
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value=dict.fromkeys(ud.readers(), fetch)):
+            path = Path(ud.data_dir(), "assumptions.json")
+            original = json.dumps({key: 0.25})
+            path.write_text(original)
             cards, at = ud.write_dashboard(self.sized_cards())
             handler = quotidian.make_handler(cards, at)
-
-            def post(data, headers="X-Refresh: 1\r\n"):
-                body = json.dumps(data).encode()
-                request = f"POST /assumptions HTTP/1.0\r\n{headers}Content-Length: {len(body)}\r\n\r\n"
-                return self.send(handler, request.encode() + body)[0]
-
-            def read():
-                return self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
-
             clock.return_value = NOW + dt.timedelta(seconds=30)
-            self.assertEqual(post({key: 0.25}, ""), 403)
-            self.assertEqual(post({key: 0.25}, "Host: evil.com\r\nX-Refresh: 1\r\n"), 403)
-            self.assertEqual(post({key: 0.25}), 204)
-            self.assertEqual(next(iter(self.rows(read()))), "Codex")
-            self.assertEqual(self.fetched_ms(read()), int(NOW.timestamp() * 1000))
-            for bad in ({key: -1}, {key: True}, {key: "0.5"}, {key: float("inf")}, {"unknown": 1}, []):
-                self.assertEqual(post(bad), 400)
+            for headers in ("", "Host: evil.com\r\nX-Refresh: 1\r\n", "X-Refresh: 1\r\n"):
+                body = json.dumps({key: 0.1}).encode()
+                request = f"POST /assumptions HTTP/1.0\r\n{headers}Content-Length: {len(body)}\r\n\r\n"
+                self.assertIn(self.send(handler, request.encode() + body)[0], (403, 404))
             ud.write_dashboard(cards, fetched={c.service: at for c in cards})
-            self.assertEqual(next(iter(self.rows(read()))), "Codex")
-            self.assertIn('value="0.25"', read())
-            self.assertEqual(post({key: None}), 204)
-            self.assertEqual(next(iter(self.rows(read()))), "Copilot")
+            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+            self.assertEqual(next(iter(self.rows(page))), "Copilot")
+            self.assertEqual(self.fetched_ms(page), int(NOW.timestamp() * 1000))
+            self.assertEqual(path.read_text(), original)
             fetch.assert_not_called()
 
     def test_refresh_one_service_preserves_other_snapshots_and_poll_deadline(self):
@@ -2224,10 +2283,10 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             full.assert_not_called()
 
     def test_serve_get_post_refresh_and_post_duet(self):
-        """Replicata: send raw HTTP wire requests through make_handler() for GET /, POST /refresh,
+        """Replicata: send raw HTTP wire requests through make_handler() for GET /, POST /refresh/OpenAI%20Codex,
         and POST /duet (with valid/invalid payloads, missing X-Refresh, non-loopback Host, and errors).
         Expectata: GET / returns 200 with Cache-Control: no-store; CSRF/Host guards return 403;
-        POST /refresh updates HTML (204); POST /duet rejects malformed input (400) and on valid
+        POST /refresh/OpenAI%20Codex updates HTML (204); POST /duet rejects malformed input (400) and on valid
         '56.40/500' saves duet.json and refreshes dashboard.html (204); unknown paths return 404."""
         send = self.send
 
@@ -2241,7 +2300,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         calls = [0]
 
         def fake_codex():
-            # Every full fetch reads Codex once, so calls[0] counts full fetches.
+            # Count reads of this login, including polls.
             calls[0] += 1
             pct = 10.0 if calls[0] == 1 else 25.0
             return ud.Card("OpenAI Codex", [
@@ -2257,13 +2316,13 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             self.assertEqual(hdrs.get("cache-control"), "no-store")
             self.assertIn(">10%<", body)
             # Missing X-Refresh header must be rejected (CSRF guard).
-            code, _, _ = send(handler_cls, b"POST /refresh HTTP/1.0\r\n\r\n")
+            code, _, _ = send(handler_cls, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 403)
             code, _, _ = post_duet(handler_cls, "56.40/500", hdrs="")
             self.assertEqual(code, 403)
             self.assertEqual(calls[0], 1)
-            # Valid POST /refresh triggers re-fetch and updates dashboard.html.
-            code, hdrs, _ = send(handler_cls, b"POST /refresh HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
+            # Valid POST /refresh/OpenAI%20Codex triggers re-fetch and updates dashboard.html.
+            code, hdrs, _ = send(handler_cls, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
             self.assertEqual(code, 204)
             self.assertEqual(hdrs.get("cache-control"), "no-store")
             self.assertEqual(calls[0], 2)
@@ -2305,7 +2364,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             for bad_host in ("evil.com:8765", "127.0.0.1.evil.com:8765", "[::1]evil:8765", ""):
                 code, _, _ = send(handler_cls, f"GET / HTTP/1.1\r\nHost: {bad_host}\r\n\r\n".encode())
                 self.assertEqual(code, 403, bad_host)
-                code, _, _ = send(handler_cls, f"POST /refresh HTTP/1.1\r\nHost: {bad_host}\r\nX-Refresh: 1\r\n\r\n".encode())
+                code, _, _ = send(handler_cls, f"POST /refresh/OpenAI%20Codex HTTP/1.1\r\nHost: {bad_host}\r\nX-Refresh: 1\r\n\r\n".encode())
                 self.assertEqual(code, 403, bad_host)
                 code, _, _ = post_duet(handler_cls, "1/500", hdrs=f"Host: {bad_host}\r\nX-Refresh: 1\r\n")
                 self.assertEqual(code, 403, bad_host)
@@ -2322,14 +2381,14 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
                 self.assertEqual(send(handler_cls, poll)[0], 204)
                 self.assertEqual(send(handler_cls, poll)[0], 204)
                 self.assertEqual(calls[0], 4)
-            self.assertEqual(send(handler_cls, poll.replace(b"/poll", b"/refresh"))[0], 204)
+            self.assertEqual(send(handler_cls, poll.replace(b"/poll", b"/refresh/OpenAI%20Codex"))[0], 204)
             self.assertEqual(calls[0], 5)
             # Missing dashboard.html returns 404; refresh write failure returns 500 (never 0-byte drop).
             os.unlink(ud.html_path())
             code, _, _ = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 404)
             with mock.patch.object(ud, "write_dashboard", side_effect=OSError("disk full")):
-                code, _, _ = send(handler_cls, b"POST /refresh HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
+                code, _, _ = send(handler_cls, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
             self.assertEqual(code, 500)
 
     def test_atomic_write_cleans_up_tmp_on_failure(self):
@@ -2501,7 +2560,9 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         reset = NOW + dt.timedelta(days=4)
         card = ud.Card("OpenAI Codex", [ud.Window("168h", 10, reset, duration_s=604800)], NOW)
         page = ud.html_page([card], at=NOW, fetched={"OpenAI Codex": NOW - dt.timedelta(seconds=ud.POLL_S)})
-        self.assertEqual(browser_posts(page, NOW, 10), ["/poll"])
+        posts, dom = browser_session(page, NOW, 10)
+        self.assertEqual(posts, ["/poll"])
+        self.assertIn("is-refresh-error", self.rows(dom)["Codex"])
 
     def test_pct_labels_hug_the_fill_and_clear_both_ticks(self):
         """Replicata: render small, ordinary, and untimed percentages at desktop and phone widths.
@@ -2556,6 +2617,12 @@ document.body.append(result);
         page = ud.html_page([c], at=NOW)
         self.assertIn("width:0.0%", page)
         self.assertNotIn("width:-", page)
+
+
+def load_tests(loader, suite, pattern):
+    for module in ("graphs_quals", "benefits_quals", "tokens_quals", "dashboard_quals"):
+        suite.addTests(loader.loadTestsFromName(module))
+    return suite
 
 
 if __name__ == "__main__":

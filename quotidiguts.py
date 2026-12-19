@@ -22,14 +22,18 @@ import os
 import platform
 import queue
 import re
+import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 assert sys.version_info >= (3, 11), "needs Python 3.11+ (for datetime.fromisoformat on ISO 8601 with Z)"
@@ -39,6 +43,7 @@ DEFAULT_PORT = 8765
 DASHBOARD_URL = f"http://127.0.0.1:{DEFAULT_PORT}/"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_TIMEOUT_S = 25
+TOKEN_TIMEOUT_S = 3
 CLI_TIMEOUT_S = 25
 CLAUDE_WINDOW_S = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
 AGY_WINDOW_S = {"5h": 5 * 3600, "weekly": 7 * 86400}
@@ -48,11 +53,37 @@ SOURCE = os.path.abspath(__file__)
 REVISION = os.stat(SOURCE).st_mtime_ns
 
 L = { # stringles
+    # TODO: Accessible action for refreshing the source of this row.
+    "refresh": "Renova · {label}",
+    # TODO: Latest expected time the stored login will work.
+    "login_until": "Tessera valet ad summum usque ad {date}",
+    "copy_login": "Command to log in again",
+    "copied": "Copied! Run that, then hit ↻",
+    # TODO: The browser denied clipboard access. Select and copy the command by hand.
+    "copy_failed": "Mandatum manu exscribe.",
+    "resets": "Free resets: {count}",
+    # TODO: Time left to redeem the free reset.
+    "expires": "Exspirat post",
+    # TODO: Link to check reset inventory in Claude's usage settings.
+    "claude_resets": "Renovationes gratuitae apud Claude ↗",
+    # TODO: Extra usage billed to the account, shared by all its models.
+    "extra": "Usus additus totius rationis: {amount}",
+    # TODO: Unscaled provider units when currency precision isn't specified.
+    "units": "unitates",
+    # TODO: Credits as the unit of the individual spending cap.
+    "credits": "credita",
+    # TODO: Remaining paid credit balance, distinct from spend.
+    "balance": "Credita reliqua: {amount}",
     "preview_alt": "A Q-shaped clock with progress bars",
     "fable_limit": "Exceeding this eats into Fable's quota (this is wasteful if we prefer Fable to Opus)",
-    "assumptions": "Settings",
-    "size_help": "Estimates of relative amounts of total tokens in each quota.",
-    "save": "Save",
+    "tokens": "Tokens consumed",
+    # TODO: Account, previous seven calendar days, lifetime.
+    "account": "Ratio",
+    "recent": "Last 7 days",
+    "lifetime": "All time",
+    # TODO: Fraction of days reported. Daily counts can lag and don't measure quota. A dash means no data.
+    "token_help": ("n/7 = dies relati. Numeri dierum serius advenire possunt. "
+                   "Hi numeri limites non indicant. — Nulla data."),
     "weekly_total": "{total:g}% of total weekly quota used",
     "bad_split": "Some kind of error about how Fable should be allocated half the weekly Claude quota.",
     # "No number yet. Click the — to enter used/limit."
@@ -73,6 +104,8 @@ L = { # stringles
     "codex_missing": "Programma `codex` in PATH non inventum.",
     # "codex app-server didn't respond in {s} seconds."
     "codex_timeout": "codex app-server non respondit intra {s} secundas.",
+    # TODO: Codex could not return token counts, with the failing RPC and kind of error.
+    "token_error": "Numerus signorum deest (account/usage/read · {error}).",
     # "codex app-server quit without replying."
     "codex_eof": "codex app-server sine responso exiit.",
     # "No Codex login found: {folder} is missing. To make one: mkdir {folder} && CODEX_HOME={folder} codex login"
@@ -82,10 +115,10 @@ L = { # stringles
     # lapsed, sign in again: CODEX_HOME={folder} codex login"
     "codex_refused": ("codex app-server, cui CODEX_HOME={folder}, respondit: {error}. Si tessera deest aut "
                       "exspiravit, iterum intra: CODEX_HOME={folder} codex login"),
-    # "The Codex login in {folder} belongs to account {found}, not {expected}. Sign in again and pick the
-    # other account: CODEX_HOME={folder} codex login"
-    "codex_wrong_account": ("Tessera Codex ({folder}) rationis {found} est, non {expected}. Iterum intra et "
-                            "alteram rationem elige: CODEX_HOME={folder} codex login"),
+    # "Codex in {folder} reported usage for account {found}, not {expected}. If that's another account,
+    # sign in again and pick the right one: CODEX_HOME={folder} codex login"
+    "codex_wrong_account": ("Codex ({folder}) usum rationis {found} rettulit, non {expected}. Si alia ratio est, "
+                            "iterum intra et rectam elige: CODEX_HOME={folder} codex login"),
     # "Can't find `agy`."
     "agy_missing": "Programma `agy` non inventum.",
     # "Can't find `gh` on PATH."
@@ -142,10 +175,6 @@ BAR_META = {
     ("GitHub Copilot", "premium_interactions"): ("Copilot", "--c-teal"),
 }
 
-# A size is the work a full bar buys, in full Codex weeks. Keep storage keys independent of UI copy.
-SIZE_KEYS = {f"{service}/{name}" for service, name in BAR_META if service not in ("OpenAI Codex", "Claude Duet")}
-
-
 @dataclasses.dataclass
 class Window:
     name: str
@@ -156,6 +185,25 @@ class Window:
     edit_value: str = ""
     lost_pct: float = 0.0  # Fable budget taken by other models, separate from actual Fable usage
     budget_hint: str = ""
+    group: str = ""  # Antigravity gives each model group an independent short limit.
+
+
+@dataclasses.dataclass(frozen=True)
+class TokenUsage:
+    """Account activity, independent of quota. Codex reports sparse calendar dates and a lifetime count."""
+    lifetime: int | None = None
+    daily: dict[dt.date, int] | None = None
+    error: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Benefits:
+    """Account-wide banked resets and paid usage. Neither is a recurring quota window."""
+    resets: int | None = None  # Unknown if the provider omitted the summary.
+    expiries: tuple[dt.datetime, ...] = ()  # Earliest first. Codex can return fewer dates than resets.
+    extra: str = ""  # Amount spent, with its unit.
+    balance: str | None = None  # Credits left, never counted as spend.
+    budget: str = ""  # Cap and fraction spent when known.
 
 
 @dataclasses.dataclass
@@ -164,6 +212,10 @@ class Card:
     windows: list[Window]
     as_of: dt.datetime
     error: str | None = None
+    benefits: Benefits = Benefits()
+    tokens: TokenUsage | None = None
+    login_until: dt.datetime | None = None
+    allowed: bool | None = None  # Codex's permission for ordinary included usage, independent of rounding.
 
 
 # Cached cards and windows outlive a reload. Keep calculations off those instances.
@@ -180,24 +232,6 @@ class PriorityRow:
     card: Card
     window: Window
     pace: float | None
-    size: float | None = None
-
-    @property
-    def key(self):
-        # The whole pool cannot inherit an estimate for just its non-Fable half.
-        if self.window.name == "seven_day" and fable_window(self.card) is None:
-            return None
-        return f"{self.card.service}/{self.window.name}"
-
-    @property
-    def weeks(self):
-        return self.window.duration_s / (7 * 86400)
-
-    @property
-    def priority(self):
-        # Equal work per day is implicit in the original pace ranking.
-        size = self.weeks if self.size is None else self.size
-        return self.pace * (size / self.weeks) if self.pace is not None else 0.0
 
 
 # ------------------------------------------------------------------ shared helpers
@@ -220,10 +254,6 @@ def html_path():
 
 def duet_path():
     return os.path.join(data_dir(), "duet.json")
-
-
-def assumptions_path():
-    return os.path.join(data_dir(), "assumptions.json")
 
 
 def iso(s):
@@ -319,8 +349,8 @@ def run_cli_json(cmd):
 def make_card(service, read):
     """The one place errors are caught: whatever `read` raises becomes the card's error banner."""
     try:
-        windows, as_of = read()
-        return Card(service, windows, as_of)
+        windows, as_of, *metadata = read()
+        return Card(service, windows, as_of, **dict(*metadata))
     except Exception as e:
         return Card(service, [], now(), error=f"{type(e).__name__}: {e}")
 
@@ -347,16 +377,24 @@ def read_claude_login(login):
         where = os.path.join(folder, ".credentials.json")
         assert os.path.exists(where), L["claude_no_login"].format(where=where)
         stored = read_json(where)
-    return where, stored["claudeAiOauth"]
+    # Switching accounts in Claude Code replaces the login a folder holds, and each token reports its own organization.
+    oauth = stored["claudeAiOauth"]
+    found = oauth["organizationUuid"]
+    assert found == login.org, L["claude_wrong_org"].format(where=where, found=found, expected=login.org)
+    return where, oauth
+
+
+def find_claude():
+    """Claude Code's own program: on PATH, or in its VS Code extension, which has one folder per version."""
+    folders = glob.glob(home(".vscode", "extensions", "anthropic.claude-code-*", "resources", "native-binary"))
+    versions = [(tuple(map(int, match)), folder) for folder in folders
+                for match in re.findall(r"/anthropic\.claude-code-(\d+)\.(\d+)\.(\d+)", folder)]
+    extensions = [folder for _, folder in sorted(versions, reverse=True)]
+    return shutil.which("claude", path=os.pathsep.join(filter(None, [os.environ.get("PATH"), *extensions])))
 
 
 def claude_exe():
-    """Claude Code's own program: on PATH, or in its VS Code extension, which has one folder per version."""
-    def version(folder):
-        return [int(n) for n in re.search(r"claude-code-(\d+)\.(\d+)\.(\d+)", folder).groups()]
-    extensions = sorted(glob.glob(home(".vscode", "extensions", "anthropic.claude-code-*", "resources", "native-binary")),
-                        key=version, reverse=True)
-    exe = shutil.which("claude", path=os.pathsep.join(filter(None, [os.environ.get("PATH"), *extensions])))
+    exe = find_claude()
     assert exe, L["claude_missing"]
     return exe
 
@@ -369,7 +407,7 @@ def claude_token(login):
     said = ""
     # An access token lasts 8 hours and no session uses these logins. Asked for usage, which takes no
     # model call, Claude Code refreshes an expired token itself.
-    if epoch(oauth["expiresAt"] / 1000) <= now():
+    if diff_s(epoch(oauth["expiresAt"] / 1000), now()) <= POLL_S:
         r = subprocess.run([claude_exe(), "-p", "/usage"], env={**os.environ, "CLAUDE_CONFIG_DIR": folder}, cwd=folder,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CLI_TIMEOUT_S)
         said = (r.stderr.strip() or r.stdout.strip())[:300]
@@ -377,23 +415,25 @@ def claude_token(login):
     assert epoch(oauth["expiresAt"] / 1000) > now(), L["claude_stale_login"].format(
         where=where, folder=folder, exe=claude_exe(), said=said)
     token = token_str(oauth["accessToken"], L["claude_no_login"].format(where=where))
-    # Switching accounts in Claude Code replaces the login a folder holds, and each token reports its own organization.
-    found = oauth["organizationUuid"]
-    assert found == login.org, L["claude_wrong_org"].format(where=where, found=found, expected=login.org)
-    return token
+    deadline = oauth.get("refreshTokenExpiresAt")
+    return token, epoch(num(deadline) / 1000) if deadline is not None else None
 
 
 def check_extra_usage(eu):
-    if (isinstance(eu, dict) and eu.get("is_enabled") is True and eu.get("used_credits") is not None
-            and eu.get("monthly_limit") is not None and eu.get("utilization") is not None):
-        num(eu["utilization"])
-        num(eu["used_credits"])
-        num(eu["monthly_limit"])
-        dp = eu.get("decimal_places")
-        assert dp is None or (type(dp) is int and dp >= 0), f"decimal_places not a non-negative int: {dp!r}"
+    check_optional_dict(eu, "extra_usage")
+    if eu is None:
+        return
+    assert type(eu["is_enabled"]) is bool
+    for key in ("used_credits", "monthly_limit", "utilization"):
+        if eu.get(key) is not None:
+            num(eu[key])
+    dp = eu.get("decimal_places")
+    assert dp is None or (type(dp) is int and dp >= 0), f"decimal_places not a non-negative int: {dp!r}"
 
 
 def parse_claude(d):
+    d = d.copy()
+    check_extra_usage(d.pop("extra_usage", None))
     bd = d.get("seven_day_breakdown")
     check_optional_dict(bd, "seven_day_breakdown")
     bd_start = None
@@ -447,16 +487,40 @@ def parse_claude(d):
                 assert sh is None or sh["allowance_percent_of_weekly"] == 50, L["bad_split"]
             windows.append(Window(name, precise(x, "percent"), opt_iso(x["resets_at"]), duration_s=dur))
 
-    check_extra_usage(d.get("extra_usage"))
     return windows, now()
+
+
+def claude_benefits(eu):
+    if eu is None or not (eu["is_enabled"] or eu.get("used_credits") or eu.get("utilization")):
+        return Benefits()
+    pct = eu.get("utilization")
+    fraction = f"{used_2dp(pct):g}%" if pct is not None else ""
+    if eu.get("used_credits") is None:
+        return Benefits(extra=fraction)
+    dp = eu.get("decimal_places")
+    # A currency code alone cannot tell us how this response encodes minor units.
+    scaled = dp is not None and eu.get("currency") is not None
+    unit = eu["currency"] if scaled else L["units"]
+
+    def amount(n):
+        return f"{decimal.Decimal(str(n)).scaleb(-dp):.{dp}f}" if scaled else str(n)
+
+    spent = f'{unit} {amount(eu["used_credits"])}'
+    budget = ""
+    if eu.get("monthly_limit") is not None:
+        budget += f' / {amount(eu["monthly_limit"])}'
+    if fraction:
+        budget += f" · {fraction}"
+    return Benefits(extra=spent, budget=budget)
 
 
 def claude_card(service):
     def read():
-        token = claude_token(CLAUDE_LOGINS[service])
-        return parse_claude(fetch_json(CLAUDE_USAGE_URL, {
+        token, until = claude_token(CLAUDE_LOGINS[service])
+        data = fetch_json(CLAUDE_USAGE_URL, {
             "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
-            "Content-Type": "application/json", "User-Agent": "usage-dashboard"}))
+            "Content-Type": "application/json", "User-Agent": "usage-dashboard"})
+        return *parse_claude(data), {"benefits": claude_benefits(data.get("extra_usage")), "login_until": until}
     return make_card(service, read)
 
 
@@ -467,6 +531,8 @@ def dashboard_card(card):
     windows = {w.name: dataclasses.replace(w) for w in card.windows}
     if "Fable weekly" in windows:
         other, fable = windows["seven_day"], windows["Fable weekly"]
+        if fable.resets_at == other.resets_at:
+            fable.duration_s = other.duration_s
         total = other.used_pct
         # Each budget is half the pool. A weekly point is two points on either bar.
         shared_left = 2 * max(0.0, 100 - total)
@@ -483,6 +549,27 @@ def dashboard_card(card):
 
 # ------------------------------------------------------------------ Codex (official app-server)
 
+def codex_tokens(r):
+    """Parse account/usage/read. An omitted date carries no observation."""
+    def count(n):
+        assert type(n) is int and n >= 0, f"tokens: {n!r}"
+        return n
+
+    lifetime = r["summary"].get("lifetimeTokens")
+    if lifetime is not None:
+        count(lifetime)
+    rows = r.get("dailyUsageBuckets")
+    if rows is None:
+        return TokenUsage(lifetime)
+    assert isinstance(rows, list), type(rows)
+    daily = {}
+    for row in rows:
+        date = dt.date.fromisoformat(row["startDate"])
+        assert date.isoformat() == row["startDate"] and date not in daily, row["startDate"]
+        daily[date] = count(row["tokens"])
+    return TokenUsage(lifetime, daily)
+
+
 def codex_rate_limits(login):
     """Ask `codex app-server` (JSON-RPC over stdio, one JSON object per line) for account/rateLimits/read,
     signed in as the login in `login`'s folder. Codex refreshes that login itself."""
@@ -490,9 +577,18 @@ def codex_rate_limits(login):
     assert exe, L["codex_missing"]
     folder = home(login.home)
     assert os.path.isdir(folder), L["codex_no_folder"].format(folder=folder)
-    p = subprocess.Popen([exe, "app-server"], env={**os.environ, "CODEX_HOME": folder}, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    # Plugin features off: with them on, a 3-second run of codex 0.177.3 left an unfinished 30 MB plugin
+    # download in the login folder (Dec 17), and the dashboard runs it every 5 minutes.
+    flags = ["--disable", "plugins", "--disable", "remote_plugin"]
+    # Its stderr, which explains a run that quits without replying. Normal runs write none.
+    said = tempfile.TemporaryFile()
+    p = subprocess.Popen([exe, "app-server", *flags], env={**os.environ, "CODEX_HOME": folder},
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=said, text=True)
     lines = queue.Queue()
+
+    def gone():
+        said.seek(0)
+        return f'{L["codex_eof"]} {said.read().decode(errors="replace").strip()[-300:]}'.strip()
 
     def pump():
         try:
@@ -510,7 +606,7 @@ def codex_rate_limits(login):
             p.stdin.write(json.dumps(msg) + "\n")
             p.stdin.flush()
         except BrokenPipeError:
-            raise AssertionError(L["codex_eof"]) from None
+            raise AssertionError(gone()) from None
 
     def reply(rid):
         while True:  # skip notifications and server requests until the reply with our id
@@ -518,7 +614,7 @@ def codex_rate_limits(login):
             if remaining <= 0:
                 raise queue.Empty
             raw = lines.get(timeout=remaining)
-            assert raw is not None, L["codex_eof"]
+            assert raw is not None, gone()
             msg = json.loads(raw)
             if msg.get("id") == rid and type(msg.get("id")) is int and "method" not in msg:
                 assert "error" not in msg, L["codex_refused"].format(folder=folder, error=msg["error"])
@@ -535,36 +631,84 @@ def codex_rate_limits(login):
         found = r["accountId"]
         assert found == login.account, L["codex_wrong_account"].format(
             folder=folder, found=found, expected=login.account)
-        return r
+        # Read only this verified account's tokens. A failed second call leaves the quota usable.
+        deadline = min(deadline, time.monotonic() + TOKEN_TIMEOUT_S)
+        try:
+            send({"id": 2, "method": "account/usage/read"})
+            return r, codex_tokens(reply(2))
+        except Exception as exc:
+            return r, TokenUsage(error=L["token_error"].format(error=type(exc).__name__))
     except queue.Empty:
         raise TimeoutError(L["codex_timeout"].format(s=CODEX_TIMEOUT_S)) from None
     finally:
         p.kill()
         p.wait()
+        # A launcher's app-server child outlives the kill and keeps stdout open until its stdin closes.
+        with contextlib.suppress(BrokenPipeError, ValueError):
+            p.stdin.close()
         reader.join(timeout=1)
         with contextlib.suppress(ValueError):
             p.stdout.close()
-        with contextlib.suppress(BrokenPipeError, ValueError):
-            p.stdin.close()
+        said.close()
 
 
 def parse_codex(r):
     # rateLimits is the main "codex" bucket. Windows are named by length: 5h, 168h (= 7 days).
     s = r["rateLimits"]
     windows = []
-    for w in (s["primary"], s["secondary"]):
-        if w is not None:
-            mins = num(w["windowDurationMins"])
-            assert mins > 0, f"windowDurationMins must be positive: {mins!r}"
-            windows.append(Window(f"{mins / 60:g}h", num(w["usedPercent"]), epoch(w["resetsAt"]),
-                                  duration_s=mins * 60, burst=(mins <= 360)))
+    for name in ("primary", "secondary"):
+        w = s[name]
+        if w is None:
+            continue
+        reset = epoch(w["resetsAt"]) if w["resetsAt"] is not None else None
+        used = num(w["usedPercent"])
+        if w["windowDurationMins"] is None:
+            windows.append(Window(name, used, reset))
+            continue
+        mins = num(w["windowDurationMins"])
+        assert mins > 0, f"windowDurationMins must be positive: {mins!r}"
+        windows.append(Window(f"{mins / 60:g}h", used, reset, duration_s=mins * 60, burst=(mins <= 360)))
     check_optional_dict(s["credits"], "credits")
     check_optional_dict(r["rateLimitResetCredits"], "rateLimitResetCredits")
     return windows, now()
 
 
+def codex_benefits(r):
+    count, expiries = None, ()
+    summary = r["rateLimitResetCredits"]
+    if summary is not None:
+        count = summary["availableCount"]
+        assert type(count) is int and count >= 0, f"availableCount: {count!r}"
+        credits = summary.get("credits")
+        if credits is not None:
+            assert isinstance(credits, list)
+            expiries = tuple(sorted(epoch(c["expiresAt"]) for c in credits
+                                    if c["resetType"] == "codexRateLimits" and c["status"] == "available"
+                                    and c["expiresAt"] is not None))
+            assert len(expiries) <= count
+    limits = r["rateLimits"]
+    funds = limits["credits"]
+    balance = None
+    if funds is not None and (funds["hasCredits"] or funds["unlimited"]):
+        balance = "∞" if funds["unlimited"] else funds["balance"]
+        assert balance is None or isinstance(balance, str)
+    cap = limits.get("individualLimit")
+    extra = budget = ""
+    if cap is not None:
+        unit = {"usd": "USD", "credit": L["credits"]}[cap.get("unit", "credit")]
+        limit = "∞" if cap["limit"] == "unlimited" else cap["limit"]
+        extra = f'{unit} {cap["used"]}'
+        budget = f' / {limit}'
+    return Benefits(count, expiries, extra, balance, budget)
+
+
 def codex_card(service):
-    return make_card(service, lambda: parse_codex(codex_rate_limits(CODEX_LOGINS[service])))
+    def read():
+        r, tokens = codex_rate_limits(CODEX_LOGINS[service])
+        allowed = r.get("ordinaryUsageAllowed")
+        assert allowed is None or type(allowed) is bool
+        return *parse_codex(r), {"benefits": codex_benefits(r), "tokens": tokens, "allowed": allowed}
+    return make_card(service, read)
 
 
 # ------------------------------------------------------------------ Antigravity (official agy CLI)
@@ -585,7 +729,7 @@ def parse_antigravity(d):
             rem = b.get("remaining_fraction")
             used = None if rem is None else 100 * (1 - num(rem))
             windows.append(Window(f"{g['name']} {win_kind}", used, opt_iso(b.get("reset_time")),
-                                  duration_s=AGY_WINDOW_S.get(win_kind), burst=(win_kind == "5h")))
+                                  duration_s=AGY_WINDOW_S.get(win_kind), burst=(win_kind == "5h"), group=g["name"]))
     return windows, now()
 
 
@@ -629,8 +773,19 @@ def parse_copilot(d):
     return windows, max(timestamps, default=now())
 
 
+def copilot_benefits(d):
+    premium = d["quota_snapshots"].get("premium_interactions", {})
+    used = premium.get("overage_count")
+    if used is None or (num(used) == 0 and not premium.get("overage_permitted")):
+        return Benefits()
+    return Benefits(extra=f'{L["units"]} {used}')
+
+
 def copilot_card():
-    return make_card("GitHub Copilot", lambda: parse_copilot(copilot_usage()))
+    def read():
+        d = copilot_usage()
+        return *parse_copilot(d), {"benefits": copilot_benefits(d)}
+    return make_card("GitHub Copilot", read)
 
 
 # ------------------------------------------------------------------ Claude Duet (manual)
@@ -707,7 +862,7 @@ def ideal_pct(w, at):
     return clamp(100.0 * diff_s(at, start) / w.duration_s)
 
 
-def required_pace(w, at):
+def required_pace(w, at, expiries=()):
     """Return the pace multiplier to finish remaining quota before reset, or None."""
     if w.used_pct is None or w.resets_at is None or w.duration_s is None:
         return None
@@ -716,37 +871,314 @@ def required_pace(w, at):
     seconds_left = diff_s(w.resets_at, at)
     if left <= 0 or seconds_left <= 0:
         return None
-    return left * w.duration_s / (100 * seconds_left)
+    # A banked Codex reset can replace the scheduled date. Finish the current allowance
+    # by the first expiry, then one more per subsequent expiry inside the current window.
+    deadlines = [(left, seconds_left)]
+    deadlines.extend((left + 100 * i, diff_s(expiry, at))
+                     for i, expiry in enumerate(expiries) if expiry < w.resets_at)
+    return max(amount * w.duration_s / (100 * seconds) for amount, seconds in deadlines)
 
 
-def validate_sizes(sizes, *, edits=False):
-    assert isinstance(sizes, dict) and sizes.keys() <= SIZE_KEYS
-    for value in sizes.values():
-        assert (edits and value is None) or num(value) >= 0
-    return sizes
+def live_benefits(card, at):
+    """A redraw can reuse an older snapshot after one of its banked resets has expired."""
+    b = getattr(card, "benefits", Benefits())
+    live = tuple(t for t in b.expiries if t > at)
+    expired = len(b.expiries) - len(live)
+    return dataclasses.replace(b, resets=b.resets - expired, expiries=live) if expired else b
 
 
-def read_sizes():
-    path = assumptions_path()
-    return validate_sizes(read_json(path)) if os.path.exists(path) else {}
+def benefits_html(card, at):
+    """Two views of the same account facts, short in the header and complete under the chart."""
+    b = live_benefits(card, at)
+    e = html.escape
+    badges, details = [], []
+
+    def badge(kind, text, tip):
+        badges.append(f'<span class="benefits-badge {kind}" data-tip="{e(tip)}" tabindex="0" '
+                      f'aria-label="{e(tip)}">{e(text)}</span>')
+
+    if b.resets is not None:
+        count = L["resets"].format(count=b.resets)
+        if b.resets:
+            badge("reset-credit", f"↺ {b.resets}", "\n".join([count, *map(local, b.expiries)]))
+        dates = "".join(f'<span class="expiry" data-date="{e(local(t))}">{e(L["expires"])} '
+                        f'<time data-resets-at="{int(t.timestamp() * 1000)}"></time> ({e(local(t))})</span>'
+                        for t in b.expiries)
+        details.append(f'<span class="reset-credit" data-count="{b.resets}"><span>{e(count)}</span>{dates}</span>')
+    if card.service in CLAUDE_LOGINS:
+        details.append('<a class="reset-credit" href="https://claude.ai/settings/usage" target="_blank" '
+                       f'rel="noopener noreferrer">{e(L["claude_resets"])}</a>')
+    if b.extra:
+        spend = L["extra"].format(amount=b.extra + b.budget)
+        badge("extra-usage", b.extra, spend)
+        details.append(f'<span class="extra-usage">{e(spend)}</span>')
+    if b.balance:
+        balance = L["balance"].format(amount=b.balance)
+        badge("extra-usage", f"◈ {b.balance}", balance)
+        details.append(f'<span class="extra-usage">{e(balance)}</span>')
+    return "".join(badges), f'<span class="benefits-details">{"".join(details)}</span>' if details else ""
 
 
-def priority_rows(cards, at=None, sizes=None):
+def burst_for(card, w):
+    """The short limit shared by this login's rows in the same model group."""
+    return next((b for b in card.windows if b.burst and getattr(b, "group", "") == getattr(w, "group", "")), None)
+
+
+def waiting(card, b, at):
+    # Codex can still explicitly allow use when its rounded short percentage reaches 100.
+    allowed = getattr(card, "allowed", None)
+    if b is not None and exhausted(b) and b.resets_at is not None and card.as_of < b.resets_at:
+        return allowed is not True and at < b.resets_at
+    return allowed is False
+
+
+def burst_html(card, w, at):
+    b = burst_for(card, w)
+    if w.burst or b is None or b.used_pct is None:
+        return "", ""
+    pct = format_pct(b.used_pct, card.service)
+    hours = b.duration_s / 3600
+    text = f"{hours:g} h · {pct}"
+    countdown = ""
+    tip = text
+    if b.resets_at is not None:
+        tip += " · " + local(b.resets_at)
+        countdown = f'<time data-resets-at="{int(b.resets_at.timestamp() * 1000)}"></time>'
+    wait = countdown if exhausted(b) and waiting(card, b, at) else ""
+    return (f'<span class="burst" data-tip="{html.escape(tip)}" style="--used:{clamp(b.used_pct)}%">'
+            f'<i aria-hidden="true"></i>{wait}</span>',
+            f'<span class="burst-detail">{text} {countdown}</span>')
+
+
+def priority_rows(cards, at=None):
     at = now() if at is None else at
-    sizes = {} if sizes is None else sizes
     ranked, unranked = [], []
     for c in cards:
-        for w in c.windows:
-            if w.burst:
-                continue
-            if w.used_pct is None or w.resets_at is None or w.duration_s is None:
+        for w in visible_windows(c):
+            if w.burst or w.used_pct is None or w.resets_at is None or w.duration_s is None:
                 unranked.append((c, w))
             else:
-                row = PriorityRow(c, w, required_pace(w, at))
-                row.size = sizes.get(row.key)
+                row = PriorityRow(c, w, required_pace(w, at, live_benefits(c, at).expiries))
                 ranked.append(row)
-    ranked.sort(key=lambda r: (r.pace is None, -r.priority, r.window.resets_at.astimezone(dt.timezone.utc)))
+    ranked.sort(key=lambda r: (r.pace is None, waiting(r.card, burst_for(r.card, r.window), at),
+                               -(r.pace or 0), r.window.resets_at.astimezone(dt.timezone.utc)))
     return ranked, unranked
+
+
+# ------------------------------------------------------------------ graphs
+
+def history_key(card, w):
+    # Splitting a weekly pool changes the denominator of the bar still named seven_day.
+    split = w.name == "seven_day" and any(other.name == "Fable weekly" for other in card.windows)
+    return card.service, w.name, split
+
+
+def visible_windows(card):
+    """A short limit belongs beside its group's longer bar unless it is the only reading."""
+    groups = {getattr(w, "group", "") for w in card.windows if not w.burst}
+    return (w for w in card.windows if not w.burst or getattr(w, "group", "") not in groups)
+
+
+def record_history(directory, cards):
+    """A redraw repeats cached readings. Store each source timestamp once, even across restarts."""
+    history = {}
+    with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS readings (
+            service TEXT, quota TEXT, split INTEGER, deadline REAL, observed REAL, pct REAL,
+            PRIMARY KEY (service, quota, split, observed)) WITHOUT ROWID""")
+        for card in cards:
+            stamp = card.as_of.timestamp()
+            for w in visible_windows(card):
+                if w.used_pct is None:
+                    continue
+                key = history_key(card, w)
+                deadline = w.resets_at.timestamp() if w.resets_at else None
+                db.execute("INSERT OR REPLACE INTO readings VALUES (?,?,?,?,?,?)",
+                           (*key, deadline, stamp, w.used_pct))
+                history[key] = db.execute("""SELECT observed, pct FROM readings
+                    WHERE service=? AND quota=? AND split=? AND deadline IS ? AND observed<=?
+                    ORDER BY observed""", (*key, deadline, stamp)).fetchall()
+    return history
+
+
+def disclosure(card, w, label, history, extra):
+    """The disclosure follows its row through reordering and even an error or a quota reset."""
+    key = "/".join(urllib.parse.quote(k, safe="") for k in (card.service, label))
+    # TODO: Accessible name for this bar's usage history.
+    name = f"Historia usus · {html.escape(label)}"
+    plot = ""
+    if w.used_pct is not None:
+        samples = [(card.as_of.timestamp(), w.used_pct)] if history is None else history[history_key(card, w)]
+        plot = _plot(samples, w, name, lambda pct: format_pct(pct, card.service))
+    return (f'<details class="trend" data-trend="trend/{key}"><summary aria-label="{name}"></summary>'
+            f'{plot}{extra}</details>')
+
+
+def _plot(samples, w, name, percent):
+    """Plot the whole period. Without a known period only the observed range has meaning."""
+    first, last = samples[0][0], samples[-1][0]
+    target = legend = ""
+    # An estimated deadline can put the latest reading outside the stated period.
+    start = window_start(w)
+    if start is not None and start.timestamp() <= last <= w.resets_at.timestamp():
+        first, last = start.timestamp(), w.resets_at.timestamp()
+        samples = [(t, p) for t, p in samples if t >= first]
+        target = '<line class="target" x1="0" y1="100" x2="100" y2="{top}"/>'
+        # Evenly paced usage at the selected reading.
+        legend = '<span class="pace-key"><b></b></span>'
+    ceiling = max(100, max(p for _, p in samples))
+    top = 100 - 10000 / ceiling
+
+    def x(t):
+        return 100 * (t - first) / (last - first) if first < last else 50
+
+    points = " ".join(f"{x(t):.6f},{100 - 100 * max(0, p) / ceiling:.6f}" for t, p in samples)
+    values = html.escape(json.dumps([(int(t * 1000), percent(p)) for t, p in samples], separators=(",", ":")))
+    # Actual quota usage at the selected reading.
+    actual = '<span class="usage-key"><b></b></span>'
+    return (
+        f'<figure data-values="{values}" data-start="{int(first * 1000)}" data-end="{int(last * 1000)}">'
+        f'<div class="plot" role="slider" tabindex="0" aria-label="{name}" aria-valuemin="0" '
+        f'aria-valuemax="{len(samples) - 1}" style="--top:{top}%">'
+        '<svg aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none">'
+        f'{target.format(top=top)}<polyline points="{points}"/></svg><i></i></div>'
+        '<div class="dates"><span></span><span></span></div>'
+        f'<figcaption><span></span>{actual}{legend}</figcaption></figure>')
+
+
+GRAPH_CSS = """
+.trend { grid-column: 1; min-width: 0; font: 12px/1.4 var(--font); font-variant-numeric: tabular-nums; }
+.trend > summary {
+  position: absolute;
+  left: -24px;
+  top: 0;
+  width: 24px;
+  height: 44px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  list-style: none;
+  border-radius: 5px;
+}
+.trend > summary::-webkit-details-marker { display: none; }
+.trend > summary::before {
+  content: "";
+  border: 5px solid transparent;
+  border-left: 7px solid currentColor;
+  border-right: 0;
+}
+.trend > summary:hover { color: var(--text); background: var(--hover-bg); }
+.trend[open] > summary::before { transform: rotate(90deg); }
+.trend > summary:focus-visible, .trend .plot:focus-visible { outline: 2px solid var(--focus); }
+.trend figure { --red: #ff3045; margin: 20px 5px 8px 0; }
+.trend .plot {
+  position: relative;
+  margin-left: 36px;
+  height: clamp(90px, 20vw, 135px);
+  background: linear-gradient(var(--track-ring) 1px, transparent 1px),
+              linear-gradient(90deg, var(--track-ring) 1px, transparent 1px);
+  background-size: 25% 25%;
+  box-shadow: inset -1px -1px var(--track-ring);
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.plot::before, .plot::after { position: absolute; right: calc(100% + 5px); font-size: 10px; }
+.plot::before { content: "100%"; top: var(--top); transform: translateY(-50%); }
+.plot::after { content: "0%"; bottom: 0; transform: translateY(50%); }
+.plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.plot svg > * { fill: none; stroke-width: 2px; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.plot .target { stroke: var(--red); }
+.plot polyline { stroke: var(--accent); stroke-width: 2.75px; }
+.plot i {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 5px color-mix(in srgb, var(--accent) 20%, transparent);
+  transform: translate(-50%, -50%);
+}
+.trend .dates:not([hidden]) { display: flex; justify-content: space-between; margin: 9px 0 0 36px; font-size: 10px; }
+.trend figcaption { display: flex; flex-wrap: wrap; gap: 3px 12px; align-items: baseline; margin-top: 9px; }
+.trend figcaption > span:first-child { margin-right: auto; }
+.trend figcaption b { font-weight: 500; color: var(--text); }
+@media (max-width: 460px) {
+  .trend figcaption > span:first-child { flex-basis: 100%; }
+}
+.usage-key::before, .pace-key::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 100%;
+  background: var(--accent);
+  margin-right: 5px;
+}
+.pace-key::before { width: 12px; height: 2px; vertical-align: middle; border-radius: 0; background: var(--red); }
+@media (forced-colors: active) {
+  .plot .target { stroke: CanvasText; stroke-dasharray: 5 3; }
+  .plot polyline { stroke: LinkText; }
+  .plot i { background: LinkText; forced-color-adjust: none; }
+}
+"""
+
+
+GRAPH_JS = """
+  const graphClock = {timeZone: "America/Los_Angeles", month: "2-digit", day: "2-digit",
+                      hour: "2-digit", minute: "2-digit", hourCycle: "h23"};
+  const axisDate = new Intl.DateTimeFormat("en-US", graphClock);
+  const sampleDate = new Intl.DateTimeFormat("en-US", {...graphClock, timeZoneName: "short"});
+  document.querySelectorAll("details[data-trend]").forEach(d => {
+    const key = d.dataset.trend;
+    d.open = history.state?.[key] === true;
+    d.ontoggle = () => history.replaceState({...history.state, [key]: d.open}, "");
+  });
+  document.querySelectorAll(".trend figure").forEach(fig => {
+    const start = Number(fig.dataset.start), end = Number(fig.dataset.end);
+    const dates = fig.querySelector(".dates");
+    dates.hidden = start === end;
+    dates.firstChild.textContent = axisDate.format(start);
+    dates.lastChild.textContent = axisDate.format(end);
+    const values = JSON.parse(fig.dataset.values);
+    const plot = fig.querySelector(".plot");
+    const points = plot.querySelector("polyline").points;
+    const dot = plot.querySelector("i");
+    const caption = fig.querySelector("figcaption");
+    const target = caption.querySelector(".pace-key b");
+    const last = values.length - 1;
+    let selected;
+    function select(index) {
+      selected = Math.max(0, Math.min(index, last));
+      const {x, y} = points.getItem(selected);
+      dot.style.left = x + "%";
+      dot.style.top = y + "%";
+      const [time, usage] = values[selected];
+      caption.firstChild.textContent = sampleDate.format(time);
+      caption.querySelector(".usage-key b").textContent = usage;
+      if (target) target.textContent = x.toFixed(1) + "%";
+      plot.setAttribute("aria-valuenow", selected);
+      plot.setAttribute("aria-valuetext", Array.from(caption.children, c => c.textContent).join(", "));
+    }
+    select(last);
+    plot.onpointerdown = plot.onpointermove = event => {
+      const rect = plot.getBoundingClientRect();
+      const time = start + (end - start) * (event.clientX - rect.left) / rect.width;
+      let i = 0;
+      while (i < last && (values[i][0] + values[i + 1][0]) / 2 < time) i++;
+      select(i);
+    };
+    plot.onpointerleave = event => { if (event.pointerType === "mouse") select(last); };
+    plot.onblur = () => select(last);
+    plot.onkeydown = event => {
+      const next = {ArrowLeft: selected - 1, ArrowRight: selected + 1, ArrowDown: selected - 1,
+                    ArrowUp: selected + 1, Home: 0, End: last}[event.key];
+      if (next != null) {
+        event.preventDefault();
+        select(next);
+      }
+    };
+  });
+"""
 
 
 # ------------------------------------------------------------------ output
@@ -754,6 +1186,9 @@ def priority_rows(cards, at=None, sizes=None):
 def bar_meta(card, win_name):
     key = card.service, win_name
     label, color = BAR_META.get(key, (win_name, "--text-muted"))
+    if card.service in CODEX_LOGINS and key not in BAR_META:
+        account, color = BAR_META[card.service, "168h"]
+        label = f"{account} · {win_name}"
     if card.service in CLAUDE_LOGINS and win_name == "seven_day" and fable_window(card) is None:
         label = CLAUDE_LOGINS[card.service].pool
     return label, color
@@ -763,16 +1198,75 @@ def error_bars(service):
     return [meta for (svc, _), meta in BAR_META.items() if svc == service] or [(service, "--text-muted")]
 
 
-def html_page(cards, at=None, fetched=None, sizes=None):
+def login_command(service):
+    """Only fixed commands and local paths. Provider error messages never become shell input."""
+    if service in CLAUDE_LOGINS:
+        folder = shlex.quote(home(CLAUDE_LOGINS[service].config_dir))
+        exe = find_claude()
+        return f"CLAUDE_CONFIG_DIR={folder} {shlex.quote(exe)} auth login" if exe else ""
+    if service in CODEX_LOGINS:
+        folder = shlex.quote(home(CODEX_LOGINS[service].home))
+        return f"CODEX_HOME={folder} codex login"
+    if service == "Antigravity":
+        exe = shutil.which("agy", path=os.pathsep.join([os.environ.get("PATH", ""), home(".gemini", "bin")]))
+        return f"{shlex.quote(exe)} login" if exe else ""
+    return {"GitHub Copilot": "gh auth login"}.get(service, "")
+
+
+def login_html(card):
+    until = getattr(card, "login_until", None)
+    if not card.error and until is None:
+        return ""
+    parts = []
+    if card.error:
+        parts.append('<div class="diagnostic" role="status"></div>')
+    if until:
+        parts.append(html.escape(L["login_until"].format(date=local(until))))
+    command = login_command(card.service)
+    if command:
+        parts.append(f'<button type="button" class="copy-login">{html.escape(L["copy_login"])}</button>'
+                     f'<code class="login-command"{"" if card.error else " hidden"}>{html.escape(command)}</code>')
+    return f'<div class="login">{"".join(parts)}</div>'
+
+
+def token_table(cards, at):
+    """Compare reported activity over the same calendar dates, independent of the rolling quotas."""
+    e = html.escape
+    end = at.astimezone(dt.timezone.utc).date()
+    start = end - dt.timedelta(days=7)
+    dates = f"{start} – {end - dt.timedelta(days=1)}"
+
+    def count(n):
+        return "—" if n is None else f"{n:,}"
+
+    rows = []
+    for c in cards:
+        if c.service not in CODEX_LOGINS:
+            continue
+        t = getattr(c, "tokens", None) or TokenUsage()
+        days = [n for day, n in (t.daily or {}).items() if start <= day < end]
+        label, _ = bar_meta(c, "168h")
+        recent = f'{count(sum(days))}<small>{len(days)}/7</small>' if days else count(None)
+        rows.append(f'<tr><th scope="row">{e(label)}</th><td>{recent}</td>'
+                    f'<td>{count(t.lifetime)}</td></tr>')
+        if t.error:
+            rows.append(f'<tr><td colspan="3" class="diagnostic">{e(t.error)}</td></tr>')
+    return (f'<table><thead><tr><th>{e(L["account"])}</th><th>{e(L["recent"])}</th>'
+            f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
+            f'<p>{dates} UTC · {e(L["token_help"])}</p>')
+
+
+def html_page(cards, at=None, fetched=None, history=None):
     e = html.escape
     at = now() if at is None else at
     # When each service was last read, keyed by service.
     fetched = {c.service: at for c in cards} if fetched is None else fetched
     assert fetched.keys() == {c.service for c in cards}, "one fetch time per service"
-    ranked, unranked = priority_rows(map(dashboard_card, cards), at, sizes)
+    ranked, unranked = priority_rows(map(dashboard_card, cards), at)
 
-    def refresh_button(path, age=""):
-        return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}">'
+    def refresh_button(path, age, label):
+        return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}" '
+                f'aria-label="{e(L["refresh"].format(label=label))}">'
                 '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" '
                 'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
                 '<path d="M19.08 15.15A7.75 7.75 0 1 1 18.57 7.89"/>'
@@ -790,6 +1284,8 @@ def html_page(cards, at=None, fetched=None, sizes=None):
         is_error = used_pct is None
         cls = "row is-error" if is_error else ("row is-exhausted" if exhausted(w) else "row")
         err_attr = f' data-error="{e(card.error)}"' if card.error else ""
+        if waiting(card, burst_for(card, w), at):
+            cls += " waiting"
         reset_el = ("" if is_error or w.resets_at is None else
                     f'<span class="reset" title="{e(local(w.resets_at))}">'
                     f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time> till reset</span>')
@@ -814,34 +1310,29 @@ def html_page(cards, at=None, fetched=None, sizes=None):
         )
         age = (f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" '
                f'data-fetched-at="{int(fetched[card.service].timestamp() * 1000)}"></time>')
+        burst, extra = burst_html(card, w, at)
+        badges, benefits = benefits_html(card, at)
+        trend = disclosure(card, w, label, history, extra + benefits + login_html(card))
         return (
             f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
             f'<div class="row-head">'
-            f'<span class="name" title="{hint}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>'
+            f'<div class="identity"><span class="name" title="{hint}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>{burst}{badges}</div>'
             f'{reset_el}</div>'
             f'<div class="row-meter"><div class="{clip_cls}" style="--lost:{used_2dp(w.lost_pct)}%">'
             f'{fill_el}</div>{now_el}{limit_el}'
             f'{pct_el}</div>'
-            f'<div class="status">{refresh_button(refresh_path(card.service), age)}</div></div>'
+            f'<div class="status">{refresh_button(refresh_path(card.service), age, label)}</div>{trend}</div>'
         )
 
-    rows_html, fields = [], []
+    rows_html = []
     for r in ranked:
         label, color_var = bar_meta(r.card, r.window.name)
         rows_html.append(render_row(r.card, label, color_var, r.window))
-        if r.key in SIZE_KEYS:
-            value = "" if r.size is None else str(r.size)
-            fields.append(
-                f'<label style="--accent: var({color_var})"><span class="dot"></span>{e(label)}'
-                f'<span class="period">{r.window.duration_s / 86400:g}d</span>'
-                f'<input name="{e(r.key)}" type="number" min="0" step="any" '
-                f'placeholder="{r.weeks:.3g}" value="{e(value)}"></label>'
-            )
     for c, w in unranked:
         label, color_var = bar_meta(c, w.name)
         rows_html.append(render_row(c, label, color_var, w))
     for c in cards:
-        if c.error:
+        if not c.windows:
             for label, color_var in error_bars(c.service):
                 rows_html.append(render_row(c, label, color_var, Window(label, None, None)))
 
@@ -933,6 +1424,8 @@ html, body {{
   gap: 20px;
 }}
 .row {{
+  position: relative;
+  margin-left: 24px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--refresh-width);
   column-gap: 6px;
@@ -953,6 +1446,85 @@ html, body {{
   line-height: 1.3;
   letter-spacing: -0.01em;
   color: var(--text);
+}}
+.identity, .burst {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}}
+.burst, .benefits-badge {{
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}}
+.benefits-badge:not([hidden]) {{
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 6px;
+  background: var(--hover-bg);
+  border-radius: 5px;
+}}
+.benefits-badge.reset-credit {{
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+}}
+.benefits-details {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin-top: 8px;
+}}
+.expiry {{ display: block; color: var(--text-muted); }}
+.benefits-details a {{ color: inherit; text-underline-offset: 3px; }}
+.burst i {{
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: conic-gradient(currentColor var(--used), var(--track) 0);
+  mask: radial-gradient(closest-side, transparent 58%, black 65%);
+}}
+.burst time {{ display: none; }}
+.waiting .burst time {{ display: inline; }}
+.waiting .burst {{ color: var(--stale); }}
+.waiting .row-meter {{ filter: grayscale(1); }}
+.waiting .pct:not(.inside) {{ color: var(--text); }}
+.burst-detail {{ display: block; margin-top: 9px; }}
+.burst-detail time {{ margin-left: 6px; }}
+.login {{ display: grid; justify-items: start; gap: 6px; margin-top: 10px; overflow-wrap: anywhere; }}
+.diagnostic {{ color: var(--err); white-space: pre-wrap; }}
+.login-command {{ padding: 8px; max-width: 100%; background: var(--track); border-radius: 6px; user-select: all; }}
+.copy-login {{
+  background: transparent;
+  color: var(--focus);
+  font: inherit;
+  border: 0;
+  padding: 4px 0;
+  cursor: pointer;
+}}
+[data-tip] {{
+  cursor: help;
+  border-radius: 4px;
+  touch-action: manipulation;
+}}
+[data-tip]:focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
+.burst {{ min-width: 24px; justify-content: center; padding-block: 5px; margin-block: -5px; }}
+[role=tooltip] {{
+  position: fixed;
+  z-index: 10;
+  width: max-content;
+  max-width: min(300px, 100vw - 20px);
+  padding: 9px 12px;
+  border-radius: 8px;
+  font: 12px/1.55 var(--font);
+  background: var(--text);
+  color: var(--bg);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  box-shadow: 0 3px 14px #0002;
+  pointer-events: none;
 }}
 .dot {{
   align-self: center;
@@ -1139,44 +1711,25 @@ span.pct {{ pointer-events: none; }}
   gap: 3px;
 }}
 footer {{ margin-top: 24px; }}
-footer .status {{ float: right; }}
 details {{ color: var(--text-muted); font-size: 13px; }}
 summary {{ width: fit-content; line-height: 26px; cursor: pointer; }}
-details:has(button:enabled) summary::after {{
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-left: 6px;
-  border-radius: 50%;
-  background: var(--stale);
+footer {{ margin-left: 24px; margin-right: calc(var(--refresh-width) + 6px); }}
+footer table {{
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+  text-align: right;
 }}
-form {{ clear: both; margin-top: 10px; border-top: 1px solid var(--track-ring); }}
-form p {{ line-height: 1.5; margin: 12px 0; }}
-form label {{
-  display: grid;
-  grid-template-columns: 7px 1fr auto 7em;
-  align-items: center;
-  gap: 9px;
-  padding: 4px 0;
-  color: var(--text);
+footer th, footer td {{ padding: 8px 0; border-bottom: 1px solid var(--track-ring); font-weight: 400; }}
+footer th:first-child, footer .diagnostic {{ text-align: left; }}
+footer tbody {{ color: var(--text); }}
+footer small {{ margin-left: 6px; font-size: 10px; color: var(--text-muted); }}
+footer p {{ margin: 9px 0; font-size: 11px; line-height: 1.55; }}
+@media (max-width: 520px) {{
+  footer {{ margin-inline: 0; }}
+  footer table {{ font-size: 11px; }}
 }}
-.period {{ color: var(--text-muted); font-variant-numeric: tabular-nums; }}
-form input, form button {{
-  min-width: 0;
-  border: 1px solid var(--track-ring);
-  border-radius: 5px;
-  background: var(--track);
-  color: var(--text);
-  font: inherit;
-  padding: 6px 8px;
-}}
-form input {{ text-align: right; font-variant-numeric: tabular-nums; }}
-form input::placeholder {{ color: var(--text-muted); }}
-form button {{ display: block; margin: 10px 0 0 auto; width: 7em; cursor: pointer; }}
-form button:not(:disabled) {{ background: var(--text); color: var(--bg); }}
-form button:disabled {{ color: var(--text-muted); cursor: default; }}
-form.is-refresh-error button {{ outline: 2px solid var(--err); }}
 .row .status {{
   grid-column: 2;
   grid-row: 1 / 3;
@@ -1195,7 +1748,11 @@ form.is-refresh-error button {{ outline: 2px solid var(--err); }}
 .status:is(:hover, :focus-within) .age {{ opacity: 1; }}
 .age.is-stale {{ color: var(--stale); opacity: 1; }}
 @media (max-width: 520px) {{
-  .row-head {{ flex-direction: column; gap: 2px; }}
+  .wrap {{ padding-block: 32px; }}
+  .row-head {{ flex-direction: column; gap: 2px; align-items: flex-start; }}
+  .identity {{ margin-left: 16px; }}
+  .name {{ margin-left: -16px; }}
+  .row {{ margin-left: 16px; }}
   .reset {{ margin-left: 16px; font-size: 11px; }}
 }}
 .refresh-btn {{
@@ -1268,15 +1825,86 @@ form.is-refresh-error button {{ outline: 2px solid var(--err); }}
   .duet-input:disabled, .refresh-btn:disabled {{ opacity: 1; }}
   .duet-input.is-duet-error, .status.is-refresh-error .refresh-btn {{ border-style: dashed; }}
 }}
+{GRAPH_CSS}
+@media (max-width: 520px) {{
+  .trend {{ grid-column: 1 / -1; }}
+}}
 </style></head><body><main class="wrap" data-fetched-at="{fetched_ms}"><div class="rows">{"".join(rows_html)}</div>
-<footer><div class="status">{refresh_button("/refresh")}</div>
-<details><summary>{e(L["assumptions"])}</summary>
-<form id="assumptions" autocomplete="off"><p>{e(L["size_help"])}</p>
-{"".join(fields)}
-<button type="submit" disabled>{e(L["save"])}</button></form>
+<footer>
+<details data-trend="tokens"><summary>{e(L["tokens"])}</summary>
+{token_table(cards, at)}
 </details></footer></main>
+<div role="tooltip" id="tip" hidden></div>
 <script>
 (() => {{
+{GRAPH_JS}
+  document.querySelectorAll(".login .diagnostic").forEach(el => {{
+    el.textContent = el.closest(".row").dataset.error;
+  }});
+  document.querySelectorAll(".copy-login").forEach(btn => {{
+    btn.onclick = async () => {{
+      const code = btn.nextElementSibling;
+      code.hidden = false;
+      try {{
+        await navigator.clipboard.writeText(code.textContent);
+        btn.textContent = "{L['copied']}";
+      }} catch {{
+        btn.textContent = "{L['copy_failed']}";
+      }}
+    }};
+  }});
+  const tip = document.getElementById("tip");
+  let pinned = null, described = null;
+  function dismiss() {{
+    described?.removeAttribute("aria-describedby");
+    described = null;
+    pinned = null;
+    tip.hidden = true;
+  }}
+  function describe(el) {{
+    described?.removeAttribute("aria-describedby");
+    described = el;
+    tip.textContent = el.dataset.tip;
+    el.setAttribute("aria-describedby", tip.id);
+    tip.hidden = false;
+    const box = el.getBoundingClientRect();
+    const x = (box.left + box.right - tip.offsetWidth) / 2;
+    const above = box.top - tip.offsetHeight - 8;
+    tip.style.left = Math.max(10, Math.min(x, innerWidth - 10 - tip.offsetWidth)) + "px";
+    tip.style.top = Math.max(6, Math.min(above >= 6 ? above : box.bottom + 8,
+                                        innerHeight - tip.offsetHeight - 6)) + "px";
+  }}
+  // Keep the original title as the description when scripts are disabled.
+  document.querySelectorAll("[title], [data-tip]").forEach(el => {{
+    const text = el.dataset.tip || el.title;
+    el.removeAttribute("title");
+    if (!text) return;
+    el.dataset.tip = text;
+    el.tabIndex = 0;
+    el.setAttribute("role", "button");
+    if (!el.textContent.trim()) el.setAttribute("aria-label", text);
+    el.onfocus = () => describe(el);
+    el.onblur = dismiss;
+    el.onpointerenter = event => {{
+      if (event.pointerType === "mouse" && !pinned) describe(el);
+    }};
+    el.onpointerleave = () => {{ if (!pinned) dismiss(); }};
+    el.onkeydown = event => {{
+      if (event.key === "Enter" || event.key === " ") {{
+        event.preventDefault();
+        el.click();
+      }}
+    }};
+  }});
+  document.addEventListener("click", event => {{
+    const el = event.target.closest("[data-tip]");
+    if (!el || el === pinned) return dismiss();
+    pinned = el;
+    describe(el);
+  }});
+  document.addEventListener("keydown", event => {{ if (event.key === "Escape") dismiss(); }});
+  window.addEventListener("scroll", dismiss);
+  window.addEventListener("resize", dismiss);
   const THIN = "\\u2009";
   const STALE_S = {STALE_S};
   const POLL_MS = {POLL_S * 1000};
@@ -1297,6 +1925,23 @@ form.is-refresh-error button {{ outline: 2px solid var(--err); }}
     const now = Date.now();
     document.querySelectorAll("[data-resets-at]").forEach(el => {{
       el.textContent = fmtHms((Number(el.dataset.resetsAt) - now) / 1000);
+    }});
+    document.querySelectorAll(".expiry time").forEach(el => {{
+      if (now < Number(el.dataset.resetsAt)) return;
+      const inventory = el.closest(".reset-credit");
+      const badge = inventory.closest(".row").querySelector(".benefits-badge.reset-credit");
+      el.parentElement.remove();
+      const n = --inventory.dataset.count;
+      const label = "{L["resets"]}".replace("{{count}}", n);
+      inventory.firstElementChild.textContent = label;
+      badge.hidden = n === 0;
+      badge.textContent = "↺ " + n;
+      const dates = [...inventory.querySelectorAll(".expiry")].map(e => e.dataset.date);
+      badge.dataset.tip = badge.ariaLabel = [label, ...dates].join("\\n");
+      if (described === badge) dismiss();
+    }});
+    document.querySelectorAll(".burst time").forEach(el => {{
+      el.closest(".row").classList.toggle("waiting", now < Number(el.dataset.resetsAt));
     }});
     document.querySelectorAll(".ghost").forEach(el => {{
       const left = (Number(el.dataset.resetMs) - now) / Number(el.dataset.durationMs);
@@ -1327,61 +1972,61 @@ form.is-refresh-error button {{ outline: 2px solid var(--err); }}
     if (now >= nextPoll && idle()) {{
       // Scheduling the next poll now makes a failed poll wait a full interval too.
       nextPoll = now + POLL_MS;
-      refresh(pollButton, "/poll");
+      post("/poll");
     }}
   }}
-  const pollButton = document.querySelector("footer .refresh-btn");
-  const canRefresh = btn => !btn.disabled && !document.querySelector(".duet-input");
+  const online = location.protocol !== "file:";
+  const buttons = [...document.querySelectorAll("[data-refresh]")];
+  const duetBtn = document.querySelector(".duet-btn");
+  let pending = 0, updated = false;
   // Check for saved code separately from the five-minute usage poll.
-  const idle = () => !document.hidden && canRefresh(pollButton);
+  const ready = () => !pending && !document.querySelector(".duet-input");
+  const idle = () => online && !document.hidden && ready();
   setInterval(async () => {{
     if (!idle()) return;
     const response = await fetch("/revision");
     if (response.ok && await response.text() !== "{REVISION}" && idle()) location.reload();
   }}, 2000);
-  const form = document.getElementById("assumptions");
-  const sizes = Array.from(form.querySelectorAll("input"));
-  const save = form.querySelector("button");
-  const changed = input => !input.validity.valid || input.value !== input.defaultValue;
-  function disableButtons(disabled) {{
-    const dirty = sizes.some(changed);
-    document.querySelectorAll("button").forEach(button => button.disabled = disabled || dirty);
-    sizes.forEach(input => input.disabled = disabled);
-    save.disabled = disabled || !dirty;
+  // A navigation would cancel outstanding requests and discard any unfinished Duet edit.
+  function reloadWhenReady() {{
+    if (!updated || !ready()) return;
+    const failed = buttons.filter(b => b.parentElement.classList.contains("is-refresh-error"));
+    history.replaceState({{...history.state, failed: failed.map(b => b.dataset.refresh)}}, "");
+    location.reload();
   }}
-  disableButtons(location.protocol === "file:");
-  form.addEventListener("input", () => disableButtons(false));
-  form.addEventListener("submit", event => {{
-    event.preventDefault();
-    const edits = sizes.filter(changed).map(input => [input.name, input.value === "" ? null : input.valueAsNumber]);
-    refresh(save, "/assumptions", JSON.stringify(Object.fromEntries(edits)));
-  }});
-  async function refresh(btn, path, body = null) {{
-    if (!canRefresh(btn)) return;
-    const status = btn.closest(".status, form");
-    disableButtons(true);
-    btn.classList.add("is-loading");
-    status.classList.remove("is-refresh-error");
-    try {{
-      const res = await fetch(path, {{ method: "POST", headers: {{ "X-Refresh": "1" }}, body }});
-      if (!res.ok) throw new Error(String(res.status));
-      location.reload();
-    }} catch {{
-      disableButtons(false);
-      btn.classList.remove("is-loading");
-      void status.offsetWidth;
-      status.classList.add("is-refresh-error");
+  async function post(path, body) {{
+    ++pending;
+    const peers = buttons.filter(btn => btn.dataset.refresh === path);
+    for (const btn of peers) {{
+      btn.disabled = true;
+      btn.classList.add("is-loading");
+      btn.parentElement.classList.remove("is-refresh-error");
     }}
+    const ok = await fetch(path, {{method: "POST", headers: {{"X-Refresh": "1"}}, body}})
+      .then(response => response.ok, () => false);
+    for (const btn of peers) {{
+      btn.disabled = false;
+      btn.classList.remove("is-loading");
+    }}
+    for (const btn of path === "/poll" ? buttons : peers) {{
+      btn.parentElement.classList.toggle("is-refresh-error", !ok);
+    }}
+    --pending;
+    updated ||= ok;
+    reloadWhenReady();
+    return ok;
   }}
-  document.querySelectorAll("[data-refresh]").forEach(btn => {{
-    btn.addEventListener("click", () => refresh(btn, btn.dataset.refresh));
-  }});
+  for (const btn of buttons) {{
+    btn.disabled = !online;
+    btn.parentElement.classList.toggle("is-refresh-error", !!history.state?.failed?.includes(btn.dataset.refresh));
+    btn.onclick = () => post(btn.dataset.refresh);
+  }}
   tick();
   window.addEventListener("resize", tick);
   setInterval(tick, 1000);
   document.addEventListener("visibilitychange", () => {{ if (!document.hidden) tick(); }});
-  const duetBtn = document.querySelector(".duet-btn");
   if (duetBtn) {{
+    duetBtn.disabled = !online;
     duetBtn.addEventListener("click", () => {{
       if (duetBtn.disabled || duetBtn.parentElement.querySelector(".duet-input")) return;
       const input = document.createElement("input");
@@ -1398,6 +2043,7 @@ form.is-refresh-error button {{ outline: 2px solid var(--err); }}
         if (busy) return;
         input.remove();
         duetBtn.style.visibility = "";
+        reloadWhenReady();
       }}
       input.addEventListener("blur", close);
       input.addEventListener("keydown", async ev => {{
@@ -1406,24 +2052,14 @@ form.is-refresh-error button {{ outline: 2px solid var(--err); }}
         ev.preventDefault();
         busy = true;
         input.disabled = true;
-        disableButtons(true);
         input.classList.remove("is-duet-error");
-        try {{
-          const res = await fetch("/duet", {{
-            method: "POST",
-            headers: {{ "X-Refresh": "1", "Content-Type": "text/plain" }},
-            body: input.value,
-          }});
-          if (!res.ok) throw new Error(String(res.status));
-          location.reload();
-        }} catch {{
-          busy = false;
-          input.disabled = false;
-          disableButtons(false);
-          void input.offsetWidth;
-          input.classList.add("is-duet-error");
-          input.focus();
-        }}
+        const ok = await post("/duet", input.value);
+        busy = false;
+        if (ok) return close();
+        input.disabled = false;
+        void input.offsetWidth;
+        input.classList.add("is-duet-error");
+        input.focus();
       }});
     }});
   }}
@@ -1434,7 +2070,8 @@ form.is-refresh-error button {{ outline: 2px solid var(--err); }}
 def write_dashboard(cards=None, fetched=None):
     cards = all_cards() if cards is None else cards
     at = max([now(), *(c.as_of for c in cards)])
-    atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, sizes=read_sizes()))
+    history = record_history(data_dir(), map(dashboard_card, cards))
+    atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history))
     return cards, at
 
 
@@ -1459,12 +2096,14 @@ def request_handler(snapshot):
         "/favicon.svg": (os.path.join(folder, "favicon.svg"), "image/svg+xml"),
         "/preview.png": (os.path.join(folder, "preview.png"), "image/png"),
     }
-    # Each POST rereads the services named here, unless the oldest of their readings is younger than the
-    # max age beside them (-inf: any age). Then it redraws.
-    # Tabs that become visible together share the first tab's new snapshot.
-    plans = {refresh_path(s): ([s], -math.inf) for s in every} | {
-        "/refresh": (every, -math.inf), "/poll": (every, POLL_S),
-        "/duet": (every, -math.inf), "/assumptions": ([], -math.inf)}
+    plans = {refresh_path(s): [s] for s in every} | {"/poll": every, "/duet": every}
+    # Coalesce concurrent polls, but let row requests run during a poll.
+    sweep = vars(snapshot).setdefault("sweep", threading.Lock())
+    published = vars(snapshot).setdefault("published", {})
+    # A login's CLI can rotate credentials. Serialize only readers using that same login.
+    locks = vars(snapshot).setdefault("read_locks", {})
+    for service in every:
+        locks.setdefault(service, threading.Lock())
 
     class Handler(http.server.BaseHTTPRequestHandler):
         revision = str(REVISION).encode()
@@ -1516,27 +2155,22 @@ def request_handler(snapshot):
                 self.send_error(403)
                 return
             duet_pair = None
-            edits = None
-            if self.path in ("/duet", "/assumptions"):
+            if self.path == "/duet":
                 try:
                     cls = self.headers.get_all("Content-Length") or []
                     assert len(cls) == 1 and re.fullmatch(r"[0-9]+", cls[0].strip())
                     n = int(cls[0].strip())
-                    assert 0 < n <= (64 if self.path == "/duet" else 2048)
+                    assert 0 < n <= 64
                     raw = self.rfile.read(n)
                     assert len(raw) == n
-                    body = raw.decode("utf-8")
-                    if self.path == "/duet":
-                        duet_pair = parse_duet_input(body)
-                    else:
-                        edits = validate_sizes(json.loads(body), edits=True)
-                except (AssertionError, ValueError, OverflowError, RecursionError):
+                    duet_pair = parse_duet_input(raw.decode("utf-8"))
+                except (AssertionError, ValueError, OverflowError):
                     self.send_error(400)
                     return
             try:
-                with snapshot.lock:
+                with sweep if plans[self.path] is every else contextlib.nullcontext():
                     # A save can replace the handler while this connection waits for its request.
-                    snapshot.handler.update(self.path, duet_pair, edits)
+                    snapshot.handler.update(self.path, duet_pair)
             except Exception:
                 self.send_error(500)
                 return
@@ -1545,20 +2179,31 @@ def request_handler(snapshot):
             self.end_headers()
 
         @staticmethod
-        def update(path, duet_pair, edits):
+        def update(path, duet_pair):
             if duet_pair is not None:
                 set_duet(*duet_pair)
-            if edits is not None:
-                sizes = read_sizes() | edits
-                sizes = {k: v for k, v in sizes.items() if v is not None}
-                atomic_write(assumptions_path(), json.dumps(sizes, indent=2))
-            services, max_age = plans[path]
-            cards, fetched = dict(snapshot.cards), dict(snapshot.fetched)
-            if diff_s(now(), min((fetched.get(s, NEVER) for s in services), default=NEVER)) >= max_age:
-                for s in services:
+            services = plans[path]
+            # Tabs that become visible together share the first tab's new snapshot.
+            oldest = min((snapshot.fetched.get(s, NEVER) for s in services), default=NEVER)
+            if path == "/poll" and diff_s(now(), oldest) < POLL_S:
+                return
+            cards, fetched, order = {}, {}, {}
+            for s in services:
+                with locks[s]:
                     # Replace the raw card so paired bars come from the same snapshot.
                     cards[s], fetched[s] = read[s](), now()
+                    order[s] = time.monotonic_ns()
                     assert cards[s].service == s, f"the {s} reader returned {cards[s].service}"
+            with snapshot.lock:
+                # Another request may have already published a newer read while this poll was running.
+                for s in services:
+                    if published.get(s, -1) > order[s]:
+                        del cards[s], fetched[s], order[s]
+                snapshot.handler.publish(snapshot.cards | cards, snapshot.fetched | fetched)
+                published.update(order)
+
+        @staticmethod
+        def publish(cards, fetched):
             redraw(cards, fetched)
             # Only a page that was written replaces the readings in memory.
             snapshot.cards, snapshot.fetched = cards, fetched

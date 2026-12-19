@@ -2,3 +2,4 @@ dashboard.html
 duet.json
 assumptions.json
 __pycache__/
+history.sqlite*
