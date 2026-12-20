@@ -38,6 +38,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import quotidian  # noqa: E402
 import quotidiguts as ud  # noqa: E402
 
+# Keep the illustrated two-login setup independent of the machine running these quals.
+ud.configure_accounts(
+    claude={
+        "Claude plan": dict(config_dir=".claude-personal", org="org-personal", short="Claude"),
+        # See README about generalizing / not hardcoding these.
+        "Claude METU": dict(config_dir=".claude-metu", org="org-team", short="METU"),
+    },
+    codex={
+        "OpenAI Codex": dict(home=".codex-personal", account="acct-personal", short="Codex"),
+        # See README about generalizing / not hardcoding these.
+        "Codex METU": dict(home=".codex-metu", account="acct-team", short="METU Codex"),
+    })
+
 NON_FABLE = "Claude non-Fable"
 UTC = dt.timezone.utc
 # A fixed instant keeps the monthly countdown from incidentally containing "5h" (e.g. 15h).
@@ -288,6 +301,7 @@ with open(LOG, "a") as f:
     f.write(json.dumps(folder) + "\n")
 reply = REPLIES[os.path.relpath(folder, os.environ["HOME"])]
 usage = reply.pop("usage", {"result": {"summary": {"lifetimeTokens": None}, "dailyUsageBuckets": None}})
+profile = reply.pop("profile", None)
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("method") == "initialize":
@@ -295,6 +309,9 @@ for line in sys.stdin:
     if m.get("method") == "account/rateLimits/read":
         print(json.dumps({"method": "account/rateLimits/updated", "params": {}}), flush=True)
         print(json.dumps(dict(reply, id=m["id"])), flush=True)
+    if m.get("method") == "account/read":
+        assert m["params"] == {"refreshToken": False}
+        print(json.dumps({"id": m["id"], "result": profile}), flush=True)
     if m.get("method") == "account/usage/read":
         assert not m.get("params")
         print(json.dumps(dict(usage, id=m["id"])), flush=True)
@@ -2689,7 +2706,7 @@ document.body.append(result);
 
 
 def load_tests(loader, suite, pattern):
-    for module in ("graphs_quals", "benefits_quals", "tokens_quals", "dashboard_quals"):
+    for module in ("graphs_quals", "benefits_quals", "tokens_quals", "dashboard_quals", "sharing_quals"):
         suite.addTests(loader.loadTestsFromName(module))
     return suite
 

@@ -70,10 +70,7 @@ ie, i always want to max out my fable usage.
 
 ## Possible Next Tasks
 
-- [ALA] Feature request: Click on any countdown to set an alarm. It makes a little bell icon appear and when the countdown hits zero the page gets your attention with the name of the service the alarm was for. Zero words involved in the UI.
-- [TOO] More tooltips, eg, for the now-tick.
-- [EXT] On the graphs, extrapolate the current trend with a dotted line to see how when you'd hit 100% if you kept eating tokens at the current rate. Maybe buried in advanced settings is field for how much history (the last hour, by default?) to use for that extrapolation, or maybe there's a way to be smart/adaptive to get it to do what makes sense from eyeballing the graph?
-- [DRG] Allow dragging the entries to reorder them? Probably we only want this if we can also click a header to re-sort by urgency, by name, by countdown, etc.
+- [MIS] Show the previous week faintly on the graph
 - [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
 - [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
 - [WHO] What's a reasonable way to let other people use quotidian.dreev.es like if there's some public place each person's quotidian.py script can send their data and then alice can go to quotidian.dreev.es/alice or something to see it. We probably aren't worried about passwords or anything. Nothing too sensitive about one's token usage.

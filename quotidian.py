@@ -66,6 +66,13 @@ def make_handler(cards=(), fetched_at=None, *, app=guts):
             reload_source()
         snapshot.handler(request, address, server)
 
+    def readings():
+        with snapshot.sweep:
+            snapshot.handler.update("/poll", None)
+        with snapshot.lock:
+            return list(snapshot.cards.values())
+
+    dispatch.readings = readings
     return dispatch
 
 
@@ -82,6 +89,10 @@ def main(argv):
         print(f"{card.service} · {card.error}", file=sys.stderr)
     srv = make_server(cards=cards, fetched_at=at)
     try:
+        settings = os.path.join(guts.data_dir(), "publish.json")
+        if os.path.isfile(settings):
+            import sharing
+            sharing.start(srv.RequestHandlerClass, **guts.read_json(settings))
         print(url, flush=True)
         webbrowser.open(url)
         try:

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 import quotidiguts as q
+from quals import browser_dom
 
 
 START = dt.datetime(2026, 11, 1, 8, tzinfo=dt.UTC)
@@ -22,7 +23,6 @@ def piece(card, history=None, extra=""):
 
 
 def inspect(parts, expression):
-    from quals import browser_dom
     page = (f'<!doctype html><html><head><style>:root{{--font:system-ui}}{q.GRAPH_CSS}</style></head><body>'
             f'<main style="width:210px;margin-left:24px;--accent:#236cdf;--bg:white">{parts}</main>'
             f'<script>{q.GRAPH_JS}</script></body></html>')
@@ -363,3 +363,79 @@ class GraphQuals(unittest.TestCase):
         self.assertIn(f"−2h\u20090m\u20090s</time>{idle_tail}</span>", dom_rows["Antigravity Opus/GPT"])
         self.assertIn(q.L["idle_tip"], dom_rows["Antigravity Opus/GPT"])
         self.assertIn('class="now" style="left:100.0%"', dom_rows["Antigravity Opus/GPT"])
+
+
+class ProjectionQuals(unittest.TestCase):
+    def test_marker(self):
+        """Replicata: open a graph with two samples just minutes apart.
+        Expectata: the resting marker leaves the preceding stroke visible without a halo.
+        Resultata if red: the marker paints over the most recent change."""
+        card = reading(84, 60)
+        key = q.history_key(card, card.windows[0])
+        samples = [(card.as_of.timestamp()-300, 55), (card.as_of.timestamp(), 60)]
+        size, shadow = inspect(piece(card, {key: samples}), """
+          document.querySelector('summary').click();
+          const mark = document.querySelector('.plot i');
+          return [mark.offsetWidth, getComputedStyle(mark).boxShadow];
+        """)
+        self.assertLessEqual(size, 5)
+        self.assertEqual(shadow, "none")
+
+    def test_extrapolate(self):
+        """Replicata: click midway between samples, then to the right of the last one.
+        Expectata: interpolate on the polyline, extend to 100%, show when, then clear.
+        Resultata if red: snapping to either sample changes the answer or leaves a stale line."""
+        card = reading(84, 60)
+        samples = [((START + h * HOUR).timestamp(), p) for h, p in [(21, 10), (63, 30), (84, 60)]]
+        key = q.history_key(card, card.windows[0])
+        result = inspect(piece(card, {key: samples}), """
+          document.querySelector('summary').click();
+          const p = document.querySelector('.plot');
+          p.style.width = '160px';  // Click coordinates are integer pixels.
+          const b = p.getBoundingClientRect();
+          function click(fraction) {
+            p.dispatchEvent(new PointerEvent('click', {clientX:b.left + b.width * fraction}));
+            const line = p.querySelector('.projection');
+            return [line && ['x1','y1','x2','y2'].map(a=>Number(line.getAttribute(a))),
+                    line && getComputedStyle(line).strokeDasharray];
+          }
+          function hover(fraction) {
+            p.dispatchEvent(new PointerEvent('pointermove', {clientX:b.left + b.width * fraction, pointerType:"mouse"}));
+            return [p.querySelector('.usage-key').textContent, p.querySelector('.callout-time').textContent,
+                    parseFloat(p.querySelector('i').style.left),parseFloat(p.querySelector('i').style.top)];
+          }
+          return [click(.25), hover(.625), hover(.75), hover(.85), click(.8), hover(.625), click(.05)];
+        """)
+        self.assertIsNotNone(result[0][0])
+        for actual, expected in zip(result[0][0], [25, 80, 75, 0], strict=True):
+            self.assertAlmostEqual(actual, expected, places=3)
+        self.assertNotIn(result[0][1], [None, "none"])
+        self.assertEqual(float(result[1][0].rstrip("%")), 80)
+        self.assertEqual(result[1][2:], [62.5, 20])
+        self.assertIn("11/05", result[1][1])
+        self.assertIn("11/06", result[2][1])
+        self.assertEqual(float(result[2][0].rstrip("%")), 100)
+        self.assertEqual(result[2][2:], [75, 0])
+        for index in (3, 5):
+            self.assertEqual(result[index][0], "—")
+        for index in (4, 6):
+            self.assertIsNone(result[index][0])
+
+    def test_rate_and_reset(self):
+        """Replicata: choose a slow interval, then a flat interval via keyboard.
+        Expectata: line stops at reset. Flat usage never claims a finite time to 100%.
+        Resultata if red: the projection spills out of the plot or divides by zero."""
+        card = reading(84, 30)
+        samples = [((START + h * HOUR).timestamp(), p) for h, p in [(42, 20), (63, 30), (84, 30)]]
+        key = q.history_key(card, card.windows[0])
+        lines = inspect(piece(card, {key: samples}), """
+          document.querySelector('summary').click();
+          const p = document.querySelector('.plot');
+          function project(key) {
+            for (const k of [key, 'Enter']) p.dispatchEvent(new KeyboardEvent('keydown', {key:k}));
+            const l = p.querySelector('.projection');
+            return l && [Number(l.getAttribute('x2')), Number(l.getAttribute('y2'))];
+          }
+          return [project('ArrowLeft'), project('ArrowLeft')];
+        """)
+        self.assertEqual(lines, [[100, 70], [100, 50]])

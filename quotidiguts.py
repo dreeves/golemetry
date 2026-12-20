@@ -53,6 +53,17 @@ SOURCE = os.path.abspath(__file__)
 REVISION = os.stat(SOURCE).st_mtime_ns
 
 L = { # stringles
+    # Elapsed share of the window at the last reading.
+    "asof_tick": "As of last fetch",
+    # Elapsed share of the window right now.
+    "live_tick": "As of now",
+    # Move this row by dragging or using the up and down arrows.
+    "move": "Drag me ↑ ↓",
+    # Sort by urgency, name, short reset, or main reset.
+    "sort": ("Sort by urgency", 
+             "Sort by name", 
+             "Sort by 5-hour countdown", 
+             "Sort by week countdown"),
     # Accessible action for refreshing the source of this row.
     "refresh": "Refresh · {label}",
     "reset_suffix": "", # "till reset"
@@ -127,41 +138,29 @@ class ClaudeLogin:
     """One Claude Code login the dashboard reads."""
     config_dir: str  # The CLAUDE_CONFIG_DIR it was made with, relative to HOME.
     org: str  # UUID of the organization whose quota its bars show. Claude Code stores it beside the token.
-    pool: str  # Label of its weekly pool when no Fable limit splits the pool in two.
+    short: str | None = None  # Label of its weekly pool when no Fable limit splits the pool in two.
 
 
 # Each Claude Code login the dashboard reads, by service. Both are the dashboard's own, apart from the
 # login in Claude Code's default folder, ~/.claude, which `/` → Switch account replaces.
-CLAUDE_LOGINS = {
-    "Claude plan": ClaudeLogin(".claude-personal", "b97f0e93-1763-4e81-8cf4-64989d5c3510", "Claude"),
-    # See README about generalizing / not hardcoding these.
-    "Claude METU": ClaudeLogin(".claude-metu", "e93a0f06-c81a-4c16-a925-458115d363d5", "METU"),
-}
+CLAUDE_LOGINS: dict[str, ClaudeLogin]
+
 
 @dataclasses.dataclass(frozen=True)
 class CodexLogin:
     """One Codex login the dashboard reads."""
     home: str  # The CODEX_HOME it was made with, relative to HOME.
     account: str  # Id of the ChatGPT account whose quota its bar shows, as the rate-limits reply's accountId.
+    short: str | None = None
 
 
 # Each Codex login the dashboard reads, by service. Both are the dashboard's own, apart from the login in
 # Codex's default folder, ~/.codex, which signing in from the Codex CLI, its VS Code extension or the
 # ChatGPT app replaces.
-CODEX_LOGINS = {
-    "OpenAI Codex": CodexLogin(".codex-personal", "7b0d0bad-68cc-43bc-981f-3a5df4a32504"),
-    # See README about generalizing / not hardcoding these.
-    "Codex METU": CodexLogin(".codex-metu", "a1f2d114-7ac7-4426-954e-3482d2549ca7"),
-}
+CODEX_LOGINS: dict[str, CodexLogin]
 
 # Exact display names and color tokens for each quota bar in the HTML UI (SPOT).
-BAR_META = {
-    ("Claude plan", "Fable weekly"): ("Claude Fable", "--c-orange"),
-    ("Claude plan", "seven_day"): ("Claude non-Fable", "--c-pink"),
-    ("Claude METU", "Fable weekly"): ("METU Fable", "--c-orange"),
-    ("Claude METU", "seven_day"): ("METU non-Fable", "--c-pink"),
-    ("OpenAI Codex", "168h"): ("Codex", "--c-blue"),
-    ("Codex METU", "168h"): ("METU Codex", "--c-blue"),
+SINGLE_BARS = {
     ("Antigravity", "Gemini Models weekly"): ("Gemini", "--c-green"),
     ("Antigravity", "Claude and GPT models weekly"): ("Antigravity Opus/GPT", "--c-purple"),
     ("Claude Duet", "credit"): ("Claude Duet", "--c-yellow"),
@@ -190,11 +189,8 @@ class TokenUsage:
 
 
 # Web usage settings page linked by each service's header pill(s), when one exists.
-USAGE_URL = {
-    **dict.fromkeys((*CLAUDE_LOGINS, "Claude Duet"), "https://claude.ai/settings/usage"),
-    **dict.fromkeys(CODEX_LOGINS, "https://chatgpt.com/codex/settings/usage"),
-    "GitHub Copilot": "https://github.com/settings/billing",
-}
+USAGE_URL: dict[str, str]
+
 
 @dataclasses.dataclass(frozen=True)
 class Benefits:
@@ -214,6 +210,7 @@ class Card:
     benefits: Benefits = Benefits()
     tokens: TokenUsage | None = None
     allowed: bool | None = None  # Codex's permission for ordinary included usage, independent of rounding.
+    account_name: str | None = None
 
 
 # Cached cards and windows outlive a reload. Keep calculations off those instances.
@@ -296,10 +293,38 @@ def used_2dp(p):
     return min(r, 99.99) if p < 100.0 else r
 
 
-# Decimal places supported even at a whole percentage. Codex reports whole points,
-# Claude and Copilot report tenths, and the other two sources give ratios.
-PCT_PLACES = {**dict.fromkeys(CLAUDE_LOGINS, 1), **dict.fromkeys(CODEX_LOGINS, 0), "GitHub Copilot": 1,
-              "Antigravity": 2, "Claude Duet": 2}
+def claude_bars(name):
+    return {"Fable weekly": (f"{name} Fable", "--c-orange"),
+            "seven_day": (f"{name} non-Fable", "--c-pink")}
+
+
+def configure_accounts(*, claude, codex, other=("Claude Duet", "Antigravity", "GitHub Copilot")):
+    """Service keys identify history and refresh routes. A short name changes only the label."""
+    global CLAUDE_LOGINS, CODEX_LOGINS, OTHER, BAR_META, PCT_PLACES, USAGE_URL
+    fixed = {svc for svc, _ in SINGLE_BARS}
+    assert len(fixed | claude.keys() | codex.keys()) == len(fixed) + len(claude) + len(codex)
+    assert set(other) <= fixed and len(set(other)) == len(other)
+    for service, entry in (claude | codex).items():
+        assert service and all(isinstance(v, str) and v.strip() for v in entry.values()), service
+    CLAUDE_LOGINS = {k: ClaudeLogin(**v) for k, v in claude.items()}
+    CODEX_LOGINS = {k: CodexLogin(**v) for k, v in codex.items()}
+    for folder in [c.config_dir for c in CLAUDE_LOGINS.values()] + [c.home for c in CODEX_LOGINS.values()]:
+        assert Path(folder).name == folder and folder not in (".", "..", ".claude", ".codex"), folder
+    OTHER = other
+    BAR_META = SINGLE_BARS.copy()
+    for k, login in CLAUDE_LOGINS.items():
+        for window, meta in claude_bars(login.short or k).items():
+            BAR_META[k, window] = meta
+    for k, login in CODEX_LOGINS.items():
+        BAR_META[k, "168h"] = (login.short or k, "--c-blue")
+    # Decimal places supported even at a whole percentage. Codex reports whole points,
+    # Claude and Copilot report tenths, and the other two sources give ratios.
+    PCT_PLACES = {**dict.fromkeys(claude, 1), "GitHub Copilot": 1, "Antigravity": 2, "Claude Duet": 2}
+    USAGE_URL = {
+        **dict.fromkeys((*claude, "Claude Duet"), "https://claude.ai/settings/usage"),
+        **dict.fromkeys(codex, "https://chatgpt.com/codex/settings/usage"),
+        "GitHub Copilot": "https://github.com/settings/billing",
+    }
 
 
 def format_pct(p, service):
@@ -312,6 +337,10 @@ def format_pct(p, service):
 def read_json(path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+accounts_path = Path(data_dir(), "accounts.json")
+configure_accounts(**(read_json(accounts_path) if accounts_path.exists() else {"claude": {}, "codex": {}}))
 
 
 def atomic_write(path, content):
@@ -516,11 +545,17 @@ def claude_benefits(eu):
 
 def claude_card(service):
     def read():
-        token = claude_token(CLAUDE_LOGINS[service])
+        login = CLAUDE_LOGINS[service]
+        token = claude_token(login)
+        name = login.short
+        if name is None:
+            profile = read_json(home(login.config_dir, ".claude.json"))["oauthAccount"]
+            assert profile["organizationUuid"] == login.org
+            name = profile["organizationName"]
         data = fetch_json(CLAUDE_USAGE_URL, {
             "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
             "Content-Type": "application/json", "User-Agent": "usage-dashboard"})
-        return *parse_claude(data), {"benefits": claude_benefits(data.get("extra_usage"))}
+        return *parse_claude(data), {"benefits": claude_benefits(data.get("extra_usage")), "account_name": name}
     return make_card(service, read)
 
 
@@ -631,6 +666,9 @@ def codex_rate_limits(login):
         found = r["accountId"]
         assert found == login.account, L["codex_wrong_account"].format(
             folder=folder, found=found, expected=login.account)
+        if login.short is None:
+            send({"id": 3, "method": "account/read", "params": {"refreshToken": False}})
+            r = dict(r, workspaceName=reply(3)["account"].get("workspaceName"))
         # Read only this verified account's tokens. A failed second call leaves the quota usable.
         deadline = min(deadline, time.monotonic() + TOKEN_TIMEOUT_S)
         try:
@@ -712,7 +750,9 @@ def codex_card(service):
         r, tokens = codex_rate_limits(CODEX_LOGINS[service])
         allowed = r.get("ordinaryUsageAllowed")
         assert allowed is None or type(allowed) is bool
-        return *parse_codex(r), {"benefits": codex_benefits(r), "tokens": tokens, "allowed": allowed}
+        workspace = r.get("workspaceName")
+        name = f"{workspace} Codex" if workspace else None
+        return *parse_codex(r), {"benefits": codex_benefits(r), "tokens": tokens, "allowed": allowed, "account_name": name}
     return make_card(service, read)
 
 
@@ -838,8 +878,9 @@ def duet_card():
 def readers():
     claude = {service: functools.partial(claude_card, service) for service in CLAUDE_LOGINS}
     codex = {service: functools.partial(codex_card, service) for service in CODEX_LOGINS}
-    return {"Claude Duet": duet_card, **claude, **codex,
-            "Antigravity": antigravity_card, "GitHub Copilot": copilot_card}
+    available = {"Claude Duet": duet_card, **claude, **codex,
+                 "Antigravity": antigravity_card, "GitHub Copilot": copilot_card}
+    return {k: v for k, v in available.items() if k in claude or k in codex or k in OTHER}
 
 
 def all_cards():
@@ -977,10 +1018,10 @@ def burst_html(card, w, at):
     countdown = ""
     if b.resets_at is not None:
         tip += " · " + local(b.resets_at)
-        countdown = f'<time data-resets-at="{int(b.resets_at.timestamp() * 1000)}"></time>'
-    wait = countdown if exhausted(b) and waiting(card, b, at) else ""
+        if not exhausted(b) or waiting(card, b, at):
+            countdown = f'<time data-resets-at="{int(b.resets_at.timestamp() * 1000)}"></time>'
     return (f'<span class="burst" data-tip="{html.escape(tip)}" style="--used:{clamp(b.used_pct)}%">'
-            f'<i aria-hidden="true"></i>{wait}</span>')
+            f'<i aria-hidden="true"></i>{countdown}</span>')
 
 
 def priority_rows(cards, at=None):
@@ -1137,6 +1178,9 @@ GRAPH_CSS = """
 .plot svg > * { fill: none; stroke-width: 2px; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .plot .target { stroke: var(--red); }
 .plot polyline { stroke: var(--accent); stroke-width: 2.75px; }
+.plot .projection { stroke: var(--accent); stroke-dasharray: 0.5 5; stroke-linecap: round; }
+.plot.is-projected .usage-key::before { width: 14px; height: 0; background: none;
+                                        border-radius: 0; border-top: 2px dotted var(--accent); }
 .plot .cursor {
   position: absolute;
   top: -6px;
@@ -1156,12 +1200,11 @@ GRAPH_CSS = """
   pointer-events: none;
 }
 .plot i {
-  width: 11px;
-  height: 11px;
+  width: 5px;
+  height: 5px;
   background: var(--accent);
-  border: 2px solid var(--bg, #fff);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
+.plot.is-active i { width: 8px; height: 8px; border: 1px solid var(--bg); }
 .plot.is-outside i { opacity: 0.35; box-shadow: none; }
 .plot .pace-dot {
   width: 9px;
@@ -1227,7 +1270,7 @@ GRAPH_CSS = """
 }
 @media (forced-colors: active) {
   .plot .target { stroke: CanvasText; stroke-dasharray: 5 3; }
-  .plot polyline { stroke: LinkText; }
+  .plot polyline, .plot .projection { stroke: LinkText; }
   .plot .cursor { border-left-color: CanvasText; }
   .plot i { background: LinkText; border-color: Canvas; box-shadow: none; forced-color-adjust: none; }
   .plot .pace-dot { background: Canvas; border-color: CanvasText; forced-color-adjust: none; }
@@ -1284,6 +1327,35 @@ GRAPH_JS = """
     const topPct = parseFloat(plot.style.getPropertyValue("--top")) || 0;
     const last = values.length - 1;
     const obsFirst = values[0][0], obsLast = values[last][0];
+    // Store the chosen time, so fresh samples extend the same interval after a poll.
+    const projectionKey = "projection/" + fig.closest("details").dataset.trend;
+    const current = points.getItem(last);
+    function project(ms) {
+      plot.querySelector(".projection")?.remove();
+      if (!(obsFirst <= ms && ms < obsLast && current.y > topPct)) return;
+      const i = values.findIndex(([t]) => t > ms);
+      const a = points.getItem(i - 1), b = points.getItem(i);
+      const fraction = (ms - values[i-1][0]) / (values[i][0] - values[i-1][0]);
+      const x = a.x + fraction * (b.x - a.x), y = a.y + fraction * (b.y - a.y);
+      // In SVG, y falls as usage rises. Clip at either boundary of the chart.
+      if (x >= current.x) return;
+      const slope = (y - current.y) / (current.x - x);
+      const boundary = slope > 0 ? topPct : 100;
+      const dx = Math.min(100 - current.x, slope === 0 ? Infinity : (current.y - boundary) / slope);
+      const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+      line.setAttribute("class", "projection");
+      line.setAttribute("x1", x);
+      line.setAttribute("y1", y);
+      line.setAttribute("x2", current.x + dx);
+      line.setAttribute("y2", current.y - slope * dx);
+      plot.querySelector("svg").append(line);
+      return {endX: current.x + dx, slope};
+    }
+    let projection = project(history.state?.[projectionKey]);
+    function choose(ms) {
+      projection = project(ms);
+      history.replaceState({...history.state, [projectionKey]: projection ? ms : null}, "");
+    }
     const stops = [];
     if (paceKey && start < obsFirst) stops.push({edge: true, x: 0, time: start});
     for (let i = 0; i <= last; i++) stops.push({edge: false, index: i});
@@ -1291,7 +1363,7 @@ GRAPH_JS = """
     plot.setAttribute("aria-valuemax", stops.length - 1);
     const restStop = stops.findIndex(s => !s.edge && s.index === last);
     let selected = restStop;
-    function render(xPct, timeMs, usageStr, observed) {
+    function render(xPct, timeMs, usageStr, observed, projected = false) {
       const timeTxt = fmtSample(timeMs);
       timeEl.textContent = timeTxt;
       usageKey.textContent = usageStr;
@@ -1302,6 +1374,7 @@ GRAPH_JS = """
         parts.push(paceTxt);
       }
       plot.classList.toggle("is-outside", !observed);
+      plot.classList.toggle("is-projected", projected);
       cursor.style.left = xPct + "%";
       if (paceDot) {
         paceDot.style.left = xPct + "%";
@@ -1316,11 +1389,19 @@ GRAPH_JS = """
       }
       plot.setAttribute("aria-valuetext", parts.join(", "));
     }
+    function forecast(x) {
+      const y = Math.max(topPct, Math.min(100, current.y - (x - current.x) * projection.slope));
+      dot.style.left = x + "%";
+      dot.style.top = y + "%";
+      const pct = 100 * (100 - y) / (100 - topPct);
+      render(x, start + (end - start) * x / 100, pct.toFixed(1) + "%", true, true);
+    }
     function selectStop(idx) {
       selected = Math.max(0, Math.min(idx, stops.length - 1));
       const stop = stops[selected];
       plot.setAttribute("aria-valuenow", selected);
       if (stop.edge) {
+        if (stop.x === 100 && projection) return forecast(projection.endX);
         const p = points.getItem(stop.x === 0 ? 0 : last);
         dot.style.left = p.x + "%";
         dot.style.top = p.y + "%";
@@ -1344,6 +1425,11 @@ GRAPH_JS = """
       const firstX = points.getItem(0).x * rect.width / 100;
       const lastX = points.getItem(last).x * rect.width / 100;
       plot.classList.add("is-active");
+      if (projection && xPx > lastX && xPx <= projection.endX * rect.width / 100 + 3) {
+        selected = stops.length - 1;
+        plot.setAttribute("aria-valuenow", selected);
+        return forecast(Math.min(u * 100, projection.endX));
+      }
       if (start === end || (xPx >= firstX - 6 && xPx <= lastX + 6)) {
         const time = start + (end - start) * u;
         let i = 0;
@@ -1360,9 +1446,17 @@ GRAPH_JS = """
     }
     plot._reset = reset;
     reset();
+    let down;
     plot.onpointerdown = event => {
+      down = event.clientX;
       scrub(event.clientX);
       if (event.isTrusted && event.pointerType !== "mouse") plot.setPointerCapture(event.pointerId);
+    };
+    plot.onclick = event => {
+      if (Math.abs(event.clientX - down) > 5) return;
+      const box = plot.getBoundingClientRect();
+      choose(start + (end - start) * (event.clientX - box.left) / box.width);
+      scrub(event.clientX);
     };
     plot.onpointermove = event => {
       if (event.pointerType === "mouse" || plot.classList.contains("is-active")) scrub(event.clientX);
@@ -1379,6 +1473,11 @@ GRAPH_JS = """
     };
     plot.onblur = reset;
     plot.onkeydown = event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        choose(values[stops[selected].index]?.[0]);
+        selectStop(selected);
+      }
       const next = {ArrowLeft: selected - 1, ArrowRight: selected + 1, ArrowDown: selected - 1,
                     ArrowUp: selected + 1, Home: 0, End: stops.length - 1}[event.key];
       if (next != null) {
@@ -1393,14 +1492,177 @@ GRAPH_JS = """
 
 # ------------------------------------------------------------------ output
 
+CONTROL_CSS = """
+.sort {
+  display: grid;
+  margin: 0 calc(var(--refresh-width) + 6px) 15px 20px;
+  grid-template-columns: 30px auto 30px var(--main-clock);
+  border-bottom: 1px solid var(--track-ring);
+  padding-bottom: 5px;
+}
+.sort button {
+  color: var(--text-muted);
+  width: 30px;
+  height: 28px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+.sort button:is(:hover,[aria-pressed=true]) { color: var(--text); background: var(--hover-bg); }
+.sort button:last-child { justify-self: end; }
+.sort svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8;
+            stroke-linecap: round; stroke-linejoin: round; }
+.grip { cursor: grab; touch-action: none; user-select: none; overflow-wrap: anywhere; }
+.grip:hover .dot { box-shadow: 0 -5px var(--accent), 0 5px var(--accent); transform: scale(.65); }
+.row.dragging { opacity: .5; }
+.row.dragging .grip { cursor: grabbing; }
+.drop-before::after, .drop-after::after { content: ""; position: absolute; inset-inline: 0;
+                                          height: 2px; background: var(--focus); }
+.drop-before::after { top: -10px; }
+.drop-after::after { bottom: -10px; }
+.alarms { position: fixed; inset: 12px 0 auto; z-index: 20; display: grid; justify-items: center;
+          gap: 6px; pointer-events: none; }
+.alarms button { background: var(--text); color: var(--bg); padding: 12px 18px; font: 600 16px var(--font);
+                 border: none; box-shadow: var(--callout-shadow); border-radius: 9px;
+                 pointer-events: auto; cursor: pointer; }
+.alarms button::after { content: "×"; margin-left: 18px; }
+@media (max-width: 410px) { .sort { margin-right: 4px; } }
+"""
+
+
+CONTROL_JS = """
+  const list = document.querySelector(".rows");
+  const ranked = Array.from(list.children);
+  const rowKey = row => row.querySelector(".trend").dataset.trend;
+  const label = row => row.querySelector(".name").textContent;
+  const headers = document.querySelectorAll("[data-sort]");
+  function arrange(order) {
+    const manual = Array.isArray(order);
+    const positions = new Map(manual ? order.map((key, i) => [key, i]) : []);
+    const deadline = row => Number(row.querySelector("." + order + " time")?.dataset.resetsAt ?? Infinity);
+    const by = {
+      urgency: () => 0,
+      name: (a, b) => label(a).localeCompare(label(b)),
+      burst: (a, b) => deadline(a) - deadline(b),
+      reset: (a, b) => deadline(a) - deadline(b)
+    };
+    const index = row => positions.get(rowKey(row)) ?? Infinity;
+    list.append(...ranked.slice().sort(manual ? (a, b) => index(a) - index(b) : by[order]));
+    headers.forEach(h => h.ariaPressed = String(h.dataset.sort === order));
+    history.replaceState({...history.state, order}, "");
+  }
+  arrange(history.state?.order ?? "urgency");
+  headers.forEach(h => h.onclick = () => arrange(h.dataset.sort));
+
+  for (const row of ranked) {
+    const grip = row.querySelector(".name");
+    grip.classList.add("grip");
+    grip.dataset.tip = [grip.title, grip.dataset.move].filter(Boolean).join("\\n");
+    let target, after;
+    function cancel() {
+      row.classList.remove("dragging");
+      target?.classList.remove("drop-before", "drop-after");
+      target = null;
+    }
+    function move(to, below) {
+      cancel();
+      if (!to || to === row) return;
+      to[below ? "after" : "before"](row);
+      arrange(Array.from(list.children, rowKey));
+      grip.focus({preventScroll:true});
+    }
+    grip.onpointerdown = event => {
+      if (event.button !== 0) return;
+      row.classList.add("dragging");
+      if (event.isTrusted) grip.setPointerCapture(event.pointerId);
+    };
+    grip.onpointermove = event => {
+      if (!row.classList.contains("dragging")) return;
+      dismiss();
+      target?.classList.remove("drop-before", "drop-after");
+      target = Array.from(list.children).find(r => event.clientY <= r.getBoundingClientRect().bottom)
+               ?? list.lastElementChild;
+      const box = target.getBoundingClientRect();
+      after = event.clientY > (box.top + box.bottom) / 2;
+      if (target !== row) target.classList.add(after ? "drop-after" : "drop-before");
+    };
+    grip.onpointerup = () => move(target, after);
+    grip.onpointercancel = cancel;
+    grip.addEventListener("keydown", event => {
+      if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+      event.preventDefault();
+      const down = event.key === "ArrowDown";
+      move(down ? row.nextElementSibling : row.previousElementSibling, down);
+    });
+  }
+
+  // An alarm belongs to a particular deadline, even if a poll replaces its row.
+  const alarms = history.state?.alarms ?? {};
+  const notices = document.querySelector(".alarms");
+  const title = document.title;
+  const clocks = Array.from(document.querySelectorAll(".clocks time"), time => {
+    const box = time.parentElement, row = box.closest(".row"), ms = Number(time.dataset.resetsAt);
+    const id = [rowKey(row), box.className, ms].join("/");
+    box.onclick = () => {
+      if (Date.now() >= ms) return;
+      if (alarms[id]) delete alarms[id];
+      else alarms[id] = {ms, name: label(row)};
+      saveAlarms();
+    };
+    return {box, id, ms};
+  });
+  function saveAlarms() {
+    history.replaceState({...history.state, alarms}, "");
+    checkAlarms(Date.now());
+  }
+  function checkAlarms(now) {
+    for (const {box, id, ms} of clocks) {
+      box.ariaDisabled = String(ms <= now);
+      box.ariaPressed = String(ms > now && !!alarms[id]);
+    }
+    for (const [id, alarm] of Object.entries(alarms)) {
+      if (alarm.ms > now || document.getElementById(id)) continue;
+      const button = document.createElement("button");
+      button.id = id;
+      button.textContent = alarm.name;
+      button.onclick = () => {
+        button.remove();
+        delete alarms[id];
+        saveAlarms();
+      };
+      notices.append(button);
+    }
+    document.title = notices.childElementCount ? "🔔 " + Array.from(notices.children, b => b.textContent).join(" · ") : title;
+  }
+"""
+
+
+
+def sort_header():
+    icons = {
+        "urgency": "M14 2 4 14h7l-1 8 10-12h-7z",
+        "name": "M2 10 5 2l3 8M3 8h4M2 14h6l-6 8h6M16 3v18m-4-4 4 4 4-4",
+        "burst": "M12 3a9 9 0 1 1-9 9M12 7v5l4 2M3 9v-1M6 5l1 -1",
+        "reset": "M3 6h18v15H3zM3 10h18M8 3v5m8-5v5",
+    }
+    return "".join(
+        f'<button type="button" data-sort="{key}" data-tip="{html.escape(label)}">'
+        f'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="{path}"/></svg></button>'
+        for (key, path), label in zip(icons.items(), L["sort"], strict=True))
+
 def bar_meta(card, win_name):
     key = card.service, win_name
     label, color = BAR_META.get(key, (win_name, "--text-muted"))
-    if card.service in CODEX_LOGINS and key not in BAR_META:
-        account, color = BAR_META[card.service, "168h"]
-        label = f"{account} · {win_name}"
-    if card.service in CLAUDE_LOGINS and win_name == "seven_day" and fable_window(card) is None:
-        label = CLAUDE_LOGINS[card.service].pool
+    name = getattr(card, "account_name", None)
+    if card.service in CODEX_LOGINS:
+        base, color = BAR_META[card.service, "168h"]
+        account = name or base
+        label = account if win_name == "168h" else f"{account} · {win_name}"
+    if card.service in CLAUDE_LOGINS:
+        account = name or CLAUDE_LOGINS[card.service].short or card.service
+        label, color = claude_bars(account).get(win_name, (label, color))
+        if win_name == "seven_day" and fable_window(card) is None:
+            label = account
     return label, color
 
 
@@ -1433,7 +1695,7 @@ def token_table(cards, at):
             f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
-def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active=None):
+def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active=None, *, public_url=None, colors=None):
     e = html.escape
     at = now() if at is None else at
     # When each service was last read, keyed by service.
@@ -1452,6 +1714,8 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active
     ranked, unranked = priority_rows(map(prepare, cards), at)
 
     def refresh_button(path, age, label):
+        if public_url:
+            return age
         return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}" '
                 f'aria-label="{e(L["refresh"].format(label=label))}">'
                 '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" '
@@ -1483,26 +1747,27 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active
         limit_el = (f'<div class="fable-limit" title="{e(L["fable_limit"])}"></div>'
                     if not is_error and w.name == "seven_day" and fable_window(card) else "")
         now_el = ("" if is_error or ideal is None else
-                  f'<div class="now" style="left:{ideal}%"></div>'
-                  f'<div class="ghost" data-reset-ms="{int(w.resets_at.timestamp() * 1000)}" '
+                  f'<div class="now" style="left:{ideal}%" data-tip="{e(L["asof_tick"])} · {ideal:.1f}%"></div>'
+                  f'<div class="ghost" data-tip="{e(L["live_tick"])}" data-reset-ms="{int(w.resets_at.timestamp() * 1000)}" '
                   f'data-duration-ms="{int(w.duration_s * 1000)}"></div>')
         pct_txt = "—" if is_error else format_pct(used_pct, card.service)
         hint = e(w.budget_hint).replace("\n", "&#10;")
         pct_el = (
             f'<button type="button" class="pct duet-btn" data-duet="{e(w.edit_value)}">{e(pct_txt)}</button>'
-            if label == "Claude Duet" else f'<span class="pct">{e(pct_txt)}</span>'
+            if card.service == "Claude Duet" else f'<span class="pct">{e(pct_txt)}</span>'
         )
         age = (f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" '
                f'data-fetched-at="{int(fetched[card.service].timestamp() * 1000)}"></time>')
         burst = burst_html(card, w, at)
-        badges = benefits_html(card, at)
+        badges = "" if public_url else benefits_html(card, at)
+        color_var = (colors or {}).get(card.service, color_var)
         diag = '<div class="diagnostic" role="status"></div>' if card.error else ""
         trend = disclosure(card, w, label, history, diag)
         return (
             f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
             f'<div class="row-head">'
-            f'<div class="identity"><span class="name" title="{hint}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>{burst}{badges}</div>'
-            f'{reset_el}</div>'
+            f'<div class="identity"><span class="name" title="{hint}" data-move="{e(L["move"])}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>{badges}</div>'
+            f'<div class="clocks">{burst}{reset_el}</div></div>'
             f'<div class="row-meter"><div class="clip">{fill_el}</div>{now_el}{limit_el}'
             f'{pct_el}</div>'
             f'<div class="status">{refresh_button(refresh_path(card.service), age, label)}</div>{trend}</div>'
@@ -1524,13 +1789,16 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active
     # Refreshing every row one at a time therefore counts the same as refreshing them all.
     fetched_ms = int(min(fetched.values(), default=at).timestamp() * 1000)
     title = "quotidian"
+    url = public_url or DASHBOARD_URL
+    totals = "" if public_url else (f'<details data-trend="tokens"><summary>{e(L["tokens"])}</summary>\n'
+                                    f'{token_table(cards, at)}\n</details>')
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <meta property="og:title" content="{title}">
 <meta property="og:type" content="website">
-<meta property="og:url" content="{DASHBOARD_URL}">
-<meta property="og:image" content="{DASHBOARD_URL}preview.png">
+<meta property="og:url" content="{e(url)}">
+<meta property="og:image" content="{e(urllib.parse.urljoin(url, 'preview.png'))}">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -1604,6 +1872,7 @@ html, body {{
 }}
 .wrap {{
   --refresh-width: 56px;
+  --main-clock: 140px;
   max-width: 680px;
   margin: 0 auto;
   padding: clamp(40px, 9vh, 96px) clamp(20px, 5vw, 36px) 48px;
@@ -1636,7 +1905,7 @@ html, body {{
   display: flex;
   font-size: 14px;
   align-items: baseline;
-  gap: 3px 14px;
+  gap: 3px 8px;
   margin-bottom: 9px;
 }}
 .name {{
@@ -1701,13 +1970,21 @@ a.benefits-badge {{ cursor: pointer; }}
   background: conic-gradient(currentColor var(--used), var(--track) 0);
   mask: radial-gradient(closest-side, transparent 58%, black 65%);
 }}
-.burst time {{ display: none; }}
-.waiting .burst time {{ display: inline; }}
+.clocks {{
+  display: grid;
+  grid-template-columns: auto var(--main-clock);
+  align-items: center;
+  margin-left: auto;
+}}
+.clocks [data-tip] {{ cursor: pointer; padding-block: 5px; margin-block: -5px; }}
+.clocks [aria-disabled=true] {{ cursor: help; }}
+.clocks [aria-pressed=true]::before, .alarms button::before {{ content: "🔔"; font-size: 11px; margin-right: 3px; }}
+.clocks [data-tip]:hover {{ background: var(--hover-bg); }}
 .waiting .burst {{ color: var(--stale); }}
 .waiting .row-meter {{ filter: grayscale(1); }}
 .waiting .pct:not(.inside) {{ color: var(--text); }}
 .diagnostic {{ color: var(--err); white-space: pre-wrap; margin-top: 10px; overflow-wrap: anywhere; }}
-.burst {{ min-width: 24px; justify-content: center; padding-block: 5px; margin-block: -5px; }}
+.burst {{ min-width: 24px; justify-content: flex-end; flex-wrap: nowrap; gap: 4px; }}
 [role=tooltip] {{
   position: fixed;
   z-index: 10;
@@ -1736,6 +2013,7 @@ a.benefits-badge {{ cursor: pointer; }}
 }}
 .reset {{
   margin-left: auto;
+  grid-column: 2;
   font-size: 12.5px;
   font-weight: 400;
   line-height: 1.3;
@@ -1805,6 +2083,8 @@ a.benefits-badge {{ cursor: pointer; }}
   opacity: 0.4;
   z-index: 1;
 }}
+.now[data-tip], .ghost[data-tip] {{ pointer-events: auto; }}
+.now::before, .ghost::before {{ content: ""; position: absolute; inset: 0 -7px; }}
 .pct {{
   position: absolute;
   right: var(--pct-right);
@@ -1931,11 +2211,22 @@ footer tbody {{ color: var(--text); }}
 .age.is-stale {{ color: var(--stale); opacity: 1; }}
 @media (max-width: 520px) {{
   .wrap {{ padding-block: 32px; }}
-  .row-head {{ flex-direction: column; gap: 2px; align-items: flex-start; }}
   .identity {{ margin-left: 16px; }}
   .name {{ margin-left: -16px; }}
   .row {{ margin-left: 16px; }}
-  .reset {{ margin-left: 16px; font-size: 11px; }}
+  .reset {{ font-size: 11px; }}
+  .wrap {{ --main-clock: 122px; }}
+}}
+@media (max-width: 630px) {{
+  .row-head {{ flex-direction: column; gap: 6px; align-items: flex-start; }}
+  .clocks {{ width: 100%; }}
+}}
+@media (max-width: 410px) {{
+  .row-head {{ grid-column: 1 / -1; grid-row: 1; }}
+  .identity {{ padding-right: var(--refresh-width); }}
+  .row .status {{ grid-row: 1; align-self: start; }}
+  .row .status .refresh-btn {{ height: 26px; }}
+  .clocks {{ padding-right: 4px; }}
 }}
 .refresh-btn {{
   width: var(--refresh-width);
@@ -2014,15 +2305,15 @@ footer tbody {{ color: var(--text); }}
   footer {{ border-top-color: GrayText; }}
 }}
 {GRAPH_CSS}
+{CONTROL_CSS}
 @media (max-width: 520px) {{
   .trend {{ grid-column: 1 / -1; }}
 }}
-</style></head><body><main class="wrap" data-fetched-at="{fetched_ms}"><div class="rows">{"".join(rows_html)}</div>
-<footer>
-<details data-trend="tokens"><summary>{e(L["tokens"])}</summary>
-{token_table(cards, at)}
-</details></footer></main>
+</style></head><body><main class="wrap" data-fetched-at="{fetched_ms}">
+<div class="sort">{sort_header()}</div><div class="rows">{"".join(rows_html)}</div>
+<footer>{totals}</footer></main>
 <div role="tooltip" id="tip" hidden></div>
+<div class="alarms" role="alert"></div>
 <script>
 (() => {{
 {GRAPH_JS}
@@ -2050,6 +2341,7 @@ footer tbody {{ color: var(--text); }}
     tip.style.top = Math.max(6, Math.min(above >= 6 ? above : box.bottom + 8,
                                         innerHeight - tip.offsetHeight - 6)) + "px";
   }}
+{CONTROL_JS}
   // Keep the original title as the description when scripts are disabled.
   document.querySelectorAll("[title], [data-tip]").forEach(el => {{
     const text = el.dataset.tip || el.title;
@@ -2063,7 +2355,7 @@ footer tbody {{ color: var(--text); }}
       if (event.pointerType === "mouse" && !pinned) describe(el);
     }};
     el.onpointerleave = () => {{ if (!pinned) dismiss(); }};
-    if (el.tagName !== "A") {{
+    if (!el.matches("a, button")) {{
       el.tabIndex = 0;
       el.setAttribute("role", "button");
       el.onkeydown = event => {{
@@ -2076,7 +2368,7 @@ footer tbody {{ color: var(--text); }}
   }});
   document.addEventListener("click", event => {{
     const el = event.target.closest("[data-tip]");
-    if (!el || el.tagName === "A" || el === pinned) {{
+    if (!el || el.matches("a, button, .clocks [aria-pressed]") || el === pinned) {{
       if (el?.tagName === "A") el.blur();
       return dismiss();
     }}
@@ -2109,6 +2401,7 @@ footer tbody {{ color: var(--text); }}
   }}
   function tick() {{
     const now = Date.now();
+    checkAlarms(now);
     document.querySelectorAll("[data-resets-at]").forEach(el => {{
       const left = (Number(el.dataset.resetsAt) - now) / 1000;
       el.textContent = fmtHms(left);
@@ -2141,12 +2434,15 @@ footer tbody {{ color: var(--text); }}
       badge.classList.toggle("is-urgent", n > 0 && left <= 86400e3);
       badge.classList.toggle("is-soon", n > 0 && left > 86400e3 && left <= 7 * 86400e3);
     }});
-    document.querySelectorAll(".burst time").forEach(el => {{
+    document.querySelectorAll(".waiting .burst time").forEach(el => {{
       el.closest(".row").classList.toggle("waiting", now < Number(el.dataset.resetsAt));
     }});
     document.querySelectorAll(".ghost").forEach(el => {{
       const left = (Number(el.dataset.resetMs) - now) / Number(el.dataset.durationMs);
-      el.style.left = Math.max(0, Math.min(100, 100 * (1 - left))) + "%";
+      const elapsed = Math.max(0, Math.min(100, 100 * (1 - left)));
+      el.style.left = elapsed + "%";
+      el.dataset.tip = el.ariaLabel = {json.dumps(L["live_tick"])} + " · " + elapsed.toFixed(1) + "%";
+      if (described === el) tip.textContent = el.dataset.tip;
     }});
     document.querySelectorAll(".fill").forEach(fill => {{
       const meter = fill.closest(".row-meter");
@@ -2176,7 +2472,9 @@ footer tbody {{ color: var(--text); }}
       post("/poll");
     }}
   }}
-  const online = location.protocol !== "file:";
+  const shared = {json.dumps(bool(public_url))};
+  const online = !shared && location.protocol !== "file:";
+  if (shared) setTimeout(() => location.reload(), POLL_MS);
   const buttons = [...document.querySelectorAll("[data-refresh]")];
   const duetBtn = document.querySelector(".duet-btn");
   let pending = 0, updated = false;

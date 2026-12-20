@@ -1,5 +1,13 @@
 [this is all agent-generated]
 
+## Dashboard controls and setup
+
+[Account setup and optional publishing](SHARING.md) covers the local `accounts.json` file, the laptop publisher, and the receiver for `/` and `/alice`. The seven-source configuration described below is one installation.
+
+The header icons restore urgency order, alphabetize, sort by the short reset, or sort by the main reset. Drag a name to reorder, or focus it and use ↑ and ↓. Click a future countdown to toggle its bell. A due alarm puts the row name in the tab title and on a dismissible button. Keep the tab open. A sleeping tab checks deadlines when it wakes.
+
+Click the graph within the recorded interval to draw a dotted line through the latest reading. Hover or scrub forward along it for the projected percentage and time. Click past the latest reading to clear it. With the keyboard, choose a sample with the arrows, press Enter or Space, and press End to inspect the projected endpoint. Order, alarms, and projection anchors survive refreshes in the same tab.
+
 
 # Usage dashboard
 
@@ -129,6 +137,16 @@ Listed per `AGENTS.md` rule 12, so each can be questioned:
 23. `render_row` adds `.diagnostic` inside the disclosure only when `card.error` is set; JS populates it from `data-error`.
 24. `codex_benefits` accepts an optional count and an optional list. Only dated, available Codex resets affect urgency. `live_benefits` drops elapsed dates. `benefits_html` always renders a `↺` reset pill and an extra-usage pill on every row, grayed out at `0`/`—`/`$0` instead of suppressed. `reset_urgency` and the browser `tick()` color resets orange at ≤ 7 days and red at ≤ 1 day; the browser drops expired dates live, decrements the count, updates the tooltip and grays out at `0`. Claude's `↺ —` pill links to Claude's usage page.
 25. `claude_benefits` skips disabled/zero extras and formats USD with `$`. A positive percentage alone remains meaningful. Scaling requires both currency and decimal precision. The cap and utilization appear in the pill tooltip when present. Codex validates individual-limit `used`/`limit` fields and formats USD caps with `$` (collapsing zero USD spend to muted `$0`). Copilot shows positive reported overage. Extra-usage pills link to the provider's usage/billing page where one exists.
+
+## Additional branches
+
+26. A dated short limit shows its clock while usage is below the cap or the provider actually blocks use. A rounded full reading that still allows use keeps the ring alone. Only waiting rows can be released by the short clock. Both elapsed-time ticks have help. The moving tick updates its open tooltip with the clock.
+27. A projection needs a selected time within the observations, a distinct later reading, and remaining quota. A flat rate runs to the right edge. Rising and falling lines stop at the first plot boundary. A drag beyond five pixels scrubs without picking an anchor. Future pointers on the line track its slope, with three pixels of tolerance beyond the tip. Keyboard selection of the right edge takes the projected endpoint when present. Other unobserved times keep the empty usage readout.
+28. A manual order uses saved row identities. Missing keys and missing deadlines sort last. Ties keep server order. Primary pointer drags capture a real pointer, ignore motion outside a drag, and mark the half of the target row under the pointer. Cancellation, dropping on the same row and moving beyond the list by keyboard leave order unchanged. Only ↑ and ↓ move a focused name.
+29. Past deadlines cannot be armed. Each click on a future deadline adds or deletes its alarm. Due alarms appear once until dismissed. A pending alarm retains its original time across a changed reading or missing row. Countdown and sort clicks dismiss help and native buttons keep their own keyboard handling.
+30. With no accounts file the three single-login sources remain. Configuration rejects duplicate service keys, unknown single-login services, empty values and non-dedicated folder names. Short names skip the extra profile lookup. Otherwise Claude checks the profile's organization and Codex reads the workspace after verifying the account. An unnamed Codex workspace uses the configured key.
+31. Only a configured publisher starts the background poll. It reuses fresh readings, omits absent windows and sends a separate short quota only for a paired row. Only HTTP 204 means success. Upload failures go to stderr and the next scheduled cycle still runs.
+32. The public receiver checks slug and key syntax and rejects reused keys. GET serves artwork or the latest registered page. Unknown or unpublished pages return 404. Other than GET, only PUT is accepted. The receiver checks authorization, media type, body length, schema, number ranges, distinct names and allowed colors before recording history. Public pages show ages alone, omit editing, benefit pills and token details, and reload periodically with local polling disabled.
 
 ## Sources
 

@@ -3,3 +3,7 @@ duet.json
 assumptions.json
 __pycache__/
 history.sqlite*
+accounts.json
+publish.json
+users.json
+shared/

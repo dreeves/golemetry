@@ -435,3 +435,137 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(actual["before"], [want_before, ud.reset_tooltip(reset, False), True])
         want_tip = ud.reset_tooltip(reset, True)
         self.assertEqual(actual["after"], [want_after, want_tip, want_tip])
+
+
+class ControlQuals(unittest.TestCase):
+    @staticmethod
+    def cards():
+        return [ud.Card("Antigravity", ud.parse_antigravity(AGY_FIXTURE)[0], NOW),
+                ud.Card("OpenAI Codex", ud.parse_codex(quals.CODEX_FIXTURE)[0], NOW)]
+
+    def test_clock_columns(self):
+        """Replicata: show usable quotas with different reset times and different name lengths.
+        Expectata: both clocks are visible and right aligned in columns. Usable bars stay usable.
+        Resultata if red: one timer is missing, drifts, or incorrectly grays out its bar."""
+        positions = inspect_page(self.cards(), """
+          return Array.from(document.querySelectorAll('.row'), r => {
+            const pos = s => r.querySelector(s)?.getBoundingClientRect().right;
+            return [pos('.burst time'),pos('.reset time'),r.classList.contains('waiting')];
+          });
+        """)
+        for short, long, waiting in positions:
+            self.assertTrue(short and long and short < long)
+            self.assertFalse(waiting)
+        self.assertEqual(len(set(map(tuple, positions))), 1)
+
+    def test_arm_cancel_ring(self):
+        """Replicata: arm two alarms, cancel one, then skip past both deadlines and dismiss.
+        Expectata: each bell toggles independently and only the armed service rings once.
+        Resultata if red: a sleeping tab misses an alarm, repeats it or rings a canceled one."""
+        values = inspect_page(self.cards(), """
+          const [a,b] = document.querySelectorAll('.row');
+          const x = a.querySelector('.burst'), y = b.querySelector('.reset');
+          const states = () => [x,y].map(el=>el.ariaPressed);
+          x.click(); y.click();
+          const armed = states();
+          y.click();
+          const next = states();
+          const label = a.querySelector('.name').textContent, title = document.title;
+          Date.now = () => 2e12;
+          const tick = () => window.dispatchEvent(new Event('resize'));
+          tick();
+          const notice = document.querySelector('[role=alert]');
+          const result = [armed,next,notice?.innerText.trim() === label,document.title.includes(label)];
+          notice?.querySelector('button')?.click();
+          x.click();
+          tick();
+          return [...result, !notice?.innerText.trim(), document.title === title, states()];
+        """)
+        self.assertEqual(values, [["true", "true"], ["true", "false"], True, True, True, True, ["false", "false"]])
+
+    def test_tick_help(self):
+        """Replicata: focus the reading tick and the wall clock tick on a stale reading.
+        Expectata: each describes the corresponding share of elapsed time.
+        Resultata if red: an unlabeled or stale tick makes usage and target indistinguishable."""
+        c = quals.OutputQuals.codex_week("OpenAI Codex", 10)
+        c.as_of = NOW - dt.timedelta(hours=42)
+        c.windows[0].resets_at = NOW + dt.timedelta(hours=84)
+        values = inspect_page([c], """
+          return ['.now','.ghost'].map(s=>{
+            document.querySelector(s).focus();
+            return document.getElementById('tip').innerText;
+          });
+        """)
+        for n, tip in zip([25, 50], values, strict=True):
+            self.assertRegex(tip, rf"{n}(\.0+)?%")
+
+    def test_reorder(self):
+        """Replicata: sort by name, drag the top row below its neighbor, then use both time headers.
+        Expectata: the graph travels with its row, clocks sort chronologically, urgency restores server order.
+        Resultata if red: the order sticks, a disclosure changes owners or one header is inert."""
+        actual = inspect_page(self.cards(), """
+          const rows = () => [...document.querySelectorAll('.row')];
+          const initial = rows(), indices = () => rows().map(r=>initial.indexOf(r));
+          const sort = key => document.querySelector('[data-sort="'+key+'"]')?.click();
+          sort("name");
+          const first = rows()[0], names = rows().map(r=>r.querySelector('.name').textContent);
+          first.querySelector('summary').click();
+          const grip = first.querySelector('.grip');
+          for (const [type,r] of [['pointerdown',first],['pointermove',rows()[1]],['pointerup',rows()[1]]])
+            grip?.dispatchEvent(new PointerEvent(type,{clientY:r.getBoundingClientRect().bottom-1,bubbles:true}));
+          const moved = rows()[1] === first && first.querySelector('details').open;
+          const sorted = ['reset','burst'].map(key => {
+            sort(key);
+            const stamps = rows().map(r=> Number(r.querySelector('.'+key+' time')?.dataset.resetsAt));
+            return stamps.every((x,i) => i===0 || x>=stamps[i-1]);
+          });
+          sort("urgency");
+          return [names,moved,sorted,indices()];
+        """)
+        self.assertEqual(actual, [["Antigravity Opus/GPT", "Codex", "Gemini"], True, [True, True], [0, 1, 2]])
+
+
+class AccountQuals(unittest.TestCase):
+    def test_provider_names_and_aliases(self):
+        """Replicata: configure one dedicated login per provider, then give each a short name.
+        Expectata: labels start with verified profile names. Overrides preserve login and history.
+        Resultata if red: new users inherit somebody else's accounts or lose their graph on rename."""
+        from pathlib import Path
+        import runpy
+        app = runpy.run_path(ud.SOURCE)
+        settings = {"claude": {"first": {"config_dir": ".first", "org": "org-1"}},
+                    "codex": {"second": {"home": ".second", "account": "acct-2"}}, "other": []}
+        h = Home(codex=False)
+        h.fake_codex({".second": {"result": dict(quals.CODEX_FIXTURE, accountId="acct-2"),
+                                   "profile": {"account": {"workspaceName": "North"}}}})
+        h.write_login(".first", "FAKE-CLAUDE", "Claude plan")
+        path = Path(h.dir, ".first", ".credentials.json")
+        login = json.loads(path.read_text())
+        login["claudeAiOauth"]["organizationUuid"] = "org-1"
+        path.write_text(json.dumps(login))
+        (path.parent / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"organizationUuid": "org-1", "organizationName": "East & West"}}))
+        with h.env(), mock.patch.dict(app["claude_card"].__globals__, fetch_json=fake_fetch):
+            def read():
+                app["configure_accounts"](**settings)
+                self.assertEqual(set(app["readers"]()), {"first", "second"})
+                cards = app["all_cards"]()
+                self.assertEqual([c.error for c in cards], [None, None])
+                return {app["history_key"](c, w): app["bar_meta"](c, w.name)[0]
+                        for c in cards for w in app["visible_windows"](c)}
+            original = read()
+            self.assertCountEqual(original.values(), ["East & West non-Fable", "East & West Fable", "North Codex"])
+            settings["claude"]["first"]["short"] = "EW"
+            settings["codex"]["second"]["short"] = "NC"
+            renamed = read()
+            self.assertEqual(original.keys(), renamed.keys())
+            self.assertCountEqual(renamed.values(), ["EW non-Fable", "EW Fable", "NC"])
+
+    def test_duplicate_account(self):
+        """Replicata: give one service key to Claude and Codex.
+        Expectata: refuse the ambiguous configuration. Resultata if red: one reader silently wins."""
+        import runpy
+        app = runpy.run_path(ud.SOURCE)
+        with self.assertRaises(AssertionError):
+            app["configure_accounts"](claude={"x": {"config_dir": ".a", "org": "a"}},
+                                      codex={"x": {"home": ".b", "account": "b"}})
