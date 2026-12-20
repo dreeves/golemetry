@@ -17,6 +17,7 @@ import glob
 import hashlib
 import html
 import http.server
+import itertools
 import json
 import math
 import os
@@ -1076,6 +1077,26 @@ def record_history(directory, cards):
     return history
 
 
+def previous_week(directory, cards):
+    """Shift observations forward seven days. Each change of reset starts a separate stroke."""
+    week = 7 * 86400
+    previous = {}
+    with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db:
+        for card in cards:
+            for w in visible_windows(card):
+                if w.duration_s != week or w.resets_at is None:
+                    continue
+                key = history_key(card, w)
+                end = w.resets_at.timestamp()
+                rows = db.execute("""SELECT deadline, observed, pct FROM readings
+                    WHERE service=? AND quota=? AND split=? AND observed BETWEEN ? AND ?
+                    AND deadline != ? ORDER BY observed""", (*key, end - 2 * week, end - week, end))
+                segments = ([(t + week, p) for _, t, p in group]
+                            for _, group in itertools.groupby(rows, key=lambda r: r[0]))
+                previous[key] = [line for line in segments if len(line) > 1]
+    return previous
+
+
 def prior_deadlines(directory, at):
     """Most recent recorded reset timestamp per window series, when already elapsed."""
     with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db:
@@ -1087,7 +1108,7 @@ def prior_deadlines(directory, at):
     return {(s, q, bool(sp)): epoch(t) for s, q, sp, t in rows}
 
 
-def disclosure(card, w, label, history, extra):
+def disclosure(card, w, label, history, extra, previous=()):
     """The disclosure follows its row through reordering and even an error or a quota reset."""
     key = "/".join(urllib.parse.quote(k, safe="") for k in (card.service, label))
     # Accessible name for this bar's usage history.
@@ -1095,12 +1116,12 @@ def disclosure(card, w, label, history, extra):
     plot = ""
     if w.used_pct is not None:
         samples = [(card.as_of.timestamp(), w.used_pct)] if history is None else history[history_key(card, w)]
-        plot = _plot(samples, w, name, lambda pct: format_pct(pct, card.service))
+        plot = _plot(samples, w, name, lambda pct: format_pct(pct, card.service), previous)
     return (f'<details class="trend" data-trend="trend/{key}"><summary aria-label="{name}"></summary>'
             f'{plot}{extra}</details>')
 
 
-def _plot(samples, w, name, percent):
+def _plot(samples, w, name, percent, previous=()):
     """Plot the whole period. Without a known period only the observed range has meaning."""
     first, last = samples[0][0], samples[-1][0]
     target = pace_dot = pace_key = ""
@@ -1112,13 +1133,18 @@ def _plot(samples, w, name, percent):
         target = '<line class="target" x1="0" y1="100" x2="100" y2="{top}"/>'
         pace_dot = '<span class="pace-dot" aria-hidden="true"></span>'
         pace_key = '<span class="pace-key"></span>'
-    ceiling = max(100, max(p for _, p in samples))
+    else:
+        previous = ()
+    ceiling = max(100, max(p for line in (samples, *previous) for _, p in line))
     top = 100 - 10000 / ceiling
 
     def x(t):
         return 100 * (t - first) / (last - first) if first < last else 50
 
-    points = " ".join(f"{x(t):.6f},{100 - 100 * max(0, p) / ceiling:.6f}" for t, p in samples)
+    def points(line):
+        return " ".join(f"{x(t):.6f},{100 - 100 * max(0, p) / ceiling:.6f}" for t, p in line)
+
+    background = "".join(f'<path class="previous" d="M{points(line)}"/>' for line in previous)
     values = html.escape(json.dumps([(int(t * 1000), percent(p)) for t, p in samples], separators=(",", ":")))
     callout = (f'<div class="callout" aria-hidden="true">'
                f'<div class="callout-time"></div>'
@@ -1128,7 +1154,7 @@ def _plot(samples, w, name, percent):
         f'<div class="plot" role="slider" tabindex="0" aria-label="{name}" aria-valuemin="0" '
         f'aria-valuemax="{len(samples) - 1}" style="--top:{top}%">'
         '<svg aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none">'
-        f'{target.format(top=top)}<polyline points="{points}"/></svg>'
+        f'{background}{target.format(top=top)}<polyline points="{points(samples)}"/></svg>'
         f'<span class="cursor" aria-hidden="true"></span><i></i>{pace_dot}{callout}</div>'
         '<div class="dates"><span></span><span></span></div></figure>')
 
@@ -1177,6 +1203,7 @@ GRAPH_CSS = """
 .plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .plot svg > * { fill: none; stroke-width: 2px; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .plot .target { stroke: var(--red); }
+.plot .previous { stroke: var(--accent); opacity: 0.23; pointer-events: none; }
 .plot polyline { stroke: var(--accent); stroke-width: 2.75px; }
 .plot .projection { stroke: var(--accent); stroke-dasharray: 0.5 5; stroke-linecap: round; }
 .plot.is-projected .usage-key::before { width: 14px; height: 0; background: none;
@@ -1270,7 +1297,7 @@ GRAPH_CSS = """
 }
 @media (forced-colors: active) {
   .plot .target { stroke: CanvasText; stroke-dasharray: 5 3; }
-  .plot polyline, .plot .projection { stroke: LinkText; }
+  .plot polyline, .plot .projection, .plot .previous { stroke: LinkText; }
   .plot .cursor { border-left-color: CanvasText; }
   .plot i { background: LinkText; border-color: Canvas; box-shadow: none; forced-color-adjust: none; }
   .plot .pace-dot { background: Canvas; border-color: CanvasText; forced-color-adjust: none; }
@@ -1695,7 +1722,8 @@ def token_table(cards, at):
             f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
-def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active=None, *, public_url=None, colors=None):
+def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active=None, *,
+              public_url=None, colors=None, previous=None):
     e = html.escape
     at = now() if at is None else at
     # When each service was last read, keyed by service.
@@ -1762,7 +1790,7 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active
         badges = "" if public_url else benefits_html(card, at)
         color_var = (colors or {}).get(card.service, color_var)
         diag = '<div class="diagnostic" role="status"></div>' if card.error else ""
-        trend = disclosure(card, w, label, history, diag)
+        trend = disclosure(card, w, label, history, diag, (previous or {}).get(history_key(card, w), ()))
         return (
             f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
             f'<div class="row-head">'
@@ -2569,11 +2597,13 @@ footer tbody {{ color: var(--text); }}
 def write_dashboard(cards=None, fetched=None):
     cards = all_cards() if cards is None else cards
     at = max([now(), *(c.as_of for c in cards)])
-    history = record_history(data_dir(), map(dashboard_card, cards))
+    displayed = list(map(dashboard_card, cards))
+    history = record_history(data_dir(), displayed)
+    previous = previous_week(data_dir(), displayed)
     deadlines = prior_deadlines(data_dir(), at)
     active = active_services()
     atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history,
-                                        deadlines=deadlines, active=active))
+                                        deadlines=deadlines, active=active, previous=previous))
     return cards, at
 
 

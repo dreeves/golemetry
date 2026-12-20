@@ -439,3 +439,92 @@ class ProjectionQuals(unittest.TestCase):
           return [project('ArrowLeft'), project('ArrowLeft')];
         """)
         self.assertEqual(lines, [[100, 70], [100, 50]])
+
+
+class PreviousWeekQuals(unittest.TestCase):
+    @staticmethod
+    def page(prior, current):
+        from pathlib import Path
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(q, "data_dir", return_value=folder), \
+                mock.patch.object(q, "active_services", return_value=set()), mock.patch.object(q, "now", return_value=current.as_of):
+            q.record_history(folder, map(q.dashboard_card, prior))
+            q.write_dashboard([current])
+            return Path(q.html_path()).read_text()
+
+    @staticmethod
+    def traces(page):
+        return [list(map(float, re.findall(r"-?\d+(?:\.\d+)?", path)))
+                for path in re.findall(r'<path class="previous" d="([^"]+)"', page)]
+
+    def test_alignment(self):
+        """Replicata: collect part of last week across a DST boundary, then a single new reading.
+        Expectata: the partial trace keeps its exact positions on both axes, behind the current week.
+        Resultata if red: old points stretch to fill the plot, enter the slider, or cross accounts."""
+        old = [reading(-1, 91, reset=0), reading(42, 25), reading(84, 31, service="Codex METU"), reading(126, 90)]
+        page = self.page(old, reading(210, 35, reset=336))
+        self.assertEqual(self.traces(page), [[25, 75, 75, 10]])
+        figure = re.search(r'<figure .*?</figure>', page)[0]
+        self.assertLess(figure.index('class="previous"'), figure.index('class="target"'))
+        self.assertIn('points="25.000000,65.000000"', figure)
+        self.assertIn('aria-valuemax="0"', figure)
+
+    def test_previous_reset_and_overage(self):
+        """Replicata: usage exceeds 100%, resets early, and the next week starts after a gap.
+        Expectata: the old segments stay separate, at their actual times, on a shared percent scale.
+        Resultata if red: a diagonal joins two allowances or a prior peak runs off the graph."""
+        old = [reading(21, 50), reading(42, 125), reading(84, 5, reset=198), reading(126, 25, reset=198)]
+        page = self.page(old, reading(210, 75, reset=336))
+        self.assertEqual(self.traces(page), [[12.5, 60, 25, 0], [50, 96, 75, 80]])
+        self.assertIn('points="25.000000,40.000000"', page)
+
+    def test_isolated_estimate(self):
+        """Replicata: the provider revises its estimated reset after just one high reading.
+        Expectata: only connected segments contribute to the background and its vertical scale.
+        Resultata if red: an invisible one-point path compresses this week's graph."""
+        page = self.page([reading(12, 125, reset=160), reading(42, 25), reading(84, 50)],
+                         reading(210, 60, reset=336))
+        self.assertEqual(self.traces(page), [[25, 75, 50, 50]])
+        self.assertIn('points="25.000000,40.000000"', page)
+
+    def test_incomparable(self):
+        """Replicata: split a Claude pool, render a monthly bar, or skip a whole week.
+        Expectata: each graph omits incomparable history.
+        Resultata if red: a previous denominator, month or much older week is presented as last week."""
+        old = [reading(t, t) for t in (10, 20)]
+        monthly = reading(210, 10, reset=336)
+        monthly.windows[0].duration_s = 30 * 86400
+        for current in (monthly, reading(380, 10, reset=504), reading(210, 10, reset=400)):
+            self.assertEqual(self.traces(self.page(old, current)), [])
+        def claude(t, reset):
+            return q.Card("Claude plan", [q.Window("seven_day", 20, START + reset * HOUR, 604800)], START + t * HOUR)
+        split = claude(210, 336)
+        split.windows.append(q.Window("Fable weekly", 30, START + 336 * HOUR, 604800))
+        self.assertEqual(self.traces(self.page([claude(10, 168), claude(20, 168)], split)), [])
+
+    def test_comparison_is_background(self):
+        """Replicata: hover the previous week, then project from a current point across the same area.
+        Expectata: the faint trace leaves the cursor empty until there is a projection to inspect.
+        Resultata if red: the old trace answers as live usage or changes the extrapolation."""
+        from quals import browser_dom
+        page = self.page([reading(42, 10), reading(126, 95), reading(210, 20, reset=336)], reading(252, 60, reset=336))
+        dom = browser_dom(page, START + 252 * HOUR, """
+          <output></output><script>
+          document.querySelector('summary').click();
+          const plot = document.querySelector('.plot'), old = plot.querySelector('.previous');
+          const box = plot.getBoundingClientRect();
+          const opacity = old && Number(getComputedStyle(old).opacity);
+          function hover() {
+            plot.dispatchEvent(new PointerEvent('pointermove', {clientX:box.left+box.width*.625,pointerType:'mouse'}));
+            return plot.querySelector('.usage-key').textContent;
+          }
+          const before = hover();
+          plot.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}));
+          plot.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}));
+          plot.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+          document.querySelector('output').textContent = JSON.stringify([opacity, before, hover()]);
+          </script>""")
+        opacity, before, after = json.loads(re.search(r'<output>(.*?)</output>', dom)[1])
+        self.assertTrue(opacity and 0 < opacity < .5)
+        self.assertEqual(before, "—")
+        self.assertAlmostEqual(float(after.rstrip("%")), 80, places=1)

@@ -145,7 +145,8 @@ def receiver(keys, directory):
             return reply(400)
         folder.mkdir(parents=True, exist_ok=True)
         history = q.record_history(folder, cards)
-        q.atomic_write(page, q.html_page(cards, history=history, colors=colors, public_url=ORIGIN + path))
+        q.atomic_write(page, q.html_page(cards, history=history, previous=q.previous_week(folder, cards),
+                                         colors=colors, public_url=ORIGIN + path))
         return reply(204)
 
     return serve
