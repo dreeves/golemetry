@@ -13,8 +13,8 @@ import unittest
 from unittest import mock
 
 import quals
-import quotidian
-import quotidiguts as ud
+import golemetry
+import golemguts as ud
 
 HOME = {"config_dir": ".claude-home", "org": "org-home", "short": "Home"}
 WORK = {"home": ".codex-work", "account": "acct-work", "short": "Work"}
@@ -69,7 +69,7 @@ def started(extra="", before="", after=""):
     # was asked, and that it may answer.
     shared = SimpleNamespace(told=[], hours=0, room=True, asked=threading.Event(), answer=threading.Event())
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(quals, "shared", shared, create=True):
-        path = Path(tmp, "quotidiguts.py")
+        path = Path(tmp, "golemguts.py")
         path.write_text(Path(ud.SOURCE).read_text(encoding="utf-8") + READERS + extra + f"""
 plain_page = html_page
 def html_page(*args, **kwargs):
@@ -77,7 +77,7 @@ def html_page(*args, **kwargs):
     return page.replace("<script>", {f"<script>{before}</script><script>"!r}, 1)
 """, encoding="utf-8")
         app = SimpleNamespace(**runpy.run_path(str(path)))
-        yield quotidian.make_handler(*app.write_dashboard([]), app=app), path, shared
+        yield golemetry.make_handler(*app.write_dashboard([]), app=app), path, shared
 
 
 @contextlib.contextmanager
@@ -501,7 +501,7 @@ def now():
         self.assertGreaterEqual(quals.OutputQuals.fetched_ms(page), older + 3600_000)
 
     def test_settings_outlive_a_save_of_the_code(self):
-        """Replicata: while the page shows an account, save quotidiguts.py.
+        """Replicata: while the page shows an account, save golemguts.py.
         Expectata: the row stays, with its reading.
         Resultata if red: each save empties the page until the browser has sent its settings again."""
         with started() as (handler, path, shared):
@@ -574,7 +574,7 @@ def write_dashboard(*args, **kwargs):
             self.assertEqual(list(rows(handler)), ["Work"])
 
     def test_save_of_the_code_during_a_change(self):
-        """Replicata: save quotidiguts.py. While the server loads it, change the settings.
+        """Replicata: save golemguts.py. While the server loads it, change the settings.
         Expectata: the page comes from the saved code and goes by the new settings.
         Resultata if red: the old code is back until the next save, and nothing says so."""
         base = ud.http.server.BaseHTTPRequestHandler

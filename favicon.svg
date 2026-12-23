@@ -1,15 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <clipPath id="dial"><circle cx="30" cy="30" r="29"/></clipPath>
+  <clipPath id="dial"><circle cx="32" cy="32" r="31"/></clipPath>
   <g clip-path="url(#dial)">
-    <path fill="#11131f" d="M0 0H60V60H0Z"/>
-    <path fill="#ffb737" d="M0 0H60V19H0Z"/>
-    <path fill="#ff6345" d="M0 21H60V32H0Z"/>
-    <path fill="#f44881" d="M0 34H60V44H0Z"/>
-    <path fill="#8f72ff" d="M0 46H60V60H0Z"/>
-    <circle fill="#11131f" cx="30" cy="30" r="17"/>
+    <path fill="#11131f" d="M0 0H64V64H0Z"/>
+    <path fill="#ffb737" d="M0 0H58.9L42.1 20H0Z"/>
+    <path fill="#ff6345" d="M0 22H32V34H0Z"/>
+    <path fill="#f44881" d="M0 36H64V47H0Z"/>
+    <path fill="#8f72ff" d="M0 49H64V64H0Z"/>
+    <circle fill="#11131f" cx="32" cy="32" r="18"/>
+    <path fill="#11131f" d="M32 26H64V38.3H32Z"/>
   </g>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path stroke="#11131f" stroke-width="12" d="M30 19V30L57 57"/>
-    <path stroke="#fffdf4" stroke-width="7.5" d="M30 19V30L57 57"/>
-  </g>
+  <path fill="none" stroke="#fffdf4" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" d="M32 23V32H59"/>
 </svg>

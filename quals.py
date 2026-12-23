@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quals (see blog.beeminder.com/quals) for quotidian.py and quotidiguts.py. Run: python3 -W error quals.py
+"""Quals (see blog.beeminder.com/quals) for golemetry.py and golemguts.py. Run: python3 -W error quals.py
 
 Each qual's docstring frames it as a bug report: replicata, expectata, resultata-if-red.
 No qual touches the network or a real account: fetch_json is replaced by fixtures,
@@ -40,16 +40,16 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import quotidian  # noqa: E402
-import quotidiguts as ud  # noqa: E402
+import golemetry  # noqa: E402
+import golemguts as ud  # noqa: E402
 
 # Whatever a qual forgets, none of them reaches a real login or the human's own page and history. Handlers
 # under qual reload from a copy of the source, so the real file can be saved in the middle of a run.
 SANDBOX = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, SANDBOX)
-for name in ("quotidiguts.py", "favicon.svg", "preview.png"):
+for name in ("golemguts.py", "favicon.svg", "preview.png"):
     shutil.copy2(Path(ud.SOURCE).with_name(name), SANDBOX)
-ud.SOURCE = os.path.join(SANDBOX, "quotidiguts.py")
+ud.SOURCE = os.path.join(SANDBOX, "golemguts.py")
 ud.data_dir = lambda: SANDBOX
 ud.REVISION = ud.revision()
 os.environ.update(HOME=SANDBOX, PATH="/usr/bin:/bin", TZ="America/Los_Angeles")
@@ -1780,7 +1780,7 @@ class OutputQuals(unittest.TestCase):
 
     def test_paths_live_in_project_directory(self):
         """Replicata: query html_path and duet_path unpatched.
-        Expectata: both live beside quotidiguts.py, not under ~/.config/usage-dashboard.
+        Expectata: both live beside golemguts.py, not under ~/.config/usage-dashboard.
         Resultata if red: the page and the Duet entry are written where nobody looks for them."""
         app, proj = SimpleNamespace(**runpy.run_path(ud.SOURCE)), os.path.dirname(ud.SOURCE)
         self.assertEqual(app.html_path(), os.path.join(proj, "dashboard.html"))
@@ -2147,7 +2147,7 @@ class OutputQuals(unittest.TestCase):
         Expectata: it stops at the check that names Python 3.11.
         Resultata if red: syntax newer than 3.11 stops Python before that check, and 3.11 itself, which the
         dashboard promises to run on, can't load the file either (seen Dec 22)."""
-        run = subprocess.run(["/usr/bin/python3", "-B", "-c", "import quotidiguts"], cwd=os.path.dirname(ud.SOURCE),
+        run = subprocess.run(["/usr/bin/python3", "-B", "-c", "import golemguts"], cwd=os.path.dirname(ud.SOURCE),
                              capture_output=True, text=True, timeout=60)
         self.assertRegex(run.stderr, r"AssertionError: .*3\.11")
 
@@ -2257,7 +2257,7 @@ class OutputQuals(unittest.TestCase):
         self.assertRegex(fc, r"\.duet-input:disabled,\s*\.refresh-btn:disabled\s*\{[^}]*opacity:\s*1")
         self.assertRegex(fc, r"\.duet-input\.is-duet-error,\s*\.status\.is-refresh-error\s+\.refresh-btn\s*\{[^}]*border-style:\s*dashed")
         with self.assertRaises(AssertionError) as ctx:
-            quotidian.main(["--serve"])
+            golemetry.main(["--serve"])
         self.assertIn(ud.L["no_cli_args"], str(ctx.exception))
 
     def test_minimal_ui_models_colors_ordering_and_strict_visible_text(self):
@@ -2328,7 +2328,7 @@ class OutputQuals(unittest.TestCase):
             "Antigravity Opus/GPT": "--c-purple",
             "Claude Duet": "--c-yellow",
             "Copilot": "--c-teal",
-            # See README about generalizing these and not hardcoding them (see also CLAUDE_LOGINS and CODEX_LOGINS in quotidiguts.py).
+            # See README about generalizing these and not hardcoding them (see also CLAUDE_LOGINS and CODEX_LOGINS in golemguts.py).
             "METU Fable": "--c-orange",
             "METU non-Fable": "--c-pink",
             "METU Codex": "--c-blue",
@@ -2500,7 +2500,7 @@ class OutputQuals(unittest.TestCase):
         Expectata: a square tab icon and a large preview with dimensions matching the PNG.
         Resultata if red: a missing icon, a broken link or a mis-sized preview."""
         head = ud.html_page([], at=NOW).split("</head>")[0]
-        origin = f"http://127.0.0.1:{quotidian.DEFAULT_PORT}/"
+        origin = f"http://127.0.0.1:{golemetry.DEFAULT_PORT}/"
         icon = re.search(r'<link rel="icon"[^>]* href="([^"]+)"', head)
         self.assertIsNotNone(icon)
         meta = dict(re.findall(r'<meta (?:property|name)="([^"]+)" content="([^"]+)"', head))
@@ -2510,7 +2510,7 @@ class OutputQuals(unittest.TestCase):
         self.assertEqual(meta["og:image"], urllib.parse.urljoin(origin, "preview.png"))
         self.assertEqual(urllib.parse.urljoin(origin, icon[1]), origin + "favicon.svg")
 
-        handler = quotidian.make_handler()
+        handler = golemetry.make_handler()
 
         def fetch(path, mime):
             code, headers, body = self.send_bytes(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())
@@ -2533,12 +2533,12 @@ class OutputQuals(unittest.TestCase):
         """Replicata: request the artwork with a foreign Host and probe neighboring files locally.
         Expectata: the Host guard still applies and only the intended images are available.
         Resultata if red: the file handler exposes local data or accepts a foreign Host."""
-        handler = quotidian.make_handler()
+        handler = golemetry.make_handler()
         for path in ("/favicon.svg", "/preview.png"):
             self.assertEqual(self.send_bytes(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())[0], 200)
             request = f"GET {path} HTTP/1.1\r\nHost: evil.com\r\n\r\n".encode()
             self.assertEqual(self.send(handler, request)[0], 403)
-        for path in ("/quotidiguts.py", "/duet.json", "/../quotidian/quotidian.py"):
+        for path in ("/golemguts.py", "/duet.json", "/../golemetry/golemetry.py"):
             self.assertEqual(self.send(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())[0], 404)
 
     def test_save_reloads_the_page_and_readers_without_refetching(self):
@@ -2546,7 +2546,7 @@ class OutputQuals(unittest.TestCase):
         Expectata: the existing handler serves each new rendering with the original fetch time.
         Resultata if red: stale HTML, stale Python code, a new tab, or unnecessary provider reads."""
         with tempfile.TemporaryDirectory() as tmp, mock.patch("webbrowser.open") as opened:
-            script = Path(tmp, "quotidiguts.py")
+            script = Path(tmp, "golemguts.py")
             source = Path(ud.SOURCE).read_text(encoding="utf-8")
             # Move the exhaustion threshold past a cached 1% reading on the second save.
             source = source.replace(">= 100.0", ">= VALUE")
@@ -2570,7 +2570,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             app = SimpleNamespace(**runpy.run_path(str(script)))
             cards = [app.readers()["Claude Duet"]()]
             cards, at = app.write_dashboard(cards)
-            handler = quotidian.make_handler(cards, at, app=app)
+            handler = golemetry.make_handler(cards, at, app=app)
             revisions = set()
             for value in (1, 2, 3):
                 save(value)
@@ -2618,11 +2618,11 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         Expectata: report the error once, keep serving the last page, and load the next save.
         Resultata if red: a dead server, a reload loop, or a stale page after the fix."""
         with tempfile.TemporaryDirectory() as tmp, mock.patch("time.time", return_value=NOW.timestamp()):
-            script = Path(tmp, "quotidiguts.py")
+            script = Path(tmp, "golemguts.py")
             source = Path(ud.SOURCE).read_text(encoding="utf-8")
             script.write_text(source, encoding="utf-8")
             app = SimpleNamespace(**runpy.run_path(str(script)))
-            handler = quotidian.make_handler(*app.write_dashboard([]), app=app)
+            handler = golemetry.make_handler(*app.write_dashboard([]), app=app)
             get = b"GET / HTTP/1.0\r\n\r\n"
             before = self.send(handler, get)
             revision = b"GET /revision HTTP/1.0\r\n\r\n"
@@ -2650,7 +2650,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             original = json.dumps({key: 0.25})
             path.write_text(original)
             cards, at = ud.write_dashboard(self.sized_cards())
-            handler = quotidian.make_handler(cards, at)
+            handler = golemetry.make_handler(cards, at)
             clock.return_value = NOW + dt.timedelta(seconds=30)
             for headers in ("", "Host: evil.com\r\nX-Refresh: 1\r\n", "X-Refresh: 1\r\n"):
                 body = json.dumps({key: 0.1}).encode()
@@ -2686,7 +2686,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
                 mock.patch.object(ud, "readers", return_value=others | {"Antigravity": read}):
             cards, at = ud.write_dashboard(initial)
-            handler = quotidian.make_handler(cards, at)
+            handler = golemetry.make_handler(cards, at)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             paths = {label: re.search('data-refresh="([^"]+)"', row)[1] for label, row in self.rows(page).items()}
             self.assertEqual(paths["Gemini"], paths["Antigravity Opus/GPT"])
@@ -2733,7 +2733,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value=reads):
             cards, at = ud.write_dashboard([card(service) for service in names])
-            handler = quotidian.make_handler(cards, at)
+            handler = golemetry.make_handler(cards, at)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             paths = [re.search('data-refresh="([^"]+)"', row)[1] for row in self.rows(page).values()]
             self.assertEqual(len(set(paths)), len(names))
@@ -2761,7 +2761,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value={s: lambda s=s: card(s) for s in names}):
             cards, at = ud.write_dashboard([card(service) for service in names])
-            handler = quotidian.make_handler(cards, at)
+            handler = golemetry.make_handler(cards, at)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             path = re.search('data-refresh="([^"]+)"', self.rows(page)["Codex"])[1]
             clock.return_value = click
@@ -2780,7 +2780,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value=reads):
             cards, at = ud.write_dashboard([ud.duet_card()])
-            handler = quotidian.make_handler(cards, at)
+            handler = golemetry.make_handler(cards, at)
             before = self.rows(self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2])["Claude Duet"]
             self.assertIn("is-error", before)
             path = re.search('data-refresh="([^"]+)"', before)[1]
@@ -2822,7 +2822,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         reads = {"Claude Duet": ud.duet_card, "OpenAI Codex": fake_codex}
         with Home().env(), mock.patch.object(ud, "readers", return_value=reads):
             ud.write_dashboard([read() for read in reads.values()])
-            handler_cls = quotidian.make_handler()
+            handler_cls = golemetry.make_handler()
             code, hdrs, body = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 200)
             self.assertEqual(hdrs.get("cache-control"), "no-store")
@@ -2939,12 +2939,12 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         buf, errors = io.StringIO(), io.StringIO()
         with Home(duet={"used_usd": 1, "limit_usd": 500, "updated": NOW.isoformat()}).env(), \
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(quotidian, "make_server", return_value=FakeServer()), \
+                mock.patch.object(golemetry, "make_server", return_value=FakeServer()), \
                 mock.patch("webbrowser.open", side_effect=opened.append), \
                 contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errors):
-            code = quotidian.main([])
+            code = golemetry.main([])
             wrote_html = os.path.exists(ud.html_path())
-        url = f"http://127.0.0.1:{quotidian.DEFAULT_PORT}/"
+        url = f"http://127.0.0.1:{golemetry.DEFAULT_PORT}/"
         self.assertEqual(code, 0)
         self.assertTrue(wrote_html)
         self.assertTrue(closed[0])
@@ -2956,11 +2956,11 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         closed[0] = False
         with Home(duet={"used_usd": 1, "limit_usd": 500, "updated": NOW.isoformat()}).env(), \
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(quotidian, "make_server", return_value=FakeServer()), \
+                mock.patch.object(golemetry, "make_server", return_value=FakeServer()), \
                 mock.patch("webbrowser.open", side_effect=RuntimeError("no browser")), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError):
-                quotidian.main([])
+                golemetry.main([])
         self.assertTrue(closed[0])
 
     def test_times_in_pacific(self):
@@ -2977,11 +2977,11 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         refresh a login that the first dashboard is refreshing at the same moment."""
         read = mock.Mock()
         with Home().env(), socket.create_server(("127.0.0.1", 0)) as taken, \
-                mock.patch.object(quotidian, "DEFAULT_PORT", taken.getsockname()[1]), \
+                mock.patch.object(golemetry, "DEFAULT_PORT", taken.getsockname()[1]), \
                 mock.patch.object(ud, "readers", return_value={"Claude Duet": read}), \
                 mock.patch("webbrowser.open", side_effect=RuntimeError):
             with self.assertRaises(OSError):
-                quotidian.main([])
+                golemetry.main([])
             self.assertFalse(os.path.exists(ud.html_path()))
         read.assert_not_called()
 

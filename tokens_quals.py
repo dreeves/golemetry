@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-import quotidiguts as ud
+import golemguts as ud
 
 
 def usage(lifetime, daily):

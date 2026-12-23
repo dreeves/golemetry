@@ -13,18 +13,18 @@ Click a graph between its first and its latest reading to draw a dotted line fro
 
 # Usage dashboard
 
-Shows how much is used of Claude Duet's credit, two Claude accounts, two Codex accounts, Antigravity (Gemini models, and Claude and GPT models) and GitHub Copilot. `quotidian.py` takes port 8765, writes `dashboard.html` in the project directory, opens `http://127.0.0.1:8765/` and stays running. The page tells it the settings, and then asks for a reading of all seven sources. A second start stops at the port, before it touches a login or a file.
+Shows how much is used of Claude Duet's credit, two Claude accounts, two Codex accounts, Antigravity (Gemini models, and Claude and GPT models) and GitHub Copilot. `golemetry.py` takes port 8765, writes `dashboard.html` in the project directory, opens `http://127.0.0.1:8765/` and stays running. The page tells it the settings, and then asks for a reading of all seven sources. A second start stops at the port, before it touches a login or a file.
 
 Python 3.11+, standard library only. Embeds no secrets. Each login is read on this machine and sent only to its own provider. The two Claude logins and the two Codex logins are the dashboard's own. Each was made by a sign-in in a folder that nothing else uses, and Claude Code and Codex refresh them there.
 
-    python3 quotidian.py   # open http://127.0.0.1:8765/, serve the page's buttons and fetch what its settings name
+    python3 golemetry.py   # open http://127.0.0.1:8765/, serve the page's buttons and fetch what its settings name
     python3 -W error quals.py    # no network, no real accounts; needs Google Chrome in /Applications
 
-The browser quals run the page's own script in headless Chrome with sample readings, a frozen clock and a temporary profile. All quals run with throwaway folders in place of the home folder and the project directory, except that the qual for the names of the Keychain items uses the path of the owner's real home folder, because the names depend on it. The server that they start reloads its code from a copy of `quotidiguts.py`, so the real file can be saved during a run. All but the quals about macOS run as if on Linux, where logins are files. So none of them reaches the Keychain, a login, the live page or its history. The quals about macOS use a stand-in for `security`.
+The browser quals run the page's own script in headless Chrome with sample readings, a frozen clock and a temporary profile. All quals run with throwaway folders in place of the home folder and the project directory, except that the qual for the names of the Keychain items uses the path of the owner's real home folder, because the names depend on it. The server that they start reloads its code from a copy of `golemguts.py`, so the real file can be saved during a run. All but the quals about macOS run as if on Linux, where logins are files. So none of them reaches the Keychain, a login, the live page or its history. The quals about macOS use a stand-in for `security`.
 
 The page, the Duet entry and the history stay in the project directory, and Git ignores them. `assumptions.json` is a leftover that nothing reads. The server exposes the page, its revision and the two artwork files. Treat the page as private. It includes usage and the accounts' ids, and can contain local paths and provider diagnostics.
 
-Most UI strings live in `L` in `quotidiguts.py`. New copy starts in Latin, with a comment right above it that has the word TODO and the intended meaning in English.
+Most UI strings live in `L` in `golemguts.py`. New copy starts in Latin, with a comment right above it that has the word TODO and the intended meaning in English.
 
 ## One source per service, no fallbacks
 
@@ -86,7 +86,7 @@ The small ring shows short-term usage. Tap for the percentage and the reset time
 
 Every row shows a `↺` free-reset pill: grayed out at `↺ 0` when reported zero or `↺ —` when unreported, orange when ≤ 7 days remain until the earliest reset expires, and red when ≤ 1 day remains. Expiry updates the count, tooltip and color live between polls. Claude's `↺ —` pill links directly to Claude's usage settings, because `/api/oauth/usage` doesn't tell the dashboard how many free resets there are. With `?cedar_ember=1` it answers `ineligible_reason: "surface"`: it turns down programs other than Anthropic's own, and the dashboard doesn't pretend to be one.
 
-A free reset makes a row more urgent only if its expiry date is known and comes before the row's own reset, and only while the row has something left. For instance, with 56% left on a week and a reset expiring in 24 hours (1 day), urgency is at least `(0.56 × 168 / 24) / 1`. A second reset expiring in 60 hours (2.5 days) gives at least `(1.56 × 168 / 60) / 2.5` to spend the first refill too. Redeeming a reset can replace the old weekly deadline. Quotidian never redeems one.
+A free reset makes a row more urgent only if its expiry date is known and comes before the row's own reset, and only while the row has something left. For instance, with 56% left on a week and a reset expiring in 24 hours (1 day), urgency is at least `(0.56 × 168 / 24) / 1`. A second reset expiring in 60 hours (2.5 days) gives at least `(1.56 × 168 / 60) / 2.5` to spend the first refill too. Redeeming a reset can replace the old weekly deadline. Golemetry never redeems one.
 
 Every row also shows an extra-usage pill beside the reset pill (`$0` grayed out for zero dollars or when unreported, `$27.75` for USD spend), linked to the provider's usage/billing page where one exists. Hover or focus for the cap and percentage when supplied.
 
@@ -135,14 +135,14 @@ A switch by the tool's own means (`/` → Switch account, `codex login`) overwri
 
 ## Editing the dashboard
 
-Save `quotidiguts.py` while the dashboard is running. A visible, idle tab checks the local server every two seconds and reloads when the new page is ready. A manual page reload also checks. An open Duet editor, an unsaved change of the settings, a drag or an outstanding request of a button delays automatic reloads.
+Save `golemguts.py` while the dashboard is running. A visible, idle tab checks the local server every two seconds and reloads when the new page is ready. A manual page reload also checks. An open Duet editor, an unsaved change of the settings, a drag or an outstanding request of a button delays automatic reloads.
 
-The server redraws the cached readings and keeps the original polling deadline. To exercise a changed provider reader immediately, click its refresh button. If loading the code or rendering the page fails, the terminal shows the traceback once for that save, and the old version stays. Correct the file and save again. The settings stay in force. Uploads follow the saved code and settings too. Changes to `quotidian.py` and `sharing.py` themselves take effect at a restart.
+The server redraws the cached readings and keeps the original polling deadline. To exercise a changed provider reader immediately, click its refresh button. If loading the code or rendering the page fails, the terminal shows the traceback once for that save, and the old version stays. Correct the file and save again. The settings stay in force. Uploads follow the saved code and settings too. Changes to `golemetry.py` and `sharing.py` themselves take effect at a restart.
 
 ## Known failure modes
 
 - A page without rows: neither the server nor this browser has any settings. Open `http://127.0.0.1:8765/` in the browser that keeps them (`localhost` counts as another site), or fill in the form.
-- A page without rows, and a reason beside "Advanced settings": the server didn't take the settings that this browser keeps, for instance because a service was taken out of `quotidiguts.py`, or because another program held `history.sqlite`. The form shows them. Reload the page, or correct them and press the button. A change to what the settings hold should bring the old ones along.
+- A page without rows, and a reason beside "Advanced settings": the server didn't take the settings that this browser keeps, for instance because a service was taken out of `golemguts.py`, or because another program held `history.sqlite`. The form shows them. Reload the page, or correct them and press the button. A change to what the settings hold should bring the old ones along.
 - A Claude row that shows a sign-in command: its login is missing, has run out, or belongs to another organization than the bar is labeled for. The error under the triangle says which. Run the command, then click `↻`. macOS may ask once for permission to read the Keychain item.
 - A Claude row whose error says that the token expired and quotes Claude Code: Claude Code was asked for a refresh and didn't do it, for instance because it could not reach its server. The error always ends with the sign-in command, which is needed only if the login itself no longer works.
 - `claude auth status` does not refresh an expired token in a folder it has already cached a profile for: given a made-up expired login, Claude Code 2.1.348 made no network connection (Dec 16). `claude -p /usage` does: on Dec 16 it replaced a real login marked expired with a token good for 8 more hours.
@@ -164,7 +164,7 @@ The server redraws the cached readings and keeps the original polling deadline. 
 
 Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a branch are left out. So are asserts (one that fails puts an error on the row, in the token table or in the terminal, or refuses a Duet entry), numbers held within bounds by `min` and `max`, lookups that may find nothing (`?.` in the script, `.get` with an empty default in Python), and the stylesheet's state rules and media queries.
 
-### quotidiguts.py: helpers and settings
+### golemguts.py: helpers and settings
 
 - `renewed`: a reading from before a reload keeps only the fields that the reloaded classes have.
 - `exhausted`: a window without a percentage is never used up.
@@ -178,7 +178,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `run_cli_json`: the error quotes stderr, or stdout when stderr is empty.
 - `make_card`: whatever a reader raises becomes the row's error. A `LoginError` brings its sign-in command along.
 
-### quotidiguts.py: logins and switching
+### golemguts.py: logins and switching
 
 - `JsonFile.read`, `KeychainItem.read`: no file, or no item, is no login.
 - `ClaudeSlot`: the Keychain on macOS, a file elsewhere. The default folder's item has no suffix. An empty slot holds no login and names no account, and storing one there starts from nothing.
@@ -191,7 +191,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `switch_login`: takes the tool that the account belongs to. The login in its slot is parked if there is one. When the account has no parked login, or one that has run out or belongs to another account, the tool's sign-in runs and the switch is tried once more. Any other failure, such as a login that Claude Code can't refresh, refuses the switch.
 - `switch_html`: a button on the rows of accounts that a tool can change to, a grayed-out pill on the others.
 
-### quotidiguts.py: readers
+### golemguts.py: readers
 
 - `check_extra_usage`: nothing to check without the object. Each of its three amounts is checked if it's there.
 - `parse_claude`: the windows are the top-level objects other than `extra_usage` that have the fields `utilization` and `resets_at`. The reset can be null. The shared week lasts from its reported start to its reset when both are known. The other windows whose name starts with `seven_day_` last seven days. The rest go by `CLAUDE_WINDOW_S`, and an unknown name has no length. Null `limits`, and missing or null shares, count as empty lists. Only a limit with a scope gets a window of its own, seven days long in the group `weekly` and otherwise of unknown length. Its share is checked if it has one. A weekly Fable limit must have the shared week beside it and be half of it.
@@ -212,7 +212,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `format_duet_edit`: strips zeros only after a decimal point.
 - `readers`: the accounts in the settings, and those of the three single-account services that `other` names.
 
-### quotidiguts.py: ranking, pills, history, graphs
+### golemguts.py: ranking, pills, history, graphs
 
 - `window_start`, `ideal_pct`: unknown unless both the reset and the length are known.
 - `urgency`: none at 100%, infinite once the reset has passed. Free resets that expire before the reset count as deadlines too.
@@ -231,7 +231,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `_plot`: if the latest reading lies inside the period, the whole period with the red line and the week before, but no readings from before its start. Otherwise just the readings. A single moment goes in the middle.
 - `waste_html`: the axis ends at the first of 100%, 200%, 500%, 1,000% and so on that holds the total.
 
-### quotidiguts.py: page and server
+### golemguts.py: page and server
 
 - `bar_meta`: Claude and Codex rows are named after their account: by its `short` name, else by what the provider calls it, else by its folder. A Codex window other than the week adds its own name, such as `5h`. A window that the code has no label for, such as Claude's `seven_day_opus`, goes by the provider's name for it, in gray.
 - `usual_windows`: the bars that `BAR_META` has for the service.
@@ -269,9 +269,9 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - The settings: the button sends the whole form, unless a required entry is empty. An entry without text is left out. The browser keeps what the server has accepted. A refusal shows its reason beside the title. `×` takes out the account it belongs to. When the page loads, the form shows the server's settings. If the server has none and this browser has some, it shows those, and they are sent. The button works only on the dashboard's own server.
 - The Duet entry: Escape or a click elsewhere closes it, though not while it is being saved. Enter saves, but a second Enter meanwhile does nothing. A refused entry stays open and shakes.
 
-### quotidian.py
+### golemetry.py
 
-- `make_handler`: the code is loaded again only when `quotidiguts.py` was saved since the last look. If that fails, or if the new code can't draw the page, the old code stays in place.
+- `make_handler`: the code is loaded again only when `golemguts.py` was saved since the last look. If that fails, or if the new code can't draw the page, the old code stays in place.
 - `main`: uploads start only if there is a `publish.json`. Ctrl-C ends the server quietly. The port is given back in any case. The file's last lines run `main` only when it is started as a program, not when the quals import it.
 
 ### sharing.py
@@ -291,12 +291,12 @@ For the human to decide, most with a recommendation. Until then the code does wh
 3. A row whose login has run out shows the command to copy. A click could run the sign-in itself, as a switch already does. Recommended.
 4. Rows without a five-hour limit have no ring, although rule 12 prefers graying out to hiding. Recommended: leave it so, since a gray ring already means a five-hour limit at 0%.
 5. Saving a Duet number rereads all seven services. Recommended: only Duet.
-6. A change to `quotidian.py` or `sharing.py` goes unnoticed until a restart. An assert could make the server fail loudly instead, but then every save of those files takes the page down. No recommendation.
+6. A change to `golemetry.py` or `sharing.py` goes unnoticed until a restart. An assert could make the server fail loudly instead, but then every save of those files takes the page down. No recommendation.
 7. `dashboard.html` is written on every redraw and read back for every visit. If nobody opens it directly, the server could keep the page in memory, with a few branches fewer. Recommended in that case.
 8. Everybody has to make extra logins for the dashboard. People with one account per tool could let it read the tools' own logins in `~/.claude` and `~/.codex`, but then a bar follows whichever account the tool is signed in to. Undecided.
 9. The last three boxes of the settings pick which of Claude Duet, Antigravity and Copilot to show (`other` in the code). An agent added that choice without asking. Keep it, since others won't have all three.
 10. Quota that other models have taken from Fable is called `lost` in the code and "unusable" in `README.md`. Recommended: one word, the human's.
-11. Names in the code that nobody approved: service (one account at one provider), card (one reading of a service), as-of (the time at which its numbers were true), burst, benefits, pool, budget, sweep, plans, trend, slug, packet, receiver, parked, slot, `settled` (the server has settings), `edition` (what a page was drawn from: the code and the settings), `lone` (in uploads: a short limit that has a row of its own), `patience` (how many more failures a row keeps to itself), and the routes `/switch/<service>` and `/settings`. The code defines each where it first uses it. Renaming is cheapest before anybody publishes, since uploads and a column of `history.sqlite` (`service`) depend on some of them.
+11. Names in the code that nobody approved: `golemguts` (what `golemetry.py` is a wrapper for), service (one account at one provider), card (one reading of a service), as-of (the time at which its numbers were true), burst, benefits, pool, budget, sweep, plans, trend, slug, packet, receiver, parked, slot, `settled` (the server has settings), `edition` (what a page was drawn from: the code and the settings), `lone` (in uploads: a short limit that has a row of its own), `patience` (how many more failures a row keeps to itself), and the routes `/switch/<service>` and `/settings`. The code defines each where it first uses it. Renaming is cheapest before anybody publishes, since uploads and a column of `history.sqlite` (`service`) depend on some of them.
 12. "idle" after a negative countdown was left undecided in prompt 145 of `sourcery.html`.
 13. A click on a countdown sets its alarm and also pins its tooltip, because on a phone nothing else shows it. With a mouse, no other tooltip opens then until the next click or Escape. Recommended: leave it so.
 14. `parse_claude` checks the rows of `seven_day_breakdown`, which nothing uses. A change there would make every reading of the Claude accounts fail. Recommended: drop the checks along with the part of `test_zero_duration_breakdown_and_bool_limit_index_fail_loudly` that covers them.
@@ -306,7 +306,7 @@ For the human to decide, most with a recommendation. Until then the code does wh
 18. `test_minimal_ui_models_colors_ordering_and_strict_visible_text` also forbids four strings in tooltips and in closed sections: `Claude Code`, `Chats`, `five_hour` and `5h`. Recommended: allow them there.
 19. Nothing reads the services while no tab is visible, so whatever is used between the last look and a reset counts as waste. From Dec 17 to 22, 62% of the time lay in gaps of more than half an hour. The server could poll every five minutes by itself, as it does when uploads are on. Recommended, although the providers' CLIs would then run all day. Smaller: let hidden tabs poll too.
 20. A free reset that expires without being used isn't counted as waste, although it is worth up to one more bar. The personal Codex account has one that expires on Dec 25 at 9:54 PM. No recommendation.
-21. The public page, `/` and `/alice`, has run only on this machine. To go live it needs a host with Python 3.11 or later and a DNS record. It leaves out services that haven't been read since `quotidian.py` was started, and a week that nobody has started has no countdown there if its last reset passed before the first upload.
+21. The public page, `/` and `/alice`, has run only on this machine. To go live it needs a host with Python 3.11 or later and a DNS record. It leaves out services that haven't been read since `golemetry.py` was started, and a week that nobody has started has no countdown there if its last reset passed before the first upload.
 22. A finger that starts to scroll on a row's name moves the row instead, because the whole name is the handle. On the laptop nobody notices, and the public page is where phones would. Recommended before it goes live: let a finger drag only by the colored dot, although that is only 7 pixels wide.
 23. The quals' sample accounts still have the names of the human's own, such as METU, and three comments in `quals.py` about generalizing them point to the README. Recommended: neutral names, in a commit of its own, because that changes about 170 committed lines.
 

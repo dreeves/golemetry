@@ -14,8 +14,8 @@ from unittest import mock
 
 import quals
 from quals import NOW, AGY_FIXTURE, CLAUDE_FIXTURE, FRESH, Home, browser_dom, browser_posts, fake_fetch
-import quotidian
-import quotidiguts as ud
+import golemetry
+import golemguts as ud
 
 
 def inspect_page(cards, checks):
@@ -294,7 +294,7 @@ class DashboardQuals(unittest.TestCase):
         reads = {fast: lambda: quals.OutputQuals.codex_week(fast, next(values)), slow: wait}
         with Home().env(), mock.patch.object(ud, "readers", return_value=reads), mock.patch.object(ud, "now", return_value=NOW):
             stale = NOW - dt.timedelta(seconds=ud.POLL_S)
-            handler = quotidian.make_handler([quals.OutputQuals.codex_week(s, 3) for s in reads], stale)
+            handler = golemetry.make_handler([quals.OutputQuals.codex_week(s, 3) for s in reads], stale)
             results = {}
 
             def click(service):
@@ -784,7 +784,7 @@ class DashboardQuals(unittest.TestCase):
         seen = []
         with Home().env(), mock.patch.object(ud, "now", return_value=later), \
                 mock.patch.object(ud, "readers", return_value={"OpenAI Codex": lambda: next(replies)}):
-            handler = quotidian.make_handler(*ud.write_dashboard([week(35, NOW)]))
+            handler = golemetry.make_handler(*ud.write_dashboard([week(35, NOW)]))
             for _ in range(2):
                 quals.OutputQuals.send_bytes(handler, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
                 page = quals.OutputQuals.send_bytes(handler, b"GET / HTTP/1.0\r\n\r\n")[2].decode()
@@ -816,7 +816,7 @@ class DashboardQuals(unittest.TestCase):
         seen = []
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value={"OpenAI Codex": read}):
-            handler = quotidian.make_handler()
+            handler = golemetry.make_handler()
             for clock.return_value, (route, _) in zip(times, steps):
                 # Only /duet reads the body.
                 request = f"POST {route} HTTP/1.0\r\nX-Refresh: 1\r\nContent-Length: 5\r\n\r\n5/100"
@@ -927,7 +927,7 @@ class DashboardQuals(unittest.TestCase):
         replies, seen = iter([reading(1), reading(-2), reading(0, burst=7)]), []
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW), \
                 mock.patch.object(ud, "readers", return_value={"OpenAI Codex": lambda: next(replies)}):
-            handler = quotidian.make_handler(*ud.write_dashboard([reading(0)]))
+            handler = golemetry.make_handler(*ud.write_dashboard([reading(0)]))
             for _ in range(3):
                 quals.OutputQuals.send_bytes(handler, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
                 page = quals.OutputQuals.send_bytes(handler, b"GET / HTTP/1.0\r\n\r\n")[2].decode()
@@ -951,7 +951,7 @@ class DashboardQuals(unittest.TestCase):
             return before(card, windows=[before(w) for w in card.windows], benefits=before(card.benefits), tokens=before(card.tokens))
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW), \
                 mock.patch.object(ud, "readers", return_value={"Claude Duet": ud.duet_card, "OpenAI Codex": lambda: codex(36)}):
-            handler = quotidian.make_handler([codex(35)], NOW)
+            handler = golemetry.make_handler([codex(35)], NOW)
             shown = []
             for service in ("Claude Duet", "OpenAI Codex"):
                 code = quals.OutputQuals.send_bytes(handler, f"POST {ud.refresh_path(service)} HTTP/1.0\r\nX-Refresh: 1\r\n\r\n".encode())[0]
@@ -999,7 +999,7 @@ class DashboardQuals(unittest.TestCase):
                          [[False, False], True, True, True])
 
     def test_saved_change_reaches_an_idle_tab(self):
-        """Replicata: save quotidiguts.py while a tab is open. Do it again while the Duet entry is open in the tab, and with a
+        """Replicata: save golemguts.py while a tab is open. Do it again while the Duet entry is open in the tab, and with a
         server that answers the tab's question with an error.
         Expectata: the first tab reloads within seconds, once. The other two stay as they are.
         Resultata if red: a change needs a reload by hand, or takes away what is being typed, or the tab reloads forever."""

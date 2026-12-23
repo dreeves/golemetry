@@ -6,7 +6,7 @@ import re
 import tempfile
 import unittest
 
-import quotidiguts as q
+import golemguts as guts
 from quals import browser_dom, clock_set_to
 
 
@@ -15,18 +15,18 @@ HOUR = dt.timedelta(hours=1)
 
 
 def reading(hours, used, *, service="OpenAI Codex", reset=168):
-    return q.Card(service, [q.Window("168h", used, START + reset * HOUR, 168 * 3600)], START + hours * HOUR)
+    return guts.Card(service, [guts.Window("168h", used, START + reset * HOUR, 168 * 3600)], START + hours * HOUR)
 
 
 def piece(card, history=None, extra=""):
     w = card.windows[0]
-    return q.disclosure(card, w, q.bar_meta(card, w.name)[0], history, extra)
+    return guts.disclosure(card, w, guts.bar_meta(card, w.name)[0], history, extra)
 
 
 def inspect(parts, expression):
-    page = (f'<!doctype html><html><head><meta charset="utf-8"><style>:root{{--font:system-ui}}{q.GRAPH_CSS}</style></head><body>'
+    page = (f'<!doctype html><html><head><meta charset="utf-8"><style>:root{{--font:system-ui}}{guts.GRAPH_CSS}</style></head><body>'
             f'<main style="width:210px;margin-left:24px;--accent:#236cdf;--bg:white">{parts}</main>'
-            f'<script>{q.GRAPH_JS}</script></body></html>')
+            f'<script>{guts.GRAPH_JS}</script></body></html>')
     checks = ('<output></output><script>document.querySelector("output").textContent = '
               f'JSON.stringify((() => {{ {expression} }})());</script>')
     return json.loads(re.search(r'<output>(.*?)</output>', browser_dom(page, START, checks))[1])
@@ -39,15 +39,15 @@ class GraphQuals(unittest.TestCase):
         Resultata if red: another account, duplicate, invented zero or old quota enters a graph."""
         a, b = reading(1, 7.35), reading(1, 15, service="Codex METU")
         with tempfile.TemporaryDirectory() as d:
-            q.record_history(d, [a, b])
-            q.record_history(d, [a, b])
-            q.record_history(d, [q.Card(a.service, [], START + 2 * HOUR, error="x")])
+            guts.record_history(d, [a, b])
+            guts.record_history(d, [a, b])
+            guts.record_history(d, [guts.Card(a.service, [], START + 2 * HOUR, error="x")])
             a = reading(3, 12)
-            a.windows.append(q.Window("5h", 99, START + 5 * HOUR, 18000, burst=True))
-            history = q.record_history(d, [a, b])
+            a.windows.append(guts.Window("5h", 99, START + 5 * HOUR, 18000, burst=True))
+            history = guts.record_history(d, [a, b])
             self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[7.35, 12], [15]])
             a = reading(169, 2, reset=336)
-            history = q.record_history(d, [a, b])
+            history = guts.record_history(d, [a, b])
             self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[2], [15]])
 
     def test_reading_without_a_percentage(self):
@@ -56,7 +56,7 @@ class GraphQuals(unittest.TestCase):
         Resultata if red: the poll after it, or every one until the reset, ends in an error."""
         with tempfile.TemporaryDirectory() as d:
             for hours, pct in ((1, 10), (2, None), (3, 12)):
-                history = q.record_history(d, [reading(hours, pct)])
+                history = guts.record_history(d, [reading(hours, pct)])
         self.assertEqual([[p for _, p in seq] for seq in history.values()], [[10, 12]])
 
     def test_reset_time_that_wobbles(self):
@@ -68,19 +68,19 @@ class GraphQuals(unittest.TestCase):
             for hours, seconds in ((1, 0), (2, 2), (3, 0), (4, 1)):
                 card = reading(hours, hours)
                 card.windows[0].resets_at += dt.timedelta(seconds=seconds)
-                history = q.record_history(d, [card])
+                history = guts.record_history(d, [card])
         self.assertEqual([[p for _, p in seq] for seq in history.values()], [[1, 2, 3, 4]])
 
     def test_split(self):
         """Replicata: the same Claude login starts reporting a split budget midweek.
         Expectata: each half starts with its own usage, excluding losses.
         Resultata if red: the weekly pool is graphed as non-Fable or losses as Fable use."""
-        week = q.Window("seven_day", 80, START + 168 * HOUR, 604800)
-        a = q.Card("Claude plan", [week], START + HOUR)
+        week = guts.Window("seven_day", 80, START + 168 * HOUR, 604800)
+        a = guts.Card("Claude plan", [week], START + HOUR)
         with tempfile.TemporaryDirectory() as d:
-            q.record_history(d, [a])
-            b = q.Card(a.service, [week, q.Window("Fable weekly", 40, week.resets_at, 604800)], START + 2 * HOUR)
-            history = q.record_history(d, [q.dashboard_card(b)])
+            guts.record_history(d, [a])
+            b = guts.Card(a.service, [week, guts.Window("Fable weekly", 40, week.resets_at, 604800)], START + 2 * HOUR)
+            history = guts.record_history(d, [guts.dashboard_card(b)])
             self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[40], [120]])
 
     def test_plot(self):
@@ -89,9 +89,9 @@ class GraphQuals(unittest.TestCase):
         Actual observations start at 25% elapsed and finish at 75%. The selected value is accessible.
         Resultata if red: a fictitious line starts at zero, or the target or readings drift."""
         with tempfile.TemporaryDirectory() as d:
-            q.record_history(d, [reading(42, 24.5)])
+            guts.record_history(d, [reading(42, 24.5)])
             a = reading(126, 125)
-            markup = piece(a, q.record_history(d, [a]), '<span id="extra">42</span>')
+            markup = piece(a, guts.record_history(d, [a]), '<span id="extra">42</span>')
         result = inspect(markup, """
             const d = document.querySelector("details"), s = d.querySelector("summary");
             const closed = !d.open;
@@ -120,7 +120,7 @@ class GraphQuals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for t, p in ((1, 11), (2, 25), (4, 44), (140, 83)):
                 card = reading(t, p)
-                history = q.record_history(d, [card])
+                history = guts.record_history(d, [card])
             markup = piece(card, history)
         result = inspect(markup, """
             document.querySelector("summary").click();
@@ -138,8 +138,8 @@ class GraphQuals(unittest.TestCase):
         """Replicata: expand Duet with a single reading and another row with a missing login.
         Expectata: both disclose details. Only Duet plots a point and neither invents a reset.
         Resultata if red: untimed usage gets a misleading deadline or blank graph."""
-        duet = q.Card("Claude Duet", [q.Window("credit", 55, None)], START)
-        missing = q.Card("Claude plan", [q.Window("missing", None, None)], START, error="x")
+        duet = guts.Card("Claude Duet", [guts.Window("credit", 55, None)], START)
+        missing = guts.Card("Claude plan", [guts.Window("missing", None, None)], START, error="x")
         values = inspect(piece(duet) + piece(missing, extra='<span id="help"></span>'), """
             return Array.from(document.querySelectorAll("details"), d => {
                 d.querySelector("summary").click();
@@ -160,7 +160,7 @@ class GraphQuals(unittest.TestCase):
             a.dispatchEvent(new Event("toggle"));
             a.removeAttribute("open");
             main.innerHTML = b.outerHTML + a.outerHTML;
-        """ + q.GRAPH_JS + """
+        """ + guts.GRAPH_JS + """
             return Array.from(document.querySelectorAll("details"), d => d.open);
         """)
         self.assertEqual(flags, [False, True])
@@ -183,8 +183,8 @@ class GraphQuals(unittest.TestCase):
         a full three days earlier and the corresponding pace and rank disagree."""
         from quals import CLAUDE_FIXTURE, NOW, iso
         data = dict(CLAUDE_FIXTURE, seven_day_breakdown={"window_started_at": iso(-26), "rows": []})
-        windows, _ = q.parse_claude(data)
-        page = q.html_page([q.Card("Claude plan", windows, NOW)], at=NOW)
+        windows, _ = guts.parse_claude(data)
+        page = guts.html_page([guts.Card("Claude plan", windows, NOW)], at=NOW)
         starts = re.findall(r'<figure [^>]*data-start="(\d+)"', page.split("<footer")[0])
         self.assertEqual(starts, [str(int((NOW - 26 * HOUR).timestamp() * 1000))] * 2)
 
@@ -195,9 +195,9 @@ class GraphQuals(unittest.TestCase):
         the accent dot visible, and resets on mouse pointerleave.
         Resultata if red: future/past scrubbing fails, invents a stale %, misplaces the red dot, or overflows."""
         with tempfile.TemporaryDirectory() as d:
-            q.record_history(d, [reading(42, 24.5)])
+            guts.record_history(d, [reading(42, 24.5)])
             a = reading(126, 125)
-            markup = piece(a, q.record_history(d, [a]))
+            markup = piece(a, guts.record_history(d, [a]))
         self.assertNotIn("<figcaption", markup)
         result = inspect(markup, """
             const d = document.querySelector("details");
@@ -262,7 +262,7 @@ class GraphQuals(unittest.TestCase):
         keyboard reach 0%/100% endpoints; untimed chart shows its centered timestamp in .dates and never grays out.
         Resultata if red: the sole reading disappears or becomes unreachable, or Duet loses its date at rest."""
         timed = reading(33.6, 12)  # 20% of 168h
-        duet = q.Card("Claude Duet", [q.Window("credit", 55, None)], START)
+        duet = guts.Card("Claude Duet", [guts.Window("credit", 55, None)], START)
         result = inspect(piece(timed) + piece(duet), """
             const [d1, d2] = document.querySelectorAll("details");
             d1.querySelector("summary").click();
@@ -303,9 +303,9 @@ class GraphQuals(unittest.TestCase):
         Resultata if red: focus clobbers the tapped point, ArrowLeft skips a sample, touch readout
         vanishes under finger, scroll leaves ghost callouts, or callout can't dismiss."""
         with tempfile.TemporaryDirectory() as d:
-            q.record_history(d, [reading(42, 24.5)])
+            guts.record_history(d, [reading(42, 24.5)])
             a = reading(126, 80)
-            markup = piece(a, q.record_history(d, [a]))
+            markup = piece(a, guts.record_history(d, [a]))
         result = inspect(markup, """
             const d = document.querySelector("details");
             d.querySelector("summary").click();
@@ -346,7 +346,7 @@ class GraphQuals(unittest.TestCase):
         Resultata if red: the readout stays where the finger first was, or each look at a graph leaves a line."""
         card = reading(84, 60)
         samples = [((START + h * HOUR).timestamp(), p) for h, p in [(21, 10), (42, 30), (84, 60)]]
-        followed, lines = inspect(piece(card, {q.history_key(card, card.windows[0]): samples}), """
+        followed, lines = inspect(piece(card, {guts.history_key(card, card.windows[0]): samples}), """
           document.querySelector('summary').click();
           const p = document.querySelector('.plot'), box = p.getBoundingClientRect();
           p.setPointerCapture = () => {};
@@ -391,7 +391,7 @@ class GraphQuals(unittest.TestCase):
         Resultata if red: the readout stays where it was on the wide screen, and the phone shrinks the whole page to 70%
         to make room for it."""
         card = reading(150, 80)
-        samples = {q.history_key(card, card.windows[0]): [((START + h * HOUR).timestamp(), p) for h, p in [(42, 24), (150, 80)]]}
+        samples = {guts.history_key(card, card.windows[0]): [((START + h * HOUR).timestamp(), p) for h, p in [(42, 24), (150, 80)]]}
         over = inspect(piece(card, samples), """
             const main = document.querySelector("main"), plot = document.querySelector(".plot");
             const over = () => plot.querySelector(".callout").getBoundingClientRect().right - plot.getBoundingClientRect().right;
@@ -422,37 +422,37 @@ class GraphQuals(unittest.TestCase):
         old_reset = START + 168 * HOUR
         after = old_reset + 2 * HOUR
         future_codex = after + 48 * HOUR
-        pre_agy = q.Card("Antigravity", [
-            q.Window("Claude and GPT models weekly", 100.0, old_reset, duration_s=168 * 3600, group="Claude and GPT models"),
-            q.Window("Gemini Models weekly", 60.0, old_reset + 24 * HOUR, duration_s=168 * 3600, group="Gemini Models"),
+        pre_agy = guts.Card("Antigravity", [
+            guts.Window("Claude and GPT models weekly", 100.0, old_reset, duration_s=168 * 3600, group="Claude and GPT models"),
+            guts.Window("Gemini Models weekly", 60.0, old_reset + 24 * HOUR, duration_s=168 * 3600, group="Gemini Models"),
         ], old_reset - HOUR)
-        pre_codex = q.Card("OpenAI Codex", [q.Window("168h", 40.0, future_codex, duration_s=168 * 3600)], old_reset - HOUR)
-        duet = q.Card("Claude Duet", [q.Window("credit", 12.0, None)], after)
-        post_agy = q.Card("Antigravity", [
-            q.Window("Claude and GPT models weekly", 0.0, None, duration_s=168 * 3600, group="Claude and GPT models"),
-            q.Window("Claude and GPT models 5h", 0.0, None, duration_s=5 * 3600, burst=True, group="Claude and GPT models"),
-            q.Window("Gemini Models weekly", 70.0, old_reset + 24 * HOUR, duration_s=168 * 3600, group="Gemini Models"),
+        pre_codex = guts.Card("OpenAI Codex", [guts.Window("168h", 40.0, future_codex, duration_s=168 * 3600)], old_reset - HOUR)
+        duet = guts.Card("Claude Duet", [guts.Window("credit", 12.0, None)], after)
+        post_agy = guts.Card("Antigravity", [
+            guts.Window("Claude and GPT models weekly", 0.0, None, duration_s=168 * 3600, group="Claude and GPT models"),
+            guts.Window("Claude and GPT models 5h", 0.0, None, duration_s=5 * 3600, burst=True, group="Claude and GPT models"),
+            guts.Window("Gemini Models weekly", 70.0, old_reset + 24 * HOUR, duration_s=168 * 3600, group="Gemini Models"),
         ], after)
-        post_codex = q.Card("OpenAI Codex", [q.Window("168h", 0.0, None, duration_s=168 * 3600)], after)
+        post_codex = guts.Card("OpenAI Codex", [guts.Window("168h", 0.0, None, duration_s=168 * 3600)], after)
         cards = [post_agy, post_codex, duet]
         with tempfile.TemporaryDirectory() as d:
-            q.record_history(d, [pre_agy, pre_codex, duet])
-            history = q.record_history(d, cards)
-            deadlines = q.prior_deadlines(d, after)
+            guts.record_history(d, [pre_agy, pre_codex, duet])
+            history = guts.record_history(d, cards)
+            deadlines = guts.prior_deadlines(d, after)
         self.assertEqual(deadlines, {("Antigravity", "Claude and GPT models weekly", False): old_reset})
         self.assertEqual(history[("Antigravity", "Claude and GPT models weekly", False)], [(after.timestamp(), 0.0)])
-        page = q.html_page(cards, at=after, history=history, deadlines=deadlines)
+        page = guts.html_page(cards, at=after, history=history, deadlines=deadlines)
         rows = OutputQuals.rows(page)
         self.assertEqual(list(rows), ["Antigravity Opus/GPT", "Gemini", "Codex", "Claude Duet"])
         self.assertNotIn('class="target"', rows["Antigravity Opus/GPT"])
-        muted = f'— {q.L["reset_suffix"]}' if q.L["reset_suffix"] else "—"
+        muted = f'— {guts.L["reset_suffix"]}' if guts.L["reset_suffix"] else "—"
         self.assertIn(f'class="reset is-muted">{muted}</span>', rows["Codex"])
         self.assertIn(f'class="reset is-muted">{muted}</span>', rows["Claude Duet"])
         dom = browser_dom(page, after)
         dom_rows = OutputQuals.rows(dom)
-        idle_tail = f' {q.L["idle_suffix"]}' if q.L["idle_suffix"] else ""
+        idle_tail = f' {guts.L["idle_suffix"]}' if guts.L["idle_suffix"] else ""
         self.assertIn(f"−2h\u20090m\u20090s</time>{idle_tail}</span>", dom_rows["Antigravity Opus/GPT"])
-        self.assertIn(q.L["idle_tip"], dom_rows["Antigravity Opus/GPT"])
+        self.assertIn(guts.L["idle_tip"], dom_rows["Antigravity Opus/GPT"])
         self.assertIn('class="now" style="left:100.0%"', dom_rows["Antigravity Opus/GPT"])
 
     def test_idle_time_counts_from_the_end_of_the_last_clock(self):
@@ -469,9 +469,9 @@ class GraphQuals(unittest.TestCase):
                 ("in use, reset unknown", [(170, 5, None), (200, 10, None)], [])):
             with self.subTest(clock=clock), tempfile.TemporaryDirectory() as d:
                 for hours, used, reset in [(100, 90, 168), *readings]:
-                    card = q.Card("OpenAI Codex", [q.Window("168h", used, reset and START + reset * HOUR, 168 * 3600)], START + hours * HOUR)
-                    q.record_history(d, [card])
-                self.assertEqual([(t - START) / HOUR for t in q.prior_deadlines(d, card.as_of).values()], end)
+                    card = guts.Card("OpenAI Codex", [guts.Window("168h", used, reset and START + reset * HOUR, 168 * 3600)], START + hours * HOUR)
+                    guts.record_history(d, [card])
+                self.assertEqual([(t - START) / HOUR for t in guts.prior_deadlines(d, card.as_of).values()], end)
 
     def test_idle_time_is_a_period_of_its_own(self):
         """Replicata: nobody starts the week for a day. Then it runs, reaches 90% and resets, and again nobody starts it.
@@ -480,8 +480,8 @@ class GraphQuals(unittest.TestCase):
         end = START + 192 * HOUR
         with tempfile.TemporaryDirectory() as d:
             for hours, used, reset in ((1, 0, None), (20, 0, None), (24, 1, end), (191, 90, end), (193, 0, None), (200, 0, None)):
-                card = q.Card("OpenAI Codex", [q.Window("168h", used, reset, 168 * 3600)], START + hours * HOUR)
-                [samples] = q.record_history(d, [card]).values()
+                card = guts.Card("OpenAI Codex", [guts.Window("168h", used, reset, 168 * 3600)], START + hours * HOUR)
+                [samples] = guts.record_history(d, [card]).values()
         self.assertEqual(samples, [((START + hours * HOUR).timestamp(), 0) for hours in (193, 200)])
 
 
@@ -493,12 +493,12 @@ class ClockQuals(unittest.TestCase):
         Expectata: all four dates are in New York's time, from 8 PM on Dec 17 to 8 PM on Dec 18.
         Resultata if red: one page has two clocks, or everybody outside one time zone has to convert every date."""
         at = dt.datetime(2026, 12, 18, 1, tzinfo=dt.UTC)
-        card = q.Card("OpenAI Codex", [q.Window("168h", 40.0, at + 24 * HOUR, 168 * 3600),
-                                       q.Window("5h", 10.0, at + 2 * HOUR, 5 * 3600, burst=True)], at,
-                      benefits=q.Benefits(1, (at + 3 * HOUR,)))
-        samples = {q.history_key(card, card.windows[0]): [((at - 24 * HOUR).timestamp(), 10), (at.timestamp(), 40)]}
+        card = guts.Card("OpenAI Codex", [guts.Window("168h", 40.0, at + 24 * HOUR, 168 * 3600),
+                                          guts.Window("5h", 10.0, at + 2 * HOUR, 5 * 3600, burst=True)], at,
+                         benefits=guts.Benefits(1, (at + 3 * HOUR,)))
+        samples = {guts.history_key(card, card.windows[0]): [((at - 24 * HOUR).timestamp(), 10), (at.timestamp(), 40)]}
         with clock_set_to("UTC"):
-            page = q.html_page([card], at=at, history=samples)
+            page = guts.html_page([card], at=at, history=samples)
         with clock_set_to("America/New_York"):
             dom = browser_dom(page, at, """<output></output><script>
               document.querySelector(".row summary").click();
@@ -517,7 +517,7 @@ class ProjectionQuals(unittest.TestCase):
         Expectata: the resting marker leaves the preceding stroke visible without a halo.
         Resultata if red: the marker paints over the most recent change."""
         card = reading(84, 60)
-        key = q.history_key(card, card.windows[0])
+        key = guts.history_key(card, card.windows[0])
         samples = [(card.as_of.timestamp()-300, 55), (card.as_of.timestamp(), 60)]
         size, shadow = inspect(piece(card, {key: samples}), """
           document.querySelector('summary').click();
@@ -533,7 +533,7 @@ class ProjectionQuals(unittest.TestCase):
         Resultata if red: snapping to either sample changes the answer or leaves a stale line."""
         card = reading(84, 60)
         samples = [((START + h * HOUR).timestamp(), p) for h, p in [(21, 10), (63, 30), (84, 60)]]
-        key = q.history_key(card, card.windows[0])
+        key = guts.history_key(card, card.windows[0])
         result = inspect(piece(card, {key: samples}), """
           document.querySelector('summary').click();
           const p = document.querySelector('.plot');
@@ -574,7 +574,7 @@ class ProjectionQuals(unittest.TestCase):
         Resultata if red: it leaves the graph, or shows use below zero."""
         card = reading(84, 20)
         samples = [((START + h * HOUR).timestamp(), p) for h, p in [(42, 60), (84, 20)]]
-        end, readout = inspect(piece(card, {q.history_key(card, card.windows[0]): samples}), """
+        end, readout = inspect(piece(card, {guts.history_key(card, card.windows[0]): samples}), """
           document.querySelector('summary').click();
           const p = document.querySelector('.plot');
           for (const key of ['ArrowLeft', 'Enter', 'End']) p.dispatchEvent(new KeyboardEvent('keydown', {key}));
@@ -593,7 +593,7 @@ class ProjectionQuals(unittest.TestCase):
         window = card.windows[0]
         window.lost_pct = 10.4
         samples = [((START + h * HOUR).timestamp(), p) for h, p in [(42, 0), (84, 40)]]
-        level, readout = inspect(piece(card, {q.history_key(card, window): samples}), """
+        level, readout = inspect(piece(card, {guts.history_key(card, window): samples}), """
           document.querySelector('summary').click();
           const p = document.querySelector('.plot');
           for (const key of ['ArrowLeft', 'Enter', 'End']) p.dispatchEvent(new KeyboardEvent('keydown', {key}));
@@ -607,9 +607,9 @@ class ProjectionQuals(unittest.TestCase):
         Expectata: no dotted line.
         Resultata if red: a line from there to the latest reading, which says nothing. No click past that reading is
         possible, so it can't be taken away again with the mouse, and it is back after every reload."""
-        duet = q.Card("Claude Duet", [q.Window("credit", 60, None)], START + 84 * HOUR)
+        duet = guts.Card("Claude Duet", [guts.Window("credit", 60, None)], START + 84 * HOUR)
         samples = [((START + h * HOUR).timestamp(), p) for h, p in [(21, 10), (63, 30), (84, 60)]]
-        lines = inspect(piece(duet, {q.history_key(duet, duet.windows[0]): samples}), """
+        lines = inspect(piece(duet, {guts.history_key(duet, duet.windows[0]): samples}), """
           document.querySelector('summary').click();
           const plot = document.querySelector('.plot'), box = plot.getBoundingClientRect();
           return [.1, .5, .9].map(part => {
@@ -626,7 +626,7 @@ class ProjectionQuals(unittest.TestCase):
         Resultata if red: the projection spills out of the plot or divides by zero."""
         card = reading(84, 30)
         samples = [((START + h * HOUR).timestamp(), p) for h, p in [(42, 20), (63, 30), (84, 30)]]
-        key = q.history_key(card, card.windows[0])
+        key = guts.history_key(card, card.windows[0])
         lines = inspect(piece(card, {key: samples}), """
           document.querySelector('summary').click();
           const p = document.querySelector('.plot');
@@ -645,11 +645,11 @@ class PreviousWeekQuals(unittest.TestCase):
     def page(prior, current):
         from pathlib import Path
         from unittest import mock
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(q, "data_dir", return_value=folder), \
-                mock.patch.object(q, "active_services", return_value=set()), mock.patch.object(q, "now", return_value=current.as_of):
-            q.record_history(folder, map(q.dashboard_card, prior))
-            q.write_dashboard([current])
-            return Path(q.html_path()).read_text()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(guts, "data_dir", return_value=folder), \
+                mock.patch.object(guts, "active_services", return_value=set()), mock.patch.object(guts, "now", return_value=current.as_of):
+            guts.record_history(folder, map(guts.dashboard_card, prior))
+            guts.write_dashboard([current])
+            return Path(guts.html_path()).read_text()
 
     @staticmethod
     def traces(page):
@@ -696,9 +696,9 @@ class PreviousWeekQuals(unittest.TestCase):
         for current in (monthly, reading(380, 10, reset=504), reading(210, 10, reset=400)):
             self.assertEqual(self.traces(self.page(old, current)), [])
         def claude(t, reset):
-            return q.Card("Claude plan", [q.Window("seven_day", 20, START + reset * HOUR, 604800)], START + t * HOUR)
+            return guts.Card("Claude plan", [guts.Window("seven_day", 20, START + reset * HOUR, 604800)], START + t * HOUR)
         split = claude(210, 336)
-        split.windows.append(q.Window("Fable weekly", 30, START + 336 * HOUR, 604800))
+        split.windows.append(guts.Window("Fable weekly", 30, START + 336 * HOUR, 604800))
         self.assertEqual(self.traces(self.page([claude(10, 168), claude(20, 168)], split)), [])
 
     def test_comparison_is_background(self):

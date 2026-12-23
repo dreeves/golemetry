@@ -11,9 +11,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import quotidiguts as q
+import golemguts as guts
 
-ORIGIN = "https://quotidian.dreev.es"
+ORIGIN = "https://golemetry.dreev.es"
 MAX_BYTES = 65536
 
 
@@ -48,7 +48,7 @@ def start(handler, slug, key):
                 publish(handler, slug, key)
             except Exception:
                 traceback.print_exc()
-            time.sleep(q.POLL_S)
+            time.sleep(guts.POLL_S)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -67,9 +67,9 @@ def unpack(rows):
         require(type(data) is list and len(data) == 3 and type(burst) is bool, label, data, burst)
         pct, reset, duration = data
         used = None if pct is None else number(label, pct, 1e6)
-        at = None if reset is None else q.epoch(number(label, reset, 1e11))
+        at = None if reset is None else guts.epoch(number(label, reset, 1e11))
         require(duration is None and not burst or number(label, duration, 1e9) > 0, label, data)
-        return q.Window(label, used, at, duration, burst=burst)
+        return guts.Window(label, used, at, duration, burst=burst)
 
     require(type(rows) is list and 0 < len(rows) <= 100, rows)
     cards, colors = [], {}
@@ -93,9 +93,9 @@ def unpack(rows):
             windows.append(window(label, row["burst"], True))
         require(row["allowed"] is None or type(row["allowed"]) is bool, label, row["allowed"])
         require(type(row["expiries"]) is list, label, row["expiries"])
-        expiries = tuple(q.epoch(number(label, t, 1e11)) for t in row["expiries"])
-        cards.append(q.Card(service, windows, q.epoch(number(label, row["observed"], 1e11)), allowed=row["allowed"],
-                            benefits=q.Benefits(len(expiries), expiries), places=places))
+        expiries = tuple(guts.epoch(number(label, t, 1e11)) for t in row["expiries"])
+        cards.append(guts.Card(service, windows, guts.epoch(number(label, row["observed"], 1e11)), allowed=row["allowed"],
+                               benefits=guts.Benefits(len(expiries), expiries), places=places))
     return cards, colors
 
 
@@ -142,14 +142,14 @@ def receiver(keys, directory):
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as e:
             return reply(400, f"{type(e).__name__}: {e}"[:300].encode(), "text/plain; charset=utf-8")
         folder.mkdir(parents=True, exist_ok=True)
-        history = q.record_history(folder, cards)
-        q.atomic_write(page, q.html_page(cards, q.now(), history=history, previous=q.previous_week(folder, cards),
-                                         deadlines=q.prior_deadlines(folder, q.now()),
-                                         colors=colors, public_url=ORIGIN + path))
+        history = guts.record_history(folder, cards)
+        guts.atomic_write(page, guts.html_page(cards, guts.now(), history=history, previous=guts.previous_week(folder, cards),
+                                               deadlines=guts.prior_deadlines(folder, guts.now()),
+                                               colors=colors, public_url=ORIGIN + path))
         return reply(204)
 
     return serve
 
 
 def application(env, respond):
-    return receiver(q.read_json("users.json"), "shared")(env, respond)
+    return receiver(guts.read_json("users.json"), "shared")(env, respond)

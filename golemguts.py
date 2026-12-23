@@ -1,4 +1,4 @@
-"""Guts of Quotidian -- what quotidian.py is a wrapper for
+"""Guts of Golemetry -- what golemetry.py is a wrapper for
 
 Terminology:
   service = one account at one provider. The provider's id for the account, or a fixed name (e.g. GitHub Copilot),
@@ -47,7 +47,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-# TODO: "Needs Python 3.11+ (for datetime.fromisoformat on ISO 8601 with Z)."
+# "Needs Python 3.11+ (for datetime.fromisoformat on ISO 8601 with Z)."
 assert sys.version_info >= (3, 11), "Python 3.11+ requiritur (datetime.fromisoformat, ISO 8601 cum Z)."
 
 DEFAULT_PORT = 8765
@@ -99,92 +99,90 @@ L = { # stringles
     "units": "units",
     # Credits as the unit of the individual spending cap.
     "credits": "credits",
-    "preview_alt": "A Q-shaped clock with progress bars",
+    "preview_alt": "A G-shaped clock with progress bars",
     "fable_limit": "Exceeding this eats into Fable's quota (this is wasteful if we prefer Fable to Opus)",
     "tokens": "Total Tokens",
     "account": "Account",
     "recent": "Last 7 days",
     "lifetime": "All time",
-    # TODO: "How much quota has gone to waste so far, all accounts together. 100% is one whole bar that expired unused. A bar
-    # whose clock nobody starts goes to waste too."
-    "waste": ("Quantum quotae adhuc periit, omnibus rationibus simul numeratis. 100% est una linea integra, quae sine usu "
-              "exspiravit. Perit etiam linea, cuius horologium nemo incipit."),
+    # "How much quota has gone to waste so far, all accounts together. 100% is 
+    # one whole bar that expired unused. A bar whose clock nobody starts goes to
+    # waste too."
+    "waste": ("Total usage wasted"),
     "weekly_total": "{total} of total weekly quota used",
     "bad_split": "Some kind of error about how Fable should be allocated half the weekly Claude quota.",
-    # TODO: "No number yet. Click the — to enter used/limit."
-    "duet_missing": "Nullus numerus adhuc. Preme — in linea Claude Duet ut CONSUMPTUM/LIMES scribas.",
-    # TODO: "Bad Duet numbers (need used >= 0 and limit > 0): {used}, {limit}"
-    "duet_bad_numbers": "Numeri Duet vitiosi (consumptum >= 0, limes > 0): {used}, {limit}",
-    # TODO: "Switch to this account" (a row's switch, when the row's tool, Claude Code or Codex, is signed in
-    # to another account)
-    "switch_to": "Ad hanc rationem transi",
-    # TODO: "This account is the one in use" (a row's switch, grayed out: on the account its tool is signed in to, and
-    # on the rows of services that have one account)
-    "switch_on": "Haec ratio in usu est",
-    # TODO: "This account is already the one in use."
-    "switch_same": "Haec ratio iam in usu est.",
-    # TODO: "The login at {where} belongs to account {account}, which isn't in the settings, so it has no parking spot.
+    # "No number yet. Click the — to enter used/limit."
+    "duet_missing": "TBD",
+    # "Bad Duet numbers (need used >= 0 and limit > 0): {used}, {limit}"
+    "duet_bad_numbers": "Error in Duet numbers (need used >= 0, limit > 0): {used}, {limit}",
+    # "Switch to this account" (a row's switch, when the row's tool, Claude Code
+    # or Codex, is signed in to another account)
+    "switch_to": "Switch to this account [switch_to]",
+    # "This account is the one in use" (a row's switch, grayed out: on the 
+    # account its tool is signed in to, and on the rows of services that have 
+    # one account)
+    "switch_on": "Switch to this account [switch_on]",
+    # "This account is already the one in use."
+    "switch_same": "Switch to this account [switch_same]",
+    # "The login at {where} belongs to account {account}, which isn't in the settings, so it has no parking spot.
     # Nothing was moved."
-    "switch_unknown": ("Tessera ({where}) rationis {account} est, quae in optionibus non est: locus ei deest. "
-                       "Nihil motum est."),
-    # TODO: "The login at {where} was renewed in the middle of the switch. It stays in use. Click again."
-    "login_changed": "Tessera ({where}) interea renovata est et in usu manet. Iterum preme.",
-    # TODO: "{where}: no error was reported, but the change was not made."
-    "login_unmoved": "{where}: nullus error nuntiatus est, sed mutatio facta non est.",
-    # TODO: "{folder} can't hold a login of the dashboard's. That takes a folder of its own, directly in the home folder, such
+    "switch_unknown": "ERROR switch_unknown: login/account = {where}/{account}",
+    # "The login at {where} was renewed in the middle of the switch. It stays in use. Click again."
+    "login_changed": "ERROR login_changed: {where}",
+    # "{where}: no error was reported, but the change was not made."
+    "login_unmoved": "ERROR login_unmoved: {where}",
+    # "{folder} can't hold a login of the dashboard's. That takes a folder of its own, directly in the home folder, such
     # as .claude-work. (~/.claude and ~/.codex belong to Claude Code and Codex themselves.)"
-    "bad_folder": ("{folder} tesseram tabulae continere non potest. Directorium proprium in ipso directorio domestico "
-                   "postulatur, velut .claude-work. (~/.claude et ~/.codex ipsorum Claude Code et Codex sunt.)"),
-    # TODO: "{where} lists more than once: {names}" (`where` is a file, or the title of the settings)
-    "listed_twice": "{where} plus semel continet: {names}",
-    # TODO: "No Claude Code login found ({where}). Sign in:" (the sign-in command follows, here and wherever else a
+    "bad_folder": "ERROR bad_folder: {folder}",
+    # "{where} lists more than once: {names}" (`where` is a file, or the title of the settings)
+    "listed_twice": "ERROR listed_twice: {where} / {names}",
+    # "No Claude Code login found ({where}). Sign in:" (the sign-in command follows, here and wherever else a
     # message ends in "Sign in:" or "Sign in again:")
-    "claude_no_login": "Nulla tessera Claude Code inventa: {where}. Intra:",
-    # TODO: "The Claude Code login at {where} belongs to organization {found}, not {expected}. Sign in again:"
-    "claude_wrong_org": "Tessera Claude Code ({where}) societatis {found} est, non {expected}. Iterum intra:",
-    # TODO: "The Claude Code login at {where} ran out on {date}. Sign in again:"
-    "claude_ran_out": "Tessera Claude Code ({where}) exspiravit: {date}. Iterum intra:",
-    # TODO: "The access token of the Claude Code login at {where} has expired and Claude Code did not refresh it. It
+    "claude_no_login": "ERROR claude_no_login: {where}. Log in:",
+    # "The Claude Code login at {where} belongs to organization {found}, not {expected}. Sign in again:"
+    "claude_wrong_org": "ERROR claude_wrong_org: {where} / {found} / {expected}. Log in again:",
+    # "The Claude Code login at {where} ran out on {date}. Sign in again:"
+    "claude_ran_out": "ERROR claude_ran_out: {where} / {date}. Log in again:",
+    # "The access token of the Claude Code login at {where} has expired and Claude Code did not refresh it. It
     # said: {said}. If the login itself no longer works, sign in again: {sign_in}"
-    "claude_stale_login": ("Signum tesserae Claude Code ({where}) exspiravit nec a Claude Code renovatum est, quod dixit: "
-                           "{said}. Si tessera ipsa non iam valet, iterum intra: {sign_in}"),
-    # TODO: "Can't find Claude Code (`claude`) on PATH or in its VS Code extension."
-    "claude_missing": "Programma `claude` nec in PATH nec in extensione VS Code inventum.",
-    # TODO: "Can't find `codex` on PATH."
-    "codex_missing": "Programma `codex` in PATH non inventum.",
-    # TODO: "codex app-server didn't respond in {s} seconds."
-    "codex_timeout": "codex app-server non respondit intra {s} secundas.",
+    "claude_stale_login": "ERROR claude_stale_login: {where} / {said}. Log in again: {sign_in}",
+    # "Can't find Claude Code (`claude`) on PATH or in its VS Code extension."
+    "claude_missing": "ERROR claude_missing",
+    # "Can't find `codex` on PATH."
+    "codex_missing": "ERROR codex_missing",
+    # "codex app-server didn't respond in {s} seconds."
+    "codex_timeout": "ERROR codex_timeout: timeout after {s} secundas",
     # Codex could not return token counts, with the failing RPC and kind of error.
     "token_error": "Codex error: {error}",
-    # TODO: "codex app-server quit without replying."
-    "codex_eof": "codex app-server sine responso exiit.",
-    # TODO: "codex app-server, run with CODEX_HOME={folder}, answered: {error}. The login is missing or has run out.
+    # "codex app-server quit without replying."
+    "codex_eof": "ERROR codex_eof",
+    # "codex app-server, run with CODEX_HOME={folder}, answered: {error}. The login is missing or has run out.
     # Sign in:"
-    "codex_lapsed": "codex app-server, cui CODEX_HOME={folder}, respondit: {error}. Tessera deest aut exspiravit. Intra:",
-    # TODO: "codex app-server, run with CODEX_HOME={folder}, answered: {error}"
-    "codex_refused": "codex app-server, cui CODEX_HOME={folder}, respondit: {error}",
-    # TODO: "Codex in {folder} reported usage for account {found}, not {expected}. If that's another account,
+    "codex_lapsed": "ERROR codex_lapsed: CODEX_HOME={folder}, Error: {error}. Log in:",
+    # "codex app-server, run with CODEX_HOME={folder}, answered: {error}"
+    "codex_refused": "ERROR codex_refused: CODEX_HOME={folder}, Error: {error}",
+    # "Codex in {folder} reported usage for account {found}, not {expected}. If that's another account,
     # sign in again:"
-    "codex_wrong_account": ("Codex ({folder}) usum rationis {found} rettulit, non {expected}. Si alia ratio est, "
-                            "iterum intra:"),
-    # TODO: "Can't find `agy`."
-    "agy_missing": "Programma `agy` non inventum.",
-    # TODO: "Can't find `gh` on PATH."
-    "gh_missing": "Programma `gh` in PATH non inventum.",
+    "codex_wrong_account": "ERROR codex_wrong_account: {folder} / {found} / {expected}. Log in again:",
+    # "Can't find `agy`."
+    "agy_missing": "ERROR agy_missing",
+    # "Can't find `gh` on PATH."
+    "gh_missing": "ERROR gh_missing",
     "settings": "Advanced settings",
     "prefer_fable": "Is Fable currently preferrable?",
-    # TODO: "Folder", "Name", "Account id" (what each entry of an account holds, in the order they come in. The folder is
+    # "Folder", "Name", "Account id" (what each entry of an account holds, in the order they come in. The folder is
     # directly in the home folder. The name is optional.)
-    "entries": {"config_dir": "Directorium", "home": "Directorium", "short": "Nomen", "org": "Numerus rationis",
-                "account": "Numerus rationis"},
-    # TODO: "Add an account"
-    "add": "Adde rationem",
-    # TODO: "Remove this account"
-    "remove": "Remove rationem",
-    # TODO: "Save" (the settings take effect, and this browser keeps them)
-    "save": "Serva",
-    # TODO: "Takes no arguments. Just run: python3 quotidian.py"
-    "no_cli_args": "Nulla argumenta admittuntur; curre: python3 quotidian.py",
+    "entries": {"config_dir": "config_dir", 
+                "home": "home1452", 
+                "short": "short1453", 
+                "org": "org1454",
+                "account": "account1455"},
+    "add": "Add an account",
+    "remove": "Remove account",
+    # "Save" (the settings take effect, and this browser keeps them)
+    "save": "Save",
+    # "Takes no arguments. Just run: python3 golemetry.py"
+    "no_cli_args": "No arguments! Usage: python3 golemetry.py",
 }
 
 @dataclasses.dataclass(frozen=True)
@@ -2301,7 +2299,7 @@ def html_page(cards, at, fetched=None, history=None, deadlines={}, active=(), *,
     # The page is dated by its oldest fetch, which schedules its next poll.
     # Refreshing every row one at a time therefore counts the same as refreshing them all.
     fetched_ms = int(min(fetched.values(), default=at).timestamp() * 1000)
-    title = "quotidian"
+    title = "golemetry"
     url = public_url or DASHBOARD_URL
     foot = "" if public_url else (f'<footer>{waste_html(cards, waste, at)}'
                                   f'<details data-trend="tokens"><summary>{e(L["tokens"])}</summary>\n'

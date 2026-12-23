@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Usage dashboard for Claude, OpenAI Codex, Antigravity, GitHub Copilot and Claude Duet.
 
-    python3 quotidian.py   # open http://127.0.0.1:8765/, serve the page's buttons and fetch what its settings name
+    python3 golemetry.py   # open http://127.0.0.1:8765/, serve the page's buttons and fetch what its settings name
     python3 -W error quals.py    # run the quals
 
 Standard library only, Python 3.11+. Zero command-line parameters. The browser keeps the settings.
@@ -18,7 +18,7 @@ import threading
 import traceback
 import webbrowser
 
-import quotidiguts as guts
+import golemguts as guts
 
 DEFAULT_PORT = guts.DEFAULT_PORT
 

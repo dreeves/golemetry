@@ -23,8 +23,8 @@ from unittest import mock
 
 import quals
 from quals import CODEX_FIXTURE, EXPIRED, FRESH, NOW, Home, codex_reply, fake_fetch
-import quotidian
-import quotidiguts as ud
+import golemetry
+import golemguts as ud
 
 
 def claude_content(service, token, expires_ms=FRESH, ends_ms=FRESH, **extra):
@@ -115,7 +115,7 @@ def click(handler, service):
 
 def switch(service):
     """Click the switch on `service`'s row, and fail with the server's words if it refuses."""
-    status, words = click(quotidian.make_handler(), service)
+    status, words = click(golemetry.make_handler(), service)
     assert status == 204, words
 
 
@@ -393,7 +393,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         config = json.dumps({"numStartups": 7, "oauthAccount": {"organizationUuid": ud.CLAUDE_LOGINS["Claude METU"].org}})
         Path(h.dir, ".claude.json").write_text(config)
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = quotidian.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
             before = highlighted(handler)
             self.assertEqual(click(handler, "Claude plan"), (204, ""))
             after = highlighted(handler)
@@ -416,7 +416,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         metu = codex_login(h, ".codex", "Codex METU", "ACTIVE-METU")
         personal = codex_login(h, ".codex-personal-parked", "OpenAI Codex", "PARKED-PERSONAL")
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = quotidian.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
             before = highlighted(handler)
             self.assertEqual(click(handler, "OpenAI Codex"), (204, ""))
             found = [stored(h, f, "auth.json") for f in (".codex", ".codex-metu-parked", ".codex-personal-parked")]
@@ -442,7 +442,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         new, codex_new = claude_content("Claude plan", "NEW"), codex_content("OpenAI Codex", "NEW")
         logs = [sign_in_program(h, "claude", new), sign_in_program(h, "codex", codex_new)]
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = quotidian.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
             for service in ("Claude plan", "OpenAI Codex"):
                 self.assertEqual(click(handler, service), (204, ""))
             [[_, claude_args, *claude_seen]], [[_, codex_args, *codex_seen]] = (log() for log in logs)
@@ -514,7 +514,7 @@ except FileExistsError:
     pass""")
         outcomes = []
         with h.env(), mock.patch.object(ud, "SIGN_IN_TIMEOUT_S", 5):
-            handler = quotidian.make_handler()
+            handler = golemetry.make_handler()
             abandoned = threading.Thread(target=lambda: outcomes.append(click(handler, "Claude plan")))
             abandoned.start()
             wait_for(Path(h.dir, "waiting").exists)
@@ -704,7 +704,7 @@ except FileExistsError:
         claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
         token = lambda: stored(h, ".claude")["claudeAiOauth"]["accessToken"]
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = quotidian.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
             bare = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\n\r\n")[0], token(), highlighted(handler)
             ok = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")[0], token(), highlighted(handler)
             other = send(handler, b"POST /switch/GitHub%20Copilot HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")[0]
@@ -742,7 +742,7 @@ with open(path, "w") as f:
 """)
         replies = []
         with h.env():
-            handler = quotidian.make_handler()
+            handler = golemetry.make_handler()
             clicks = [threading.Thread(target=lambda s=s: replies.append(click(handler, s))) for s in ("Claude plan", "Claude METU")]
             try:
                 clicks[0].start()
@@ -778,7 +778,7 @@ with open(path, "w") as f:
             </script>"""), NOW)
 
         with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "html_page", clicking):
-            handler = quotidian.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
             before = highlighted(handler)
             with quals.serving(handler) as url:
                 dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
@@ -799,7 +799,7 @@ with open(path, "w") as f:
         card = quals.OutputQuals.claude_card("Claude plan", 30, 10)
         with h.env(), mock.patch.object(ud, "now", return_value=NOW), \
                 contextlib.redirect_stderr(io.StringIO()) as terminal:
-            handler = quotidian.make_handler(*ud.write_dashboard([card]))
+            handler = golemetry.make_handler(*ud.write_dashboard([card]))
             code, _, reply = quals.OutputQuals().send(
                 handler, b"POST /switch/Claude%20plan HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
         self.assertEqual(code, 500)
@@ -947,7 +947,7 @@ with open(path, "w") as f:
         lapsed = ("Claude METU", "Codex METU")
         labels = {"METU Fable", "METU non-Fable", "METU Codex"}
         with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "fetch_json", fake_fetch):
-            handler = quotidian.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
             page = lambda: quals.OutputQuals().send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             for service in lapsed:
                 self.assertEqual(post(handler, ud.refresh_path(service)), (204, ""))

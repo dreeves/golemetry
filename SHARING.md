@@ -4,7 +4,7 @@
 
 ## Set up your accounts
 
-Quotidian reads Claude and Codex through logins of its own, one folder per account, so that switching accounts in Claude Code or Codex doesn't change whose numbers a row shows. Only the mark on the accounts in use moves. Make those logins first.
+Golemetry reads Claude and Codex through logins of its own, one folder per account, so that switching accounts in Claude Code or Codex doesn't change whose numbers a row shows. Only the mark on the accounts in use moves. Make those logins first.
 
 1. For each Claude account, pick a folder name, here `.claude-personal`, and sign in there:
 
@@ -25,7 +25,7 @@ Quotidian reads Claude and Codex through logins of its own, one folder per accou
 
 3. Antigravity and GitHub Copilot need no folder. Sign in with `agy login` and `gh auth login`. Claude Duet has no login that the dashboard could use. Its number is typed in by hand: click the `—` on its row, later the percentage, and enter what Claude's usage page says, as used and limit without dollar signs, such as `56.40/500`.
 
-4. Run `python3 quotidian.py`. It needs Python 3.11 or later, and the `/usr/bin/python3` of macOS is older. It opens the page in the browser and has to keep running. Ctrl-C ends it.
+4. Run `python3 golemetry.py`. It needs Python 3.11 or later, and the `/usr/bin/python3` of macOS is older. It opens the page in the browser and has to keep running. Ctrl-C ends it.
 
 5. Open "Advanced settings" at the end of the page, fill in the form and press the button at its end. Nothing changes before that, and the page shows no new readings in the meantime. To drop a change instead, close the section and reload the page.
 
@@ -46,15 +46,15 @@ Nothing, unless you turn it on as described below.
 
 Anyone who knows or guesses a page's address can read it. Look at the names of your rows first, since an organization's name can identify you or your employer. A name in the form replaces it. Claude names a personal account's organization after your email address, so such an account needs a name in the form. While any row's name has an `@` in it, the laptop uploads nothing at all.
 
-The laptop sends the rows' names and colors, and for each row the time of the reading, the percentage and its number of decimals, the length and the end of the period, the short limit, whether the row is itself a short limit, whether it has the orange bracket, the share of Fable's quota that other models have used, when free resets run out, and whether Codex allows use right now. It sends no HTML, logins, error messages, dollar amounts or token counts. A service that hasn't been read since `quotidian.py` was started isn't sent. So if a login has run out and you restart, its row is missing from the page until it can be read again. One whose last read failed is sent with its last reading, and its age goes on counting.
+The laptop sends the rows' names and colors, and for each row the time of the reading, the percentage and its number of decimals, the length and the end of the period, the short limit, whether the row is itself a short limit, whether it has the orange bracket, the share of Fable's quota that other models have used, when free resets run out, and whether Codex allows use right now. It sends no HTML, logins, error messages, dollar amounts or token counts. A service that hasn't been read since `golemetry.py` was started isn't sent. So if a login has run out and you restart, its row is missing from the page until it can be read again. One whose last read failed is sent with its last reading, and its age goes on counting.
 
 The receiver makes a read-only page from that, with its own history of each row from the first upload on. The history belongs to the row's name, so a renamed row starts anew. Graphs, sorting and alarms work there. Left out are the pills beside a name (free resets, extra usage and the account switch), the mark on the accounts in use, the weekly split in the tooltip of a name, the token counts and the graph of waste. An open page reloads every five minutes. While the laptop is off, the last page stays up.
 
 ## Deploy the receiver
 
-Uploads go to `https://quotidian.dreev.es`, which is `ORIGIN` at the top of `sharing.py`. To publish there, you need a key from its owner and can skip this section. For a host of your own, first change `ORIGIN` to its address, on the laptop and in the copy on the host, and use its name in step 4. The qual `test_publish` expects the old address and has to change with it.
+Uploads go to `https://golemetry.dreev.es`, which is `ORIGIN` at the top of `sharing.py`. To publish there, you need a key from its owner and can skip this section. For a host of your own, first change `ORIGIN` to its address, on the laptop and in the copy on the host, and use its name in step 4. The qual `test_publish` expects the old address and has to change with it.
 
-1. On a host with Python 3.11 or later, put `sharing.py`, `quotidiguts.py`, `favicon.svg` and `preview.png` in a private folder. Run the service there with a persistent, writable folder `shared/`. Only the WSGI application should answer requests. Leave directory listings and static files off for this folder.
+1. On a host with Python 3.11 or later, put `sharing.py`, `golemguts.py`, `favicon.svg` and `preview.png` in a private folder. Run the service there with a persistent, writable folder `shared/`. Only the WSGI application should answer requests. Leave directory listings and static files off for this folder.
 
 2. Create one key per publisher, in that folder and as the user that will run the service. Nobody else can read the list, and while the service can't read it, every request gets an error 500. This makes a new list with the owner of `/` and with Alice. It fails if there is a list already. To add somebody later, write another name and key into `users.json` by hand. A key has 32 to 128 letters, digits, `-` and `_`, and no two paths can have the same one. If the list breaks these rules, every request fails. The receiver reads it at every request, so a change needs no restart.
 
@@ -75,10 +75,10 @@ Uploads go to `https://quotidian.dreev.es`, which is `ORIGIN` at the top of `sha
    .venv/bin/gunicorn --workers 1 --bind 127.0.0.1:8876 sharing:application
    ```
 
-4. Point the DNS record for `quotidian.dreev.es`, or for the name you put in `ORIGIN`, at the host. Let a web server there handle HTTPS and pass the requests for this name on to the receiver. With Caddy:
+4. Point the DNS record for `golemetry.dreev.es`, or for the name you put in `ORIGIN`, at the host. Let a web server there handle HTTPS and pass the requests for this name on to the receiver. With Caddy:
 
    ```caddyfile
-   quotidian.dreev.es {
+   golemetry.dreev.es {
        encode gzip
        reverse_proxy 127.0.0.1:8876
    }
@@ -86,17 +86,17 @@ Uploads go to `https://quotidian.dreev.es`, which is `ORIGIN` at the top of `sha
 
 5. Give each publisher the key for their own path and no other. The empty name in `users.json` is `/`. Other names start with a lowercase letter and have up to 48 lowercase letters, digits and hyphens. A path answers 404 until its first upload. Taking its key out of `users.json` closes it for reading and writing. Its data stays in `shared/user-<name>/`. Remove that before giving the path to someone else.
 
-After an update of `quotidiguts.py` or `sharing.py`, copy both to the host and restart the service.
+After an update of `golemguts.py` or `sharing.py`, copy both to the host and restart the service.
 
 ## Turn on uploads
 
-Create `publish.json` beside `quotidian.py`, readable only by you (permissions 0600). For the page at `/`, leave the slug empty. For Alice:
+Create `publish.json` beside `golemetry.py`, readable only by you (permissions 0600). For the page at `/`, leave the slug empty. For Alice:
 
 ```json
 {"slug": "alice", "key": "REPLACE_WITH_ALICES_GENERATED_KEY"}
 ```
 
-Restart `python3 quotidian.py`. Once its page is open and has handed over the settings, it uploads a first set of readings, and then a fresh one every five minutes, also with no tab open. A change to the settings or to `quotidiguts.py` reaches the next upload by itself. A failed upload prints the reason in the terminal, with the name of the row if there is something wrong with one. Two rows can't have the same name.
+Restart `python3 golemetry.py`. Once its page is open and has handed over the settings, it uploads a first set of readings, and then a fresh one every five minutes, also with no tab open. A change to the settings or to `golemguts.py` reaches the next upload by itself. A failed upload prints the reason in the terminal, with the name of the row if there is something wrong with one. Two rows can't have the same name.
 
 To stop, delete `publish.json` and restart. To take the page down as well, remove its entry from `users.json` on the host.
 
