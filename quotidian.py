@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Usage dashboard for Claude Duet, Claude plan, Claude METU, OpenAI Codex, Codex METU, Antigravity, and GitHub Copilot.
+"""Usage dashboard for Claude, OpenAI Codex, Antigravity, GitHub Copilot and Claude Duet.
 
-    python3 quotidian.py   # fetch all seven, open http://127.0.0.1:8765/, serve refresh/Duet edits
+    python3 quotidian.py   # open http://127.0.0.1:8765/, serve the page's buttons and fetch what its settings name
     python3 -W error quals.py    # run the quals
 
-Standard library only, Python 3.11+. Zero command-line parameters. Reads each CLI's existing login;
-embeds no secrets. Each service gets one source and no fallback. A failure shows as an error row for
-that service, and the exit code is 1 if any service had an error on startup.
+Standard library only, Python 3.11+. Zero command-line parameters. The browser keeps the settings.
+Reads logins that each service's own CLI made; embeds no secrets. Each service gets one source and no
+fallback. A failure shows as an error row for that service.
 """
 import dataclasses
 import datetime as dt
@@ -21,11 +21,6 @@ import webbrowser
 import quotidiguts as guts
 
 DEFAULT_PORT = guts.DEFAULT_PORT
-
-
-class DashboardServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
 
 
 @dataclasses.dataclass
@@ -47,48 +42,49 @@ def make_handler(cards=(), fetched_at=None, *, app=guts):
     def reload_source():
         nonlocal checked
         with snapshot.lock:
-            stamp = os.stat(app.SOURCE).st_mtime_ns
-            if stamp == checked:  # Another tab already tried this save.
+            stamp = app.revision()
+            if stamp == checked:
                 return
             try:
                 # Read the source directly, even for same-size edits within one second.
                 saved = runpy.run_path(app.SOURCE)
                 fresh = saved["request_handler"](snapshot)
-                saved["redraw"](snapshot.cards, snapshot.fetched)
+                fresh.publish(snapshot.cards, snapshot.fetched)
                 snapshot.handler = fresh
             except Exception:
                 traceback.print_exc()
             checked = stamp
 
     def dispatch(request, address, server):
-        # Unchanged pages can still be read during a slow provider fetch.
-        if os.stat(app.SOURCE).st_mtime_ns != checked:
-            reload_source()
+        reload_source()
         snapshot.handler(request, address, server)
 
-    def readings():
+    def packet():
+        """What sharing.py uploads: the latest readings, as the saved code and settings show them."""
+        reload_source()
         with snapshot.sweep:
-            snapshot.handler.update("/poll", None)
+            snapshot.handler.update("/poll", ())
         with snapshot.lock:
-            return list(snapshot.cards.values())
+            return snapshot.handler.packet(snapshot.cards.values())
 
-    dispatch.readings = readings
+    dispatch.packet = packet
+    dispatch.settled = snapshot.settled
     return dispatch
 
 
-def make_server(host="127.0.0.1", port=DEFAULT_PORT, *, cards=(), fetched_at=None):
-    return DashboardServer((host, port), make_handler(cards, fetched_at))
+def make_server():
+    """Holds the port. Requests wait until `main` gives it a handler and starts to serve."""
+    return http.server.ThreadingHTTPServer(("127.0.0.1", DEFAULT_PORT), None)
 
 
 def main(argv):
     assert not argv, guts.L["no_cli_args"]
     url = guts.DASHBOARD_URL
-    cards, at = guts.write_dashboard()
-    failed = [c for c in cards if c.error]
-    for card in failed:
-        print(f"{card.service} · {card.error}", file=sys.stderr)
-    srv = make_server(cards=cards, fetched_at=at)
+    # Before the page is written, so that a second start fails without touching the first one's.
+    srv = make_server()
     try:
+        # A page without rows. The browser that opens it has the settings.
+        srv.RequestHandlerClass = make_handler(*guts.write_dashboard([]))
         settings = os.path.join(guts.data_dir(), "publish.json")
         if os.path.isfile(settings):
             import sharing
@@ -101,7 +97,7 @@ def main(argv):
             pass
     finally:
         srv.server_close()
-    return int(bool(failed))
+    return 0
 
 
 if __name__ == "__main__":

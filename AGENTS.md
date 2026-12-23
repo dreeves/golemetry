@@ -46,5 +46,3 @@ I'm tentatively retiring the following rules that started seeming unnecessary wi
 
 
 # Agent Scratchpad (human edits only above this line)
-
-- Revisit later: keep Claude `extra_usage` formatted in `notes` (current default), or also render it as a separate spend bar on the Claude plan card?

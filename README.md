@@ -70,7 +70,17 @@ ie, i always want to max out my fable usage.
 
 ## Possible Next Tasks
 
+- [SPE] Good problem to have I guess: Opus 5.6 came out and it's supposedly smarter than Fable, so the whole Fable quota thing is moot for now. I guess we need a toggle in settings, for whether to track Fable usage separately? Basically, "Is Fable currently preferrable?".
+- [HOL] Currently getting 2x usage for the holidays. Does that change anything for Quotidian?
+- [COM] Maybe the main countdown should be shown inside the progress bar, at the rightmost end of it. The numerical percentage could then always be left-justified inside the progress bar. Or maybe the progress bar pushes it rightward until there's room for it to display wholy on top of the colored bar, at which point it snaps left and stays put? either that or display it in such a way that it's readable even when the progress bar has partially passed over it.
+- [SWI] Easier switching between accounts. Current buttons seem to be no-ops so far.
+- [WAS] At the bottom show some kind of long-term graph visualizing how much usage we've wasted in total.
 - [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
+- [ORA] I think the orange bracket is still wrong? Or just that the progress bar should extend past it.
+- [HAT] This seems wrong (quoting a previous agent): "the red pace line still aims at 100% even when the top of a Fable graph is hatched". Should aim at the orange bracket, yes?
+- [UGG] The hatching is hideous.
+
+- [NOM] Brainstorm better name ideas than "quotidian", maybe puns on "golem"; cf agifriday.substack.com/golems
 - [PUB] Make this accessible from quotidian.dreev.es even if it needs something running on my laptop to keep it up to date.
 - [WHO] What's a reasonable way to let other people use quotidian.dreev.es like if there's some public place each person's quotidian.py script can send their data and then alice can go to quotidian.dreev.es/alice or something to see it. We probably aren't worried about passwords or anything. Nothing too sensitive about one's token usage.
 

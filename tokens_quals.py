@@ -1,5 +1,6 @@
 """Quals for account-wide token counts returned by the dashboard's own Codex app-servers."""
 import datetime as dt
+import os
 import sys
 import time
 import unittest
@@ -85,6 +86,23 @@ for line in sys.stdin:
         self.assertLess(time.monotonic() - start, 2)
         self.assertEqual((c.error, by_name(c)["168h"].used_pct), (None, 44))
         self.assertTrue(c.tokens.error)
+        self.assertIn(ud.L["codex_timeout"].format(s="0.1"), c.tokens.error)
+
+    def test_refused_usage_call_says_why_and_for_which_login(self):
+        """Replicata: the quota call succeeds, then the app-server refuses the usage call in its own words.
+        Expectata: the token diagnostic carries those words and the login's folder.
+        Resultata if red: the diagnostic names only a kind of error, such as "AssertionError", so nothing
+        says what failed or for which of the two logins."""
+        from quals import Home, codex_reply, CODEX_FIXTURE
+        said = "failed to fetch account token usage: 503 Service Unavailable"
+        h = Home(codex=False)
+        h.fake_codex({".codex-personal": dict(codex_reply("OpenAI Codex", CODEX_FIXTURE),
+                                              usage={"error": {"code": -32603, "message": said}})})
+        with h.env():
+            c = ud.codex_card("OpenAI Codex")
+        self.assertIsNone(c.error)
+        self.assertIn(said, c.tokens.error)
+        self.assertIn(os.path.join(h.dir, ".codex-personal"), c.tokens.error)
 
     def test_calendar_coverage(self):
         """Replicata: the source reports two dates including a zero and a third day still in progress.

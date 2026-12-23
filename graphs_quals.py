@@ -1,12 +1,13 @@
 """Storage and browser quals for the expandable usage graphs."""
 import datetime as dt
+import html
 import json
 import re
 import tempfile
 import unittest
 
 import quotidiguts as q
-from quals import browser_dom
+from quals import browser_dom, clock_set_to
 
 
 START = dt.datetime(2026, 11, 1, 8, tzinfo=dt.UTC)
@@ -23,7 +24,7 @@ def piece(card, history=None, extra=""):
 
 
 def inspect(parts, expression):
-    page = (f'<!doctype html><html><head><style>:root{{--font:system-ui}}{q.GRAPH_CSS}</style></head><body>'
+    page = (f'<!doctype html><html><head><meta charset="utf-8"><style>:root{{--font:system-ui}}{q.GRAPH_CSS}</style></head><body>'
             f'<main style="width:210px;margin-left:24px;--accent:#236cdf;--bg:white">{parts}</main>'
             f'<script>{q.GRAPH_JS}</script></body></html>')
     checks = ('<output></output><script>document.querySelector("output").textContent = '
@@ -48,6 +49,27 @@ class GraphQuals(unittest.TestCase):
             a = reading(169, 2, reset=336)
             history = q.record_history(d, [a, b])
             self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[2], [15]])
+
+    def test_reading_without_a_percentage(self):
+        """Replicata: one of three polls gets a reset time but no percentage.
+        Expectata: the graph connects the other two.
+        Resultata if red: the poll after it, or every one until the reset, ends in an error."""
+        with tempfile.TemporaryDirectory() as d:
+            for hours, pct in ((1, 10), (2, None), (3, 12)):
+                history = q.record_history(d, [reading(hours, pct)])
+        self.assertEqual([[p for _, p in seq] for seq in history.values()], [[10, 12]])
+
+    def test_reset_time_that_wobbles(self):
+        """Replicata: poll Codex four times in one week. It gives the reset time 1 or 2 seconds later at
+        the second and the last poll.
+        Expectata: one graph with all four readings.
+        Resultata if red: the graph is empty but for the latest reading until the next poll (seen Dec 21)."""
+        with tempfile.TemporaryDirectory() as d:
+            for hours, seconds in ((1, 0), (2, 2), (3, 0), (4, 1)):
+                card = reading(hours, hours)
+                card.windows[0].resets_at += dt.timedelta(seconds=seconds)
+                history = q.record_history(d, [card])
+        self.assertEqual([[p for _, p in seq] for seq in history.values()], [[1, 2, 3, 4]])
 
     def test_split(self):
         """Replicata: the same Claude login starts reporting a split budget midweek.
@@ -163,7 +185,7 @@ class GraphQuals(unittest.TestCase):
         data = dict(CLAUDE_FIXTURE, seven_day_breakdown={"window_started_at": iso(-26), "rows": []})
         windows, _ = q.parse_claude(data)
         page = q.html_page([q.Card("Claude plan", windows, NOW)], at=NOW)
-        starts = re.findall(r'<figure [^>]*data-start="(\d+)"', page)
+        starts = re.findall(r'<figure [^>]*data-start="(\d+)"', page.split("<footer")[0])
         self.assertEqual(starts, [str(int((NOW - 26 * HOUR).timestamp() * 1000))] * 2)
 
     def test_scrub_outside_observed_range(self):
@@ -317,6 +339,75 @@ class GraphQuals(unittest.TestCase):
         self.assertFalse(result["afterEsc"])
         self.assertFalse(result["afterOutside"])
 
+    def test_dragging_along_a_graph(self):
+        """Replicata: put a finger on a graph and slide it along. Press Escape and slide on. Then press the mouse on an earlier part of
+        the graph, move it sideways and let go. (The browser sends a click then.) Then click there with a hand that shakes a little.
+        Expectata: the readout follows the finger until Escape. Only the click draws a dotted line.
+        Resultata if red: the readout stays where the finger first was, or each look at a graph leaves a line."""
+        card = reading(84, 60)
+        samples = [((START + h * HOUR).timestamp(), p) for h, p in [(21, 10), (42, 30), (84, 60)]]
+        followed, lines = inspect(piece(card, {q.history_key(card, card.windows[0]): samples}), """
+          document.querySelector('summary').click();
+          const p = document.querySelector('.plot'), box = p.getBoundingClientRect();
+          p.setPointerCapture = () => {};
+          const point = (type, fraction, pointerType, dx = 0) =>
+            p.dispatchEvent(new PointerEvent(type, {clientX: box.left + box.width * fraction + dx, pointerType, bubbles: true}));
+          const usage = () => p.classList.contains('is-active') && p.querySelector('.usage-key').textContent;
+          point('pointerdown', 21 / 168, 'touch');
+          const followed = [usage()];
+          point('pointermove', 42 / 168, 'touch');
+          followed.push(usage());
+          document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));
+          point('pointermove', 21 / 168, 'touch');
+          followed.push(usage());
+          const lines = [30, 3].map(dx => {
+            point('pointerdown', 42 / 168, 'mouse');
+            point('click', 42 / 168, 'mouse', dx);
+            return p.querySelectorAll('.projection').length;
+          });
+          return [followed, lines];
+        """)
+        self.assertEqual(followed, ["10%", "30%", False])
+        self.assertEqual(lines, [0, 1])
+
+    def test_graph_that_tab_scrolls_into_view_shows_its_readout(self):
+        """Replicata: press Tab on the triangle of an open row at the lower edge of the window. The graph gets the focus, and
+        the browser scrolls it into view.
+        Expectata: it shows its readout, as it does when it is in view already.
+        Resultata if red: the scroll closes the readout that the focus has just opened. It takes an arrow key to get it
+        back."""
+        shown = inspect(piece(reading(84, 60)), """
+          document.querySelector('summary').click();
+          const plot = document.querySelector('.plot');
+          plot.focus();
+          window.dispatchEvent(new Event('scroll'));
+          return plot.classList.contains('is-active');
+        """)
+        self.assertTrue(shown)
+
+    def test_page_fits_a_phone_that_was_turned_upright(self):
+        """Replicata: open a graph on a phone held sideways, then turn the phone upright.
+        Expectata: the hidden readout moves along, so it still ends where the graph does.
+        Resultata if red: the readout stays where it was on the wide screen, and the phone shrinks the whole page to 70%
+        to make room for it."""
+        card = reading(150, 80)
+        samples = {q.history_key(card, card.windows[0]): [((START + h * HOUR).timestamp(), p) for h, p in [(42, 24), (150, 80)]]}
+        over = inspect(piece(card, samples), """
+            const main = document.querySelector("main"), plot = document.querySelector(".plot");
+            const over = () => plot.querySelector(".callout").getBoundingClientRect().right - plot.getBoundingClientRect().right;
+            main.style.width = "700px";
+            document.querySelector("summary").click();
+            window.dispatchEvent(new Event("resize"));
+            plot.focus();
+            plot.blur();
+            const wide = over();
+            main.style.width = "320px";
+            window.dispatchEvent(new Event("resize"));
+            return [wide, over()];
+        """)
+        for px in over:
+            self.assertLessEqual(px, 1)
+
     def test_prior_deadline_carries_over_for_unstarted_rolling_window(self):
         """Replicata: Antigravity Opus/GPT reaches 100% before its deadline, then resets to 0% with
         reset_time omitted while Gemini is still running, Claude Duet is untimed, and Codex resets early
@@ -363,6 +454,61 @@ class GraphQuals(unittest.TestCase):
         self.assertIn(f"−2h\u20090m\u20090s</time>{idle_tail}</span>", dom_rows["Antigravity Opus/GPT"])
         self.assertIn(q.L["idle_tip"], dom_rows["Antigravity Opus/GPT"])
         self.assertIn('class="now" style="left:100.0%"', dom_rows["Antigravity Opus/GPT"])
+
+    def test_idle_time_counts_from_the_end_of_the_last_clock(self):
+        """Replicata: a used week runs out at its reset. The next week's clock then does one of three things. It shows 0% to
+        its end. It is taken back while the quota is untouched, as Gemini's was on Dec 20. Or the provider starts the
+        week over early, at 60%. After that nobody starts a week. Or the next week is used, but without a known reset.
+        Expectata: the first counts from the second reset. The second counts from the first reset, also once the reset
+        that was taken back has passed. The third has no count, because its clock never ran out, nor has the last.
+        Resultata if red: "The most recent time we could've started this usage window" is off by up to a week."""
+        for clock, readings, end in (
+                ("shows 0% to its end", [(170, 0, 336), (335, 0, 336), (340, 0, None)], [336]),
+                ("taken back", [(170, 0, 336), (175, 0, 336), (190, 0, None), (340, 0, None)], [168]),
+                ("started over early", [(170, 1, 336), (250, 60, 336), (260, 0, None), (270, 0, None)], []),
+                ("in use, reset unknown", [(170, 5, None), (200, 10, None)], [])):
+            with self.subTest(clock=clock), tempfile.TemporaryDirectory() as d:
+                for hours, used, reset in [(100, 90, 168), *readings]:
+                    card = q.Card("OpenAI Codex", [q.Window("168h", used, reset and START + reset * HOUR, 168 * 3600)], START + hours * HOUR)
+                    q.record_history(d, [card])
+                self.assertEqual([(t - START) / HOUR for t in q.prior_deadlines(d, card.as_of).values()], end)
+
+    def test_idle_time_is_a_period_of_its_own(self):
+        """Replicata: nobody starts the week for a day. Then it runs, reaches 90% and resets, and again nobody starts it.
+        Expectata: the graph has the readings since that reset.
+        Resultata if red: the first idle day joins them, as a flat line at 0% through a week that was used."""
+        end = START + 192 * HOUR
+        with tempfile.TemporaryDirectory() as d:
+            for hours, used, reset in ((1, 0, None), (20, 0, None), (24, 1, end), (191, 90, end), (193, 0, None), (200, 0, None)):
+                card = q.Card("OpenAI Codex", [q.Window("168h", used, reset, 168 * 3600)], START + hours * HOUR)
+                [samples] = q.record_history(d, [card]).values()
+        self.assertEqual(samples, [((START + hours * HOUR).timestamp(), 0) for hours in (193, 200)])
+
+
+class ClockQuals(unittest.TestCase):
+    def test_dates_follow_the_readers_clock(self):
+        """Replicata: a computer whose clock is set to UTC draws a page that is read in New York, as a shared page can be.
+        Its one row was read at 01:00 UTC on Dec 18. Its week resets 24 hours later, its five hours two hours later, and
+        a free reset runs out three hours later. Open its graph.
+        Expectata: all four dates are in New York's time, from 8 PM on Dec 17 to 8 PM on Dec 18.
+        Resultata if red: one page has two clocks, or everybody outside one time zone has to convert every date."""
+        at = dt.datetime(2026, 12, 18, 1, tzinfo=dt.UTC)
+        card = q.Card("OpenAI Codex", [q.Window("168h", 40.0, at + 24 * HOUR, 168 * 3600),
+                                       q.Window("5h", 10.0, at + 2 * HOUR, 5 * 3600, burst=True)], at,
+                      benefits=q.Benefits(1, (at + 3 * HOUR,)))
+        samples = {q.history_key(card, card.windows[0]): [((at - 24 * HOUR).timestamp(), 10), (at.timestamp(), 40)]}
+        with clock_set_to("UTC"):
+            page = q.html_page([card], at=at, history=samples)
+        with clock_set_to("America/New_York"):
+            dom = browser_dom(page, at, """<output></output><script>
+              document.querySelector(".row summary").click();
+              document.querySelector("output").textContent = JSON.stringify([".reset", ".burst", ".reset-credit"].map(
+                s => document.querySelector(s).dataset.tip).concat(document.querySelector(".row .plot").textContent));
+            </script>""")
+        said = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom, re.S)[1]))
+        for date, text in zip(("Fri Dec 18, 8:00 PM EST", "Thu Dec 17, 10:00 PM EST", "Thu Dec 17, 11:00 PM EST", "12/17 20:00 EST"),
+                              said, strict=True):
+            self.assertIn(date, text)
 
 
 class ProjectionQuals(unittest.TestCase):
@@ -420,6 +566,59 @@ class ProjectionQuals(unittest.TestCase):
             self.assertEqual(result[index][0], "—")
         for index in (4, 6):
             self.assertIsNone(result[index][0])
+
+    def test_falling_line_ends_at_zero(self):
+        """Replicata: a provider takes back most of what it had counted: first 60%, a quarter of the week later 20%. Click the first
+        reading.
+        Expectata: the dotted line falls, reaches 0% another eighth of the week later, and ends there.
+        Resultata if red: it leaves the graph, or shows use below zero."""
+        card = reading(84, 20)
+        samples = [((START + h * HOUR).timestamp(), p) for h, p in [(42, 60), (84, 20)]]
+        end, readout = inspect(piece(card, {q.history_key(card, card.windows[0]): samples}), """
+          document.querySelector('summary').click();
+          const p = document.querySelector('.plot');
+          for (const key of ['ArrowLeft', 'Enter', 'End']) p.dispatchEvent(new KeyboardEvent('keydown', {key}));
+          return [['x2', 'y2'].map(a => Number(p.querySelector('.projection').getAttribute(a))), p.querySelector('.usage-key').textContent];
+        """)
+        for actual, expected in zip(end, (62.5, 100), strict=True):
+            self.assertAlmostEqual(actual, expected, places=2)
+        self.assertEqual(readout, "0.0%")
+
+    def test_ends_where_fable_quota_does(self):
+        """Replicata: other models have taken 10.4% of Fable's half, and Fable itself is at 40% and climbing.
+        Click an earlier reading.
+        Expectata: the dotted line stops at 89.6%, the lower edge of the hatching, and so does its readout.
+        Resultata if red: it runs on into quota that is gone, so Fable seems to last longer than it will."""
+        card = reading(84, 40)
+        window = card.windows[0]
+        window.lost_pct = 10.4
+        samples = [((START + h * HOUR).timestamp(), p) for h, p in [(42, 0), (84, 40)]]
+        level, readout = inspect(piece(card, {q.history_key(card, window): samples}), """
+          document.querySelector('summary').click();
+          const p = document.querySelector('.plot');
+          for (const key of ['ArrowLeft', 'Enter', 'End']) p.dispatchEvent(new KeyboardEvent('keydown', {key}));
+          return [Number(p.querySelector('.projection').getAttribute('y2')), p.querySelector('.usage-key').textContent];
+        """)
+        self.assertAlmostEqual(level, 10.4, places=2)
+        self.assertEqual(readout, "89.6%")
+
+    def test_graph_without_a_future_has_nothing_to_predict(self):
+        """Replicata: click a graph that ends at its latest reading, such as Duet's or the one of all that went to waste.
+        Expectata: no dotted line.
+        Resultata if red: a line from there to the latest reading, which says nothing. No click past that reading is
+        possible, so it can't be taken away again with the mouse, and it is back after every reload."""
+        duet = q.Card("Claude Duet", [q.Window("credit", 60, None)], START + 84 * HOUR)
+        samples = [((START + h * HOUR).timestamp(), p) for h, p in [(21, 10), (63, 30), (84, 60)]]
+        lines = inspect(piece(duet, {q.history_key(duet, duet.windows[0]): samples}), """
+          document.querySelector('summary').click();
+          const plot = document.querySelector('.plot'), box = plot.getBoundingClientRect();
+          return [.1, .5, .9].map(part => {
+            const clientX = box.left + part * box.width;
+            for (const type of ['pointerdown', 'click']) plot.dispatchEvent(new PointerEvent(type, {clientX}));
+            return plot.querySelectorAll('.projection').length;
+          });
+        """)
+        self.assertEqual(lines, [0, 0, 0])
 
     def test_rate_and_reset(self):
         """Replicata: choose a slow interval, then a flat interval via keyboard.

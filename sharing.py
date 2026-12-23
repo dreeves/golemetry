@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -14,39 +15,25 @@ import quotidiguts as q
 
 ORIGIN = "https://quotidian.dreev.es"
 MAX_BYTES = 65536
-COLORS = {"--c-" + c for c in "orange pink blue green purple yellow teal".split()} | {"--text-muted"}
-
-
-def packet(cards):
-    """Export visible usage only. Never serialize the underlying Card or Window."""
-    def quota(w):
-        return [w.used_pct, w.resets_at.timestamp() if w.resets_at else None, w.duration_s]
-
-    rows = []
-    for card in map(q.dashboard_card, cards):
-        for w in q.visible_windows(card):
-            label, color = q.bar_meta(card, w.name)
-            short = q.burst_for(card, w)
-            rows.append(dict(label=label, color=color, observed=card.as_of.timestamp(),
-                             quota=quota(w), lost=w.lost_pct, allowed=card.allowed,
-                             burst=quota(short) if short and short is not w else None))
-    return json.dumps(rows, allow_nan=False, separators=(",", ":")).encode()
 
 
 def check_access(slug, key):
+    """A slug is the path of a page without its slash: "" for / and "alice" for /alice."""
     if not re.fullmatch(r"(?:[a-z][a-z0-9-]{0,47})?", slug) or not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", key):
         raise ValueError("slug / key")
 
 
 def publish(handler, slug, key):
     check_access(slug, key)
-    body = packet(handler.readings())
-    request = urllib.request.Request(f"{ORIGIN}/{slug}", data=body, method="PUT",
+    request = urllib.request.Request(f"{ORIGIN}/{slug}", data=handler.packet(), method="PUT",
                                      headers={"Content-Type": "application/json"})
     request.add_unredirected_header("Authorization", "Bearer " + key)
-    with urllib.request.urlopen(request, timeout=20) as response:
-        if response.status != 204:
-            raise ValueError(response.status)
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            if response.status != 204:
+                raise ValueError(response.status)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {e.read(300).decode(errors='replace')}") from None
 
 
 def start(handler, slug, key):
@@ -54,6 +41,8 @@ def start(handler, slug, key):
     check_access(slug, key)
 
     def run():
+        # Until a browser has told the settings, there is no reading to upload.
+        handler.settled.wait()
         while True:
             try:
                 publish(handler, slug, key)
@@ -66,38 +55,47 @@ def start(handler, slug, key):
 
 def unpack(rows):
     """Rebuild one card per displayed row. Public service keys are independent of local login keys."""
-    def require(condition):
+    def require(condition, *said):
         if not condition:
-            raise ValueError("packet")
+            raise ValueError(said)
 
-    def number(value, limit):
-        require(type(value) in (int, float) and math.isfinite(value) and 0 <= value <= limit)
+    def number(label, value, limit):
+        require(type(value) in (int, float) and math.isfinite(value) and 0 <= value <= limit, label, value)
         return value
 
-    def window(name, data, burst=False):
-        require(type(data) is list)
+    def window(label, data, burst=False):
+        require(type(data) is list and len(data) == 3 and type(burst) is bool, label, data, burst)
         pct, reset, duration = data
-        used = None if pct is None else number(pct, 1e6)
-        at = None if reset is None else q.epoch(number(reset, 1e11))
-        require(duration is None and not burst or number(duration, 1e9) > 0)
-        return q.Window(name, used, at, duration, burst=burst)
+        used = None if pct is None else number(label, pct, 1e6)
+        at = None if reset is None else q.epoch(number(label, reset, 1e11))
+        require(duration is None and not burst or number(label, duration, 1e9) > 0, label, data)
+        return q.Window(label, used, at, duration, burst=burst)
 
-    require(type(rows) is list and 0 < len(rows) <= 100)
+    require(type(rows) is list and 0 < len(rows) <= 100, rows)
     cards, colors = [], {}
     for row in rows:
-        require(type(row) is dict and row.keys() == {"label", "color", "observed", "quota", "lost", "allowed", "burst"})
-        label = row["label"]
-        require(type(label) is str and 0 < len(label) <= 150 and label.isprintable())
+        require(type(row) is dict and row.keys() == {"label", "color", "observed", "quota", "lost", "fable_limit", "allowed",
+                                                     "places", "burst", "lone", "expiries"}, row)
+        label, color, places = row["label"], row["color"], row["places"]
+        require(type(label) is str and 0 < len(label) <= 150 and label.isprintable(), label)
         service = "shared/" + label
-        require(service not in colors and row["color"] in COLORS)
-        colors[service] = row["color"]
-        main = window(label, row["quota"])
-        main.lost_pct = number(row["lost"], 100)
+        require(service not in colors, label)
+        # It is drawn as var(<color>) in a style attribute.
+        require(re.fullmatch(r"--[a-z-]+", color), label, color)
+        colors[service] = color
+        main = window(label, row["quota"], row["lone"])
+        main.lost_pct = number(label, row["lost"], 100)
+        main.fable_limit = row["fable_limit"]
+        require(type(main.fable_limit) is bool, label, main.fable_limit)
+        require(type(places) is int and 0 <= places <= 2, label, places)
         windows = [main]
         if row["burst"] is not None:
-            windows.append(window("burst", row["burst"], True))
-        require(row["allowed"] is None or type(row["allowed"]) is bool)
-        cards.append(q.Card(service, windows, q.epoch(number(row["observed"], 1e11)), allowed=row["allowed"]))
+            windows.append(window(label, row["burst"], True))
+        require(row["allowed"] is None or type(row["allowed"]) is bool, label, row["allowed"])
+        require(type(row["expiries"]) is list, label, row["expiries"])
+        expiries = tuple(q.epoch(number(label, t, 1e11)) for t in row["expiries"])
+        cards.append(q.Card(service, windows, q.epoch(number(label, row["observed"], 1e11)), allowed=row["allowed"],
+                            benefits=q.Benefits(len(expiries), expiries), places=places))
     return cards, colors
 
 
@@ -141,11 +139,12 @@ def receiver(keys, directory):
             if len(raw) != size:
                 return reply(400)
             cards, colors = unpack(json.loads(raw))
-        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
-            return reply(400)
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as e:
+            return reply(400, f"{type(e).__name__}: {e}"[:300].encode(), "text/plain; charset=utf-8")
         folder.mkdir(parents=True, exist_ok=True)
         history = q.record_history(folder, cards)
-        q.atomic_write(page, q.html_page(cards, history=history, previous=q.previous_week(folder, cards),
+        q.atomic_write(page, q.html_page(cards, q.now(), history=history, previous=q.previous_week(folder, cards),
+                                         deadlines=q.prior_deadlines(folder, q.now()),
                                          colors=colors, public_url=ORIGIN + path))
         return reply(204)
 

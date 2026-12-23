@@ -1,9 +1,11 @@
 """Offline quals for banked resets and extra usage."""
 import datetime as dt
+import json
 import re
 import unittest
 from unittest import mock
 
+from dashboard_quals import inspect_page
 from quals import NOW, epoch, CODEX_FIXTURE, CLAUDE_FIXTURE, COPILOT_FIXTURE, Home, codex_reply
 import quotidiguts as ud
 
@@ -75,18 +77,20 @@ class BenefitsQuals(unittest.TestCase):
                 self.assertEqual("is-muted" in pill, not count)
 
     def test_reset_pill_urgency_and_claude_link(self):
-        """Replicata: resets expiring in 8 days, 7 days, 2 days, 24 hours, 1 hour, 0 resets, and Claude.
+        """Replicata: a reset expiring in 8 days, 7 days, 2 days, 24 hours, 1 hour, 0 resets, and Claude.
         Expectata: >7d is normal, <=7d is orange (is-soon), <=1d is red (is-urgent), 0/Claude is grayed
         out, and Claude's reset pill itself links to Claude's usage settings.
         Resultata if red: expiring resets lack urgency cues or Claude's pill isn't a link."""
-        for hours, want in [(8 * 24, None), (7 * 24, "is-soon"), (48, "is-soon"),
-                            (24, "is-urgent"), (1, "is-urgent")]:
-            with self.subTest(hours=hours):
-                badges = ud.benefits_html(self.codex(self.resets(hours)), NOW)
-                [pill] = re.findall(r'<[^>]*class="benefits-badge reset-credit[^"]*"[^>]*>', badges)
-                self.assertEqual("is-soon" in pill, want == "is-soon")
-                self.assertEqual("is-urgent" in pill, want == "is-urgent")
-                self.assertNotIn("is-muted", pill)
+        cues = [(8 * 24, []), (7 * 24, ["is-soon"]), (48, ["is-soon"]), (24, ["is-urgent"]), (1, ["is-urgent"]), (0, ["is-muted"])]
+        seen = inspect_page([self.codex(self.resets(8 * 24))], """
+          const pill = document.querySelector('.benefits-badge.reset-credit'), start = Date.now();
+          return """ + json.dumps([hours for hours, _ in cues]) + """.map(hours => {
+            Date.now = () => start + (8 * 24 - hours) * 3600e3;
+            window.dispatchEvent(new Event('resize'));
+            return [hours, ['is-muted', 'is-soon', 'is-urgent'].filter(c => pill.classList.contains(c))];
+          });
+        """)
+        self.assertEqual(seen, [[hours, cue] for hours, cue in cues])
         claude_badges = ud.benefits_html(self.claude(dict(is_enabled=False)), NOW)
         [pill] = re.findall(r'<a [^>]*class="benefits-badge reset-credit[^"]*"[^>]*>[^<]*</a>', claude_badges)
         self.assertIn('href="https://claude.ai/settings/usage"', pill)
@@ -188,13 +192,29 @@ class BenefitsQuals(unittest.TestCase):
                     self.assertNotIn("$0", pill)
         premium = dict(COPILOT_FIXTURE["quota_snapshots"]["premium_interactions"],
                        overage_count=0, overage_permitted=True)
-        with mock.patch.object(ud, "copilot_usage", return_value={"quota_snapshots": {"premium_interactions": premium}}):
+        with mock.patch.object(ud, "copilot_usage", return_value={**COPILOT_FIXTURE, "quota_snapshots": {"premium_interactions": premium}}):
             cop = ud.copilot_card()
         [pill] = re.findall(r'<a [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*</a>',
                             ud.benefits_html(cop, NOW))
         self.assertIn(">$0<", pill)
         self.assertIn("is-muted", pill)
         self.assertTrue(self.codex(None, individualLimit={"unit": "usd", "limit": "100", "used": None}).error)
+
+    def test_codex_spending_in_credits(self):
+        """Replicata: a workspace caps what each member may use beyond the quota. It counts in credits, as Codex does when
+        it names no unit.
+        Expectata: the credits used, with the cap in the tooltip. Without a cap, none used is the grayed-out $0.
+        Resultata if red: credits look like dollars, or a zero without a cap looks like spending."""
+        credits = ud.L["credits"]
+        for used, limit, text, budget, muted in (("120.5", "500", f"{credits} 120.5", "500", False),
+                                                 ("0", "500", f"{credits} 0", "500", False),
+                                                 ("7", "unlimited", f"{credits} 7", "∞", False),
+                                                 ("0", "unlimited", "$0", "∞", True)):
+            with self.subTest(used=used, limit=limit):
+                badges = ud.benefits_html(self.codex(None, individualLimit={"used": used, "limit": limit}), NOW)
+                [(cls, tip, shown)] = re.findall(r'class="benefits-badge extra-usage([^"]*)".*? data-tip="([^"]*)"[^>]*>([^<]*)<', badges)
+                self.assertEqual((shown, "is-muted" in cls), (text, muted))
+                self.assertIn(budget, tip)
 
     def test_balance_and_spend_are_distinct(self):
         """Replicata: Codex reports a credit balance and separate per-member spend control.
@@ -239,7 +259,7 @@ class BenefitsQuals(unittest.TestCase):
         Expectata: only the overage appears as extra usage. Resultata if red: all credits appear as spend."""
         premium = dict(COPILOT_FIXTURE["quota_snapshots"]["premium_interactions"],
                        overage_count=4.75, overage_permitted=True, credits_used=328)
-        with mock.patch.object(ud, "copilot_usage", return_value={"quota_snapshots": {"premium_interactions": premium}}):
+        with mock.patch.object(ud, "copilot_usage", return_value={**COPILOT_FIXTURE, "quota_snapshots": {"premium_interactions": premium}}):
             card = ud.copilot_card()
         badges = ud.benefits_html(card, NOW)
         self.assertIn("4.75", badges)

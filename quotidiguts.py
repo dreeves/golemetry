@@ -1,11 +1,17 @@
 """Guts of Quotidian -- what quotidian.py is a wrapper for
 
 Terminology:
+  service = one account at one provider. The provider's id for the account, or a fixed name (e.g. GitHub Copilot),
+            identifies its card, its history and its routes.
   card    = one service's fetch result: its windows, error, and as-of time.
   window  = one usage limit with optional reset time and duration (e.g. Claude seven_day).
   burst   = short-term nested throttle cap (e.g. 5h inside 7d); excluded from waste-priority ranking.
+  pool    = a Claude login's weekly quota, which all its models share.
+  budget  = half of that pool: Fable's, or the other models'. (The budget in `Benefits` is the cap on extra usage.)
   as-of   = when the service's numbers were true: fetch/snapshot time for live sources, entry time for Duet.
   pace    = rate needed to use the remaining quota by reset, as a multiple of the normal rate over the full window.
+  on pace = with as much of the quota used, in percent, as of the period is over (`ideal_pct`): where the ticks on a bar and
+            the red line on a graph are.
   urgency = pace velocity dp/dt (required pace divided by days left, in ×/day); ranks rows highest-first.
 """
 import contextlib
@@ -13,6 +19,7 @@ import dataclasses
 import datetime as dt
 import decimal
 import functools
+import getpass
 import glob
 import hashlib
 import html
@@ -24,6 +31,8 @@ import os
 import platform
 import queue
 import re
+import runpy
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -31,27 +40,32 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-assert sys.version_info >= (3, 11), "needs Python 3.11+ (for datetime.fromisoformat on ISO 8601 with Z)"
+# TODO: "Needs Python 3.11+ (for datetime.fromisoformat on ISO 8601 with Z)."
+assert sys.version_info >= (3, 11), "Python 3.11+ requiritur (datetime.fromisoformat, ISO 8601 cum Z)."
 
-TZ = ZoneInfo("America/Los_Angeles")
 DEFAULT_PORT = 8765
 DASHBOARD_URL = f"http://127.0.0.1:{DEFAULT_PORT}/"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-CODEX_TIMEOUT_S = 25
+# A CLI may have to refresh its login first, for which codex 0.177.3 allows itself 45 s. Stopped halfway through that, it
+# can lose the login.
+CODEX_TIMEOUT_S = CLI_TIMEOUT_S = 60
 TOKEN_TIMEOUT_S = 3
-CLI_TIMEOUT_S = 25
 CLAUDE_WINDOW_S = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
 AGY_WINDOW_S = {"5h": 5 * 3600, "weekly": 7 * 86400}
 STALE_S = 900
 POLL_S = 5 * 60
+# How many polls in a row have to fail until a row says so: an hour of them.
+PATIENCE = 3600 // POLL_S
+# Codex's reset times vary by up to three seconds from reading to reading (seen Dec 17-21). Two that are closer than this are one.
+SAME_RESET_S = 60
 SOURCE = os.path.abspath(__file__)
-REVISION = os.stat(SOURCE).st_mtime_ns
 
 L = { # stringles
     # Elapsed share of the window at the last reading.
@@ -91,46 +105,85 @@ L = { # stringles
     "account": "Account",
     "recent": "Last 7 days",
     "lifetime": "All time",
-    "weekly_total": "{total:g}% of total weekly quota used",
+    # TODO: "How much quota has gone to waste so far, all accounts together. 100% is one whole bar that expired unused. A bar
+    # whose clock nobody starts goes to waste too."
+    "waste": ("Quantum quotae adhuc periit, omnibus rationibus simul numeratis. 100% est una linea integra, quae sine usu "
+              "exspiravit. Perit etiam linea, cuius horologium nemo incipit."),
+    "weekly_total": "{total} of total weekly quota used",
     "bad_split": "Some kind of error about how Fable should be allocated half the weekly Claude quota.",
-    # "No number yet. Click the — to enter used/limit."
+    # TODO: "No number yet. Click the — to enter used/limit."
     "duet_missing": "Nullus numerus adhuc. Preme — in linea Claude Duet ut CONSUMPTUM/LIMES scribas.",
-    # "Bad Duet numbers (need used >= 0 and limit > 0): {used}, {limit}"
+    # TODO: "Bad Duet numbers (need used >= 0 and limit > 0): {used}, {limit}"
     "duet_bad_numbers": "Numeri Duet vitiosi (consumptum >= 0, limes > 0): {used}, {limit}",
-    # "No Claude Code login found ({where})."
-    "claude_no_login": "Nulla tessera Claude Code inventa: {where}",
-    # "The Claude Code login at {where} belongs to organization {found}, not {expected}."
-    "claude_wrong_org": "Tessera Claude Code ({where}) societatis {found} est, non {expected}.",
-    # "The Claude Code login at {where} has expired and Claude Code did not refresh it. Sign in again:
-    # CLAUDE_CONFIG_DIR={folder} {exe} auth login. Claude Code said: {said}"
-    "claude_stale_login": ("Tessera Claude Code ({where}) exspiravit nec a Claude Code renovata est. Iterum intra: "
-                           "CLAUDE_CONFIG_DIR={folder} {exe} auth login. Claude Code dixit: {said}"),
-    # "Can't find Claude Code (`claude`) on PATH or in its VS Code extension."
+    # TODO: "Switch to this account" (a row's switch, when the row's tool, Claude Code or Codex, is signed in
+    # to another account)
+    "switch_to": "Ad hanc rationem transi",
+    # TODO: "This account is the one in use" (a row's switch, grayed out: on the account its tool is signed in to, and
+    # on the rows of services that have one account)
+    "switch_on": "Haec ratio in usu est",
+    # TODO: "This account is already the one in use."
+    "switch_same": "Haec ratio iam in usu est.",
+    # TODO: "The login at {where} belongs to account {account}, which isn't in the settings, so it has no parking spot.
+    # Nothing was moved."
+    "switch_unknown": ("Tessera ({where}) rationis {account} est, quae in optionibus non est: locus ei deest. "
+                       "Nihil motum est."),
+    # TODO: "The login at {where} was renewed in the middle of the switch. It stays in use. Click again."
+    "login_changed": "Tessera ({where}) interea renovata est et in usu manet. Iterum preme.",
+    # TODO: "{where}: no error was reported, but the change was not made."
+    "login_unmoved": "{where}: nullus error nuntiatus est, sed mutatio facta non est.",
+    # TODO: "{folder} can't hold a login of the dashboard's. That takes a folder of its own, directly in the home folder, such
+    # as .claude-work. (~/.claude and ~/.codex belong to Claude Code and Codex themselves.)"
+    "bad_folder": ("{folder} tesseram tabulae continere non potest. Directorium proprium in ipso directorio domestico "
+                   "postulatur, velut .claude-work. (~/.claude et ~/.codex ipsorum Claude Code et Codex sunt.)"),
+    # TODO: "{where} lists more than once: {names}" (`where` is a file, or the title of the settings)
+    "listed_twice": "{where} plus semel continet: {names}",
+    # TODO: "No Claude Code login found ({where}). Sign in:" (the sign-in command follows, here and wherever else a
+    # message ends in "Sign in:" or "Sign in again:")
+    "claude_no_login": "Nulla tessera Claude Code inventa: {where}. Intra:",
+    # TODO: "The Claude Code login at {where} belongs to organization {found}, not {expected}. Sign in again:"
+    "claude_wrong_org": "Tessera Claude Code ({where}) societatis {found} est, non {expected}. Iterum intra:",
+    # TODO: "The Claude Code login at {where} ran out on {date}. Sign in again:"
+    "claude_ran_out": "Tessera Claude Code ({where}) exspiravit: {date}. Iterum intra:",
+    # TODO: "The access token of the Claude Code login at {where} has expired and Claude Code did not refresh it. It
+    # said: {said}. If the login itself no longer works, sign in again: {sign_in}"
+    "claude_stale_login": ("Signum tesserae Claude Code ({where}) exspiravit nec a Claude Code renovatum est, quod dixit: "
+                           "{said}. Si tessera ipsa non iam valet, iterum intra: {sign_in}"),
+    # TODO: "Can't find Claude Code (`claude`) on PATH or in its VS Code extension."
     "claude_missing": "Programma `claude` nec in PATH nec in extensione VS Code inventum.",
-    # "Can't find `codex` on PATH."
+    # TODO: "Can't find `codex` on PATH."
     "codex_missing": "Programma `codex` in PATH non inventum.",
-    # "codex app-server didn't respond in {s} seconds."
+    # TODO: "codex app-server didn't respond in {s} seconds."
     "codex_timeout": "codex app-server non respondit intra {s} secundas.",
     # Codex could not return token counts, with the failing RPC and kind of error.
     "token_error": "Codex error: {error}",
-    # "codex app-server quit without replying."
+    # TODO: "codex app-server quit without replying."
     "codex_eof": "codex app-server sine responso exiit.",
-    # "No Codex login found: {folder} is missing. To make one: mkdir {folder} && CODEX_HOME={folder} codex login"
-    "codex_no_folder": ("Nulla tessera Codex inventa: {folder} deest. Ut fiat: "
-                        "mkdir {folder} && CODEX_HOME={folder} codex login"),
-    # "codex app-server, run with CODEX_HOME={folder}, answered: {error}. If the login is missing or has
-    # lapsed, sign in again: CODEX_HOME={folder} codex login"
-    "codex_refused": ("codex app-server, cui CODEX_HOME={folder}, respondit: {error}. Si tessera deest aut "
-                      "exspiravit, iterum intra: CODEX_HOME={folder} codex login"),
-    # "Codex in {folder} reported usage for account {found}, not {expected}. If that's another account,
-    # sign in again and pick the right one: CODEX_HOME={folder} codex login"
+    # TODO: "codex app-server, run with CODEX_HOME={folder}, answered: {error}. The login is missing or has run out.
+    # Sign in:"
+    "codex_lapsed": "codex app-server, cui CODEX_HOME={folder}, respondit: {error}. Tessera deest aut exspiravit. Intra:",
+    # TODO: "codex app-server, run with CODEX_HOME={folder}, answered: {error}"
+    "codex_refused": "codex app-server, cui CODEX_HOME={folder}, respondit: {error}",
+    # TODO: "Codex in {folder} reported usage for account {found}, not {expected}. If that's another account,
+    # sign in again:"
     "codex_wrong_account": ("Codex ({folder}) usum rationis {found} rettulit, non {expected}. Si alia ratio est, "
-                            "iterum intra et rectam elige: CODEX_HOME={folder} codex login"),
-    # "Can't find `agy`."
+                            "iterum intra:"),
+    # TODO: "Can't find `agy`."
     "agy_missing": "Programma `agy` non inventum.",
-    # "Can't find `gh` on PATH."
+    # TODO: "Can't find `gh` on PATH."
     "gh_missing": "Programma `gh` in PATH non inventum.",
-    # "Takes no arguments. Just run: python3 quotidian.py"
+    "settings": "Advanced settings",
+    "prefer_fable": "Is Fable currently preferrable?",
+    # TODO: "Folder", "Name", "Account id" (what each entry of an account holds, in the order they come in. The folder is
+    # directly in the home folder. The name is optional.)
+    "entries": {"config_dir": "Directorium", "home": "Directorium", "short": "Nomen", "org": "Numerus rationis",
+                "account": "Numerus rationis"},
+    # TODO: "Add an account"
+    "add": "Adde rationem",
+    # TODO: "Remove this account"
+    "remove": "Remove rationem",
+    # TODO: "Save" (the settings take effect, and this browser keeps them)
+    "save": "Serva",
+    # TODO: "Takes no arguments. Just run: python3 quotidian.py"
     "no_cli_args": "Nulla argumenta admittuntur; curre: python3 quotidian.py",
 }
 
@@ -139,11 +192,11 @@ class ClaudeLogin:
     """One Claude Code login the dashboard reads."""
     config_dir: str  # The CLAUDE_CONFIG_DIR it was made with, relative to HOME.
     org: str  # UUID of the organization whose quota its bars show. Claude Code stores it beside the token.
-    short: str | None = None  # Label of its weekly pool when no Fable limit splits the pool in two.
+    short: str | None = None  # What its bars call the account. Default: the organization's name.
 
 
-# Each Claude Code login the dashboard reads, by service. Both are the dashboard's own, apart from the
-# login in Claude Code's default folder, ~/.claude, which `/` → Switch account replaces.
+# Each Claude Code login in the settings, by service. All are the dashboard's own, apart from the login in
+# Claude Code's default folder, ~/.claude, which `/` → Switch account and a row's switch replace.
 CLAUDE_LOGINS: dict[str, ClaudeLogin]
 
 
@@ -152,21 +205,22 @@ class CodexLogin:
     """One Codex login the dashboard reads."""
     home: str  # The CODEX_HOME it was made with, relative to HOME.
     account: str  # Id of the ChatGPT account whose quota its bar shows, as the rate-limits reply's accountId.
-    short: str | None = None
+    short: str | None = None  # Its bar's whole label. Default: "<workspace> Codex", or `home` if the workspace has no name.
 
 
-# Each Codex login the dashboard reads, by service. Both are the dashboard's own, apart from the login in
-# Codex's default folder, ~/.codex, which signing in from the Codex CLI, its VS Code extension or the
-# ChatGPT app replaces.
+# Each Codex login in the settings, by service. All are the dashboard's own, apart from the login in Codex's
+# default folder, ~/.codex, which a row's switch or signing in from the Codex CLI, its VS Code extension or
+# the ChatGPT app replaces.
 CODEX_LOGINS: dict[str, CodexLogin]
 
-# Exact display names and color tokens for each quota bar in the HTML UI (SPOT).
+# Label and color of each bar of the providers that have one account here, by service and window.
 SINGLE_BARS = {
     ("Antigravity", "Gemini Models weekly"): ("Gemini", "--c-green"),
     ("Antigravity", "Claude and GPT models weekly"): ("Antigravity Opus/GPT", "--c-purple"),
     ("Claude Duet", "credit"): ("Claude Duet", "--c-yellow"),
     ("GitHub Copilot", "premium_interactions"): ("Copilot", "--c-teal"),
 }
+SINGLE_SERVICES = {service for service, _ in SINGLE_BARS}
 
 @dataclasses.dataclass
 class Window:
@@ -177,6 +231,7 @@ class Window:
     burst: bool = False
     edit_value: str = ""
     lost_pct: float = 0.0  # Fable budget taken by other models, separate from actual Fable usage
+    fable_limit: bool = False  # Whether the other half of its pool is Fable's, which usage past 100% eats into
     budget_hint: str = ""
     group: str = ""  # Antigravity gives each model group an independent short limit.
 
@@ -195,7 +250,7 @@ USAGE_URL: dict[str, str]
 
 @dataclasses.dataclass(frozen=True)
 class Benefits:
-    """Account-wide banked resets and paid usage. Neither is a recurring quota window."""
+    """Account-wide free resets and paid usage. Neither is a recurring quota window."""
     resets: int | None = None  # Unknown if the provider omitted the summary.
     expiries: tuple[dt.datetime, ...] = ()  # Earliest first. Codex can return fewer dates than resets.
     extra: str = ""  # Amount spent, with its unit.
@@ -209,12 +264,22 @@ class Card:
     as_of: dt.datetime
     error: str | None = None
     benefits: Benefits = Benefits()
-    tokens: TokenUsage | None = None
+    tokens: TokenUsage = TokenUsage()
     allowed: bool | None = None  # Codex's permission for ordinary included usage, independent of rounding.
-    account_name: str | None = None
+    account_name: str | None = None  # What the provider calls the account. Asked for only when it has no short name.
+    sign_in: str | None = None  # The command that mends `error`, when a new login would.
+    patience: int = 0  # How many more failures in a row its row keeps to itself, as the next poll may mend them.
+    places: int = 0  # Decimal places supported even at a whole percentage, if PCT_PLACES doesn't list the service.
 
 
-# Cached cards and windows outlive a reload. Keep calculations off those instances.
+def renewed(card):
+    """A reading from before a reload, made over with today's classes. Theirs may lack today's fields or have others."""
+    def today(cls, old):
+        return cls(**{name: value for name, value in vars(old).items() if name in cls.__dataclass_fields__})
+    return dataclasses.replace(today(Card, card), windows=[today(Window, w) for w in card.windows],
+                               benefits=today(Benefits, card.benefits), tokens=today(TokenUsage, card.tokens))
+
+
 def exhausted(w):
     return w.used_pct is not None and w.used_pct + w.lost_pct >= 100.0
 
@@ -266,6 +331,12 @@ def check_optional_dict(val, name):
     assert val is None or isinstance(val, dict), f"{name} not a dict: {val!r}"
 
 
+def each_once(names, where):
+    """Fails if a name occurs twice in `names`, which come from `where`: a file or the settings."""
+    assert len(set(names)) == len(names), L["listed_twice"].format(
+        where=where, names=", ".join(sorted({n for n in names if names.count(n) > 1})))
+
+
 def num(x):
     assert isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x), f"not a number: {x!r}"
     return float(x)
@@ -285,7 +356,12 @@ def diff_s(a, b):
 
 
 def local(t):
-    return t.astimezone(TZ).strftime("%a %b %-d, %-I:%M %p %Z")
+    return t.astimezone().strftime("%a %b %-d, %-I:%M %p %Z")
+
+
+def js(text):
+    """`text` as a string literal for the page's script. "</script>" inside it would end the script."""
+    return json.dumps(text).replace("</", "<\\/")
 
 
 def used_2dp(p):
@@ -294,30 +370,44 @@ def used_2dp(p):
     return min(r, 99.99) if p < 100.0 else r
 
 
-def claude_bars(name):
-    return {"Fable weekly": (f"{name} Fable", "--c-orange"),
-            "seven_day": (f"{name} non-Fable", "--c-pink")}
+# A Claude login's bars, by whether its weekly pool is split in two. `{}` stands for the account's name.
+CLAUDE_BARS = {
+    False: {"seven_day": ("{}", "--c-pink")},
+    True: {"Fable weekly": ("{} Fable", "--c-orange"), "seven_day": ("{} non-Fable", "--c-pink")},
+}
 
 
-def configure_accounts(*, claude, codex, other=("Claude Duet", "Antigravity", "GitHub Copilot")):
-    """Service keys identify history and refresh routes. A short name changes only the label."""
-    global CLAUDE_LOGINS, CODEX_LOGINS, OTHER, BAR_META, PCT_PLACES, USAGE_URL
-    fixed = {svc for svc, _ in SINGLE_BARS}
-    assert len(fixed | claude.keys() | codex.keys()) == len(fixed) + len(claude) + len(codex)
-    assert set(other) <= fixed and len(set(other)) == len(other)
-    for service, entry in (claude | codex).items():
-        assert service and all(isinstance(v, str) and v.strip() for v in entry.values()), service
+def claude_bars(name, split):
+    return {window: (label.format(name), color) for window, (label, color) in CLAUDE_BARS[split].items()}
+
+
+def configure_accounts(*, claude, codex, prefer_fable, other):
+    """Service keys identify history and refresh routes. A short name changes only the label.
+    `prefer_fable`: whether Fable beats the other Claude models, so that its half of each week should be
+    saved for it. Then each Claude login gets a bar for Fable and one for the rest, otherwise just one.
+    `other`: which of the services that have one account here to show."""
+    global CLAUDE_LOGINS, CODEX_LOGINS, PREFER_FABLE, OTHER, BAR_META, PCT_PLACES, USAGE_URL
+    assert type(prefer_fable) is bool, f"prefer_fable: {prefer_fable!r}"
+    assert set(other) <= SINGLE_SERVICES, f"other: {other}"
+    for account in (*claude.values(), *codex.values()):
+        for name, value in account.items():
+            assert isinstance(value, str) and value and value == value.strip(), f"{name}: {value!r}"
     CLAUDE_LOGINS = {k: ClaudeLogin(**v) for k, v in claude.items()}
     CODEX_LOGINS = {k: CodexLogin(**v) for k, v in codex.items()}
-    for folder in [c.config_dir for c in CLAUDE_LOGINS.values()] + [c.home for c in CODEX_LOGINS.values()]:
-        assert Path(folder).name == folder and folder not in (".", "..", ".claude", ".codex"), folder
+    folders = [c.config_dir for c in CLAUDE_LOGINS.values()] + [c.home for c in CODEX_LOGINS.values()]
+    for folder in folders:
+        assert Path(folder).name == folder and folder not in (".", "..", ".claude", ".codex"), L["bad_folder"].format(folder=folder)
+    for names in ([*SINGLE_SERVICES, *claude, *codex], [*other], folders):
+        each_once(names, L["settings"])
+    PREFER_FABLE = prefer_fable
     OTHER = other
+    # Label and color of every configured bar, by service and window.
     BAR_META = SINGLE_BARS.copy()
     for k, login in CLAUDE_LOGINS.items():
-        for window, meta in claude_bars(login.short or k).items():
+        for window, meta in claude_bars(login.short or login.config_dir, prefer_fable).items():
             BAR_META[k, window] = meta
     for k, login in CODEX_LOGINS.items():
-        BAR_META[k, "168h"] = (login.short or k, "--c-blue")
+        BAR_META[k, "168h"] = (login.short or login.home, "--c-blue")
     # Decimal places supported even at a whole percentage. Codex reports whole points,
     # Claude and Copilot report tenths, and the other two sources give ratios.
     PCT_PLACES = {**dict.fromkeys(claude, 1), "GitHub Copilot": 1, "Antigravity": 2, "Claude Duet": 2}
@@ -328,27 +418,59 @@ def configure_accounts(*, claude, codex, other=("Claude Duet", "Antigravity", "G
     }
 
 
-def format_pct(p, service):
+def format_pct(p, service, places=0):
     """Keep any finer reading the provider actually supplied, up to hundredths."""
     value = used_2dp(p)
-    places = next(n for n in range(PCT_PLACES.get(service, 0), 3) if round(value, n) == value)
+    places = next(n for n in range(PCT_PLACES.get(service, places), 3) if round(value, n) == value)
     return f"{value:.{places}f}%"
 
 
 def read_json(path):
+    """An object can have a key twice in JSON. By itself, `json` keeps the last one and says nothing."""
+    def once(pairs):
+        each_once([key for key, _ in pairs], path)
+        return dict(pairs)
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        return json.load(f, object_pairs_hook=once)
 
 
-accounts_path = Path(data_dir(), "accounts.json")
-configure_accounts(**(read_json(accounts_path) if accounts_path.exists() else {"claude": {}, "codex": {}}))
+def revision():
+    """Changes when this file is saved, which takes effect without a restart."""
+    return Path(SOURCE).stat().st_mtime_ns
 
 
-def atomic_write(path, content):
+REVISION = revision()
+
+# The settings in force, as the JSON text that a browser sent. Only browsers keep them for the next start, in localStorage.
+# A server that has just started has none. The page that it opens hands it those that its browser keeps.
+SETTINGS = ""
+configure_accounts(claude={}, codex={}, prefer_fable=False, other=[])
+
+
+def edition():
+    """What a page was drawn from: this file and the settings. An open page that was drawn from others reloads.
+    It has the settings as a hash, because it is in the page's script, where their text would need escaping."""
+    return f"{REVISION}{hash(SETTINGS)}"
+
+
+def apply_settings(text):
+    """An account's service key is its provider's id for it. So it has one history, whichever browser it was entered in."""
+    global SETTINGS
+    settings = json.loads(text)
+    for provider, key in ("claude", "org"), ("codex", "account"):
+        ids = [account[key] for account in settings[provider]]
+        each_once(ids, L["settings"])
+        settings[provider] = dict(zip(ids, settings[provider]))
+    configure_accounts(**settings)
+    SETTINGS = text
+
+
+def atomic_write(path, content, mode=0o666):
+    """`mode` is the file's permissions before the umask: 0o600 keeps a login private from the start."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as f:
             f.write(content)
         os.replace(tmp, path)
     except BaseException:
@@ -370,17 +492,18 @@ def fetch_json(url, headers):
 
 def run_cli_json(cmd):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=CLI_TIMEOUT_S)
-    assert r.returncode == 0, f"{cmd[0]} exited {r.returncode}: {r.stderr.strip() or r.stdout.strip()[:300]}"
+    assert r.returncode == 0, f"{cmd[0]}: {r.returncode} {(r.stderr.strip() or r.stdout.strip())[:300]}"
     return json.loads(r.stdout)
 
 
 def make_card(service, read):
-    """The one place errors are caught: whatever `read` raises becomes the card's error banner."""
+    """Whatever `read` raises becomes the card's error banner, so one failing service leaves the others up."""
     try:
         windows, as_of, *metadata = read()
         return Card(service, windows, as_of, **dict(*metadata))
     except Exception as e:
-        return Card(service, [], now(), error=f"{type(e).__name__}: {e}")
+        return Card(service, [], now(), error=f"{type(e).__name__}: {e}",
+                    sign_in=str(e.sign_in) if isinstance(e, LoginError) else None)
 
 
 def token_str(tok, msg):
@@ -388,28 +511,161 @@ def token_str(tok, msg):
     return tok
 
 
+# ------------------------------------------------------------------ logins
+
+SIGN_IN_TIMEOUT_S = 600
+
+
+@dataclasses.dataclass(frozen=True)
+class SignIn:
+    """A tool's own browser sign-in, which leaves a login in the folder that the tool is pointed at."""
+    variable: str  # The environment variable that names the folder.
+    folder: str
+    command: tuple[str, ...]
+
+    def __str__(self):
+        """As typed in a terminal."""
+        return f"{self.variable}={shlex.quote(self.folder)} {shlex.join(self.command)}"
+
+    def run(self):
+        """Returns once the human has signed in. What the tool says goes to the server's terminal. If no browser comes up,
+        the address that Codex prints does as well. Claude Code's ends in a code that only a terminal can take."""
+        code = subprocess.run(self.command, env={**os.environ, self.variable: self.folder}, cwd=self.folder,
+                              stdin=subprocess.DEVNULL, timeout=SIGN_IN_TIMEOUT_S).returncode
+        assert code == 0, f"{self}: {code}"
+
+
+class LoginError(Exception):
+    """A login that takes a browser sign-in to mend."""
+
+    def __init__(self, words, sign_in):
+        super().__init__(f"{words} {sign_in}")
+        self.sign_in = sign_in
+
+
+def login_folder(name):
+    """A folder that holds one login, made if need be: Codex won't start in one that doesn't exist, and for Claude Code
+    on macOS, whose logins are in the Keychain, nothing else may have made it."""
+    folder = home(name)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    return folder
+
+
+class JsonFile:
+    """A JSON file that its owner alone can read."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __str__(self):
+        return self.path
+
+    def read(self):
+        return read_json(self.path) if os.path.exists(self.path) else None
+
+    encoded = staticmethod(json.dumps)
+
+    def write(self, content):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        atomic_write(self.path, self.encoded(content), mode=0o600)
+
+    def delete(self):
+        os.remove(self.path)
+
+
+class KeychainItem:
+    """A macOS Keychain item that holds JSON, handled with `security` as Claude Code handles its own."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __str__(self):
+        return f"Keychain: {self.name}"
+
+    def read(self):
+        r = subprocess.run(["security", "find-generic-password", "-s", self.name, "-w"],
+                           capture_output=True, text=True, timeout=15)
+        # 44: the Keychain has no such item.
+        assert r.returncode in (0, 44), f"security find-generic-password: {r.returncode} {r.stderr.strip()[:200]}"
+        return json.loads(r.stdout) if r.returncode == 0 else None
+
+    def encoded(self, content):
+        """The command that stores `content`. `security -i` takes it on stdin, which keeps the login out of the process list."""
+        command = (f'add-generic-password -U -a "{getpass.getuser()}" -s "{self.name}" '
+                   f'-X "{json.dumps(content).encode().hex()}"\n')
+        # It cuts a longer command and stores the cut hex, which ruins the item (seen Dec 21).
+        assert len(command) <= 4096, f"security -i: {self}: {len(command)} > 4096"
+        return command
+
+    def write(self, content):
+        r = subprocess.run(["security", "-i"], input=self.encoded(content), capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, f"security add-generic-password: {r.returncode} {r.stderr.strip()[:200]}"
+
+    def delete(self):
+        r = subprocess.run(["security", "delete-generic-password", "-s", self.name],
+                           capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, f"security delete-generic-password: {r.returncode} {r.stderr.strip()[:200]}"
+
+
+class Slot:
+    """Where a tool keeps the login of one folder. `ClaudeSlot` and `CodexSlot` are the two kinds."""
+
+    def __str__(self):
+        return str(self.store)
+
+    def put(self, login):
+        """Store `login`, and make sure of it before any other copy goes."""
+        assert login is not None, f"{self}: {login}"
+        self.store.write(self.around(login))
+        assert self.read() == login, L["login_unmoved"].format(where=self)
+
+    def clear(self):
+        self.store.delete()
+        assert self.store.read() is None, L["login_unmoved"].format(where=self)
+
+
 # ------------------------------------------------------------------ Claude plan (unofficial)
 
+class ClaudeSlot(Slot):
+    """Claude Code keeps the login of a config folder elsewhere than on macOS in .credentials.json inside it, on
+    macOS in a Keychain item. That item's name ends in the first 8 hex digits of the SHA-256 of the folder's
+    exact path, except for the default folder, ~/.claude (as Claude Code 2.1.348 named them on Dec 16, 2026)."""
+
+    def __init__(self, folder):
+        suffix = "" if folder == home(".claude") else "-" + hashlib.sha256(folder.encode()).hexdigest()[:8]
+        self.store = (KeychainItem(f"Claude Code-credentials{suffix}") if platform.system() == "Darwin"
+                      else JsonFile(os.path.join(folder, ".credentials.json")))
+
+    def read(self):
+        return (self.store.read() or {}).get("claudeAiOauth")
+
+    def around(self, login):
+        """What to store. Whatever else is there, such as an MCP server's tokens, stays."""
+        return {**(self.store.read() or {}), "claudeAiOauth": login}
+
+    @staticmethod
+    def account(login):
+        return (login or {}).get("organizationUuid")
+
+
+def claude_sign_in(login):
+    """Claude Code's own browser sign-in for `login`. Its page then offers that organization alone."""
+    only = json.dumps({"forceLoginMethod": "claudeai", "forceLoginOrgUUID": login.org})
+    return SignIn("CLAUDE_CONFIG_DIR", home(login.config_dir),
+                  (find_claude() or "claude", "--settings", only, "auth", "login", "--claudeai"))
+
+
 def read_claude_login(login):
-    """One stored Claude Code login and where it is. Claude Code keeps a login made with CLAUDE_CONFIG_DIR
-    in a macOS Keychain item suffixed with the first 8 hex digits of the SHA-256 of that exact path (as
-    Claude Code 2.1.348 named them on Dec 16), elsewhere in .credentials.json in that folder."""
-    folder = home(login.config_dir)
-    if platform.system() == "Darwin":
-        where = f"Keychain: Claude Code-credentials-{hashlib.sha256(folder.encode()).hexdigest()[:8]}"
-        r = subprocess.run(["security", "find-generic-password", "-s", where.removeprefix("Keychain: "), "-w"],
-                           capture_output=True, text=True, timeout=15)
-        assert r.returncode == 0, L["claude_no_login"].format(where=where)
-        stored = json.loads(r.stdout)
-    else:
-        where = os.path.join(folder, ".credentials.json")
-        assert os.path.exists(where), L["claude_no_login"].format(where=where)
-        stored = read_json(where)
+    """One stored Claude Code login and where it is."""
+    slot = ClaudeSlot(home(login.config_dir))
+    oauth = slot.read()
+    if oauth is None:
+        raise LoginError(L["claude_no_login"].format(where=slot), claude_sign_in(login))
     # Switching accounts in Claude Code replaces the login a folder holds, and each token reports its own organization.
-    oauth = stored["claudeAiOauth"]
     found = oauth["organizationUuid"]
-    assert found == login.org, L["claude_wrong_org"].format(where=where, found=found, expected=login.org)
-    return where, oauth
+    if found != login.org:
+        raise LoginError(L["claude_wrong_org"].format(where=slot, found=found, expected=login.org), claude_sign_in(login))
+    return slot, oauth
 
 
 def find_claude():
@@ -418,7 +674,7 @@ def find_claude():
     versions = [(tuple(map(int, match)), folder) for folder in folders
                 for match in re.findall(r"/anthropic\.claude-code-(\d+)\.(\d+)\.(\d+)", folder)]
     extensions = [folder for _, folder in sorted(versions, reverse=True)]
-    return shutil.which("claude", path=os.pathsep.join(filter(None, [os.environ.get("PATH"), *extensions])))
+    return shutil.which("claude", path=os.pathsep.join([os.environ["PATH"], *extensions]))
 
 
 def claude_exe():
@@ -430,26 +686,30 @@ def claude_exe():
 def claude_token(login):
     """The access token of one of the dashboard's Claude Code logins, checked to be unexpired and to
     belong to the organization its bars are labeled for."""
-    folder = home(login.config_dir)
-    where, oauth = read_claude_login(login)
+    folder = login_folder(login.config_dir)
+    slot, oauth = read_claude_login(login)
     said = ""
     # An access token lasts 8 hours and no session uses these logins. Asked for usage, which takes no
     # model call, Claude Code refreshes an expired token itself.
     if diff_s(epoch(oauth["expiresAt"] / 1000), now()) <= POLL_S:
+        # The login itself, which no refresh extends, lasts about four weeks.
+        end = epoch(oauth["refreshTokenExpiresAt"] / 1000)
+        if end <= now():
+            raise LoginError(L["claude_ran_out"].format(where=slot, date=local(end)), claude_sign_in(login))
         r = subprocess.run([claude_exe(), "-p", "/usage"], env={**os.environ, "CLAUDE_CONFIG_DIR": folder}, cwd=folder,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CLI_TIMEOUT_S)
         said = (r.stderr.strip() or r.stdout.strip())[:300]
-        where, oauth = read_claude_login(login)
+        slot, oauth = read_claude_login(login)
     assert epoch(oauth["expiresAt"] / 1000) > now(), L["claude_stale_login"].format(
-        where=where, folder=folder, exe=claude_exe(), said=said)
-    return token_str(oauth["accessToken"], L["claude_no_login"].format(where=where))
+        where=slot, sign_in=claude_sign_in(login), said=said)
+    return token_str(oauth["accessToken"], f"{slot}: accessToken")
 
 
 def check_extra_usage(eu):
     check_optional_dict(eu, "extra_usage")
     if eu is None:
         return
-    assert type(eu["is_enabled"]) is bool
+    assert type(eu["is_enabled"]) is bool, f"is_enabled: {eu['is_enabled']!r}"
     for key in ("used_credits", "monthly_limit", "utilization"):
         if eu.get(key) is not None:
             num(eu[key])
@@ -489,8 +749,7 @@ def parse_claude(d):
             windows.append(Window(k, precise(v, "utilization"), resets, duration_s=dur, burst=(k == "five_hour")))
 
     # `limits` repeats the top-level windows unscoped (`scope: null`); model-scoped entries (e.g. Fable weekly) are new.
-    limits = d.get("limits")
-    limits = [] if limits is None else limits
+    limits = [] if d["limits"] is None else d["limits"]
     assert isinstance(limits, list), f"limits not a list: {limits!r}"
     shares_raw = d.get("weekly_scoped_shares")
     shares_raw = [] if shares_raw is None else shares_raw
@@ -510,7 +769,7 @@ def parse_claude(d):
             name = f"{x['scope']['model']['display_name']} {x['group']}"
             if name == "Fable weekly":
                 assert any(w.name == "seven_day" for w in windows), L["bad_split"]
-                assert sh is None or sh["allowance_percent_of_weekly"] == 50, L["bad_split"]
+                assert sh is not None and sh["allowance_percent_of_weekly"] == 50, L["bad_split"]
             windows.append(Window(name, precise(x, "percent"), opt_iso(x["resets_at"]), duration_s=dur))
 
     return windows, now()
@@ -548,42 +807,92 @@ def claude_card(service):
     def read():
         login = CLAUDE_LOGINS[service]
         token = claude_token(login)
-        name = login.short
-        if name is None:
+        name = None
+        if login.short is None:
             profile = read_json(home(login.config_dir, ".claude.json"))["oauthAccount"]
-            assert profile["organizationUuid"] == login.org
+            assert profile["organizationUuid"] == login.org, f"organizationUuid: {profile['organizationUuid']!r}"
             name = profile["organizationName"]
         data = fetch_json(CLAUDE_USAGE_URL, {
             "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
             "Content-Type": "application/json", "User-Agent": "usage-dashboard"})
-        return *parse_claude(data), {"benefits": claude_benefits(data.get("extra_usage")), "account_name": name}
+        windows, as_of = parse_claude(data)
+        assert any(w.name == "seven_day" for w in windows), f"seven_day: {sorted(data)}"
+        return windows, as_of, {"benefits": claude_benefits(data["extra_usage"]), "account_name": name}
     return make_card(service, read)
 
 
-def dashboard_card(card):
-    """Split a Claude login's weekly pool for the dashboard. Keep cached readings intact across redraws."""
-    if card.service not in CLAUDE_LOGINS:
+def whole_pool(card):
+    """The card with one bar for a Claude login's weekly pool, whichever models use it."""
+    return dataclasses.replace(card, windows=[w for w in card.windows if w.name != "Fable weekly"])
+
+
+def split_pool(card):
+    """The card with that pool, if it has a Fable limit, split into two bars of half the pool each: Fable's,
+    and one for the other models. Keep cached readings intact across redraws."""
+    if fable_window(card) is None:
         return card
     windows = {w.name: dataclasses.replace(w) for w in card.windows}
-    if "Fable weekly" in windows:
-        other, fable = windows["seven_day"], windows["Fable weekly"]
-        if fable.resets_at == other.resets_at:
-            fable.duration_s = other.duration_s
-        total = other.used_pct
-        # Each budget is half the pool. A weekly point is two points on either bar.
-        shared_left = 2 * max(0.0, 100 - total)
-        # The provider rounds the two percentages independently.
-        other.used_pct = max(0.0, 2 * total - fable.used_pct)
-        fable.lost_pct = max(0.0, 100 - fable.used_pct - shared_left)
-        lines = [L["weekly_total"].format(total=total)]
-        for w in (other, fable):
-            label, _ = bar_meta(card, w.name)
-            lines.append(f"{label} · {w.used_pct / 2:g}% ÷ 50% → {format_pct(w.used_pct, card.service)}")
-        other.budget_hint = fable.budget_hint = "\n".join(lines)
+    other, fable = windows["seven_day"], windows["Fable weekly"]
+    if fable.resets_at == other.resets_at:
+        fable.duration_s = other.duration_s
+    total = other.used_pct
+    # Each budget is half the pool. A weekly point is two points on either bar.
+    shared_left = 2 * max(0.0, 100 - total)
+    # The provider rounds the two percentages independently.
+    other.used_pct = max(0.0, 2 * total - fable.used_pct)
+    other.fable_limit = True
+    fable.lost_pct = max(0.0, 100 - fable.used_pct - shared_left)
+    lines = [L["weekly_total"].format(total=format_pct(total, card.service))]
+    for w in (other, fable):
+        label, _ = bar_meta(card, w.name)
+        share, used = (format_pct(p, card.service) for p in (w.used_pct / 2, w.used_pct))
+        lines.append(f"{label} · {share} ÷ 50% → {used}")
+    other.budget_hint = fable.budget_hint = "\n".join(lines)
     return dataclasses.replace(card, windows=list(windows.values()))
 
 
+# Both views of a card, by whether Fable is preferred. History records both, so changing the preference
+# leaves no gap in any graph.
+VIEWS = {False: whole_pool, True: split_pool}
+
+
+def dashboard_card(card):
+    return VIEWS[PREFER_FABLE](card)
+
+
 # ------------------------------------------------------------------ Codex (official app-server)
+
+def rolling(windows, at):
+    """`windows`, read at `at`, of a service that starts each clock with the window's first use. Until then
+    Codex and Antigravity can report a reset that stays a full window away from every reading (Gemini did for
+    two days from Dec 20, 2026). That is no reset time yet."""
+    def unstarted(w):
+        return w.used_pct == 0 and None not in (w.resets_at, w.duration_s) and diff_s(w.resets_at, at) > w.duration_s - 60
+    return [dataclasses.replace(w, resets_at=None) if unstarted(w) else w for w in windows], at
+
+
+class CodexSlot(Slot):
+    """Codex keeps the login of a CODEX_HOME in its auth.json, which holds nothing else."""
+
+    def __init__(self, folder):
+        self.store = JsonFile(os.path.join(folder, "auth.json"))
+
+    def read(self):
+        return self.store.read()
+
+    def around(self, login):
+        return login
+
+    @staticmethod
+    def account(login):
+        return ((login or {}).get("tokens") or {}).get("account_id")
+
+
+def codex_sign_in(login):
+    """Codex's own browser sign-in for `login`. Its page then offers that account alone."""
+    return SignIn("CODEX_HOME", home(login.home),
+                  ("codex", "login", "-c", f'forced_chatgpt_workspace_id="{login.account}"'))
+
 
 def codex_tokens(r):
     """Parse account/usage/read. An omitted date carries no observation."""
@@ -611,8 +920,7 @@ def codex_rate_limits(login):
     signed in as the login in `login`'s folder. Codex refreshes that login itself."""
     exe = shutil.which("codex")
     assert exe, L["codex_missing"]
-    folder = home(login.home)
-    assert os.path.isdir(folder), L["codex_no_folder"].format(folder=folder)
+    folder = login_folder(login.home)
     # Plugin features off: with them on, a 3-second run of codex 0.177.3 left an unfinished 30 MB plugin
     # download in the login folder (Dec 17), and the dashboard runs it every 5 minutes.
     flags = ["--disable", "plugins", "--disable", "remote_plugin"]
@@ -635,7 +943,8 @@ def codex_rate_limits(login):
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
-    deadline = time.monotonic() + CODEX_TIMEOUT_S
+    allowance = CODEX_TIMEOUT_S  # Seconds the app-server gets, counted from when `deadline` was set.
+    deadline = time.monotonic() + allowance
 
     def send(msg):
         try:
@@ -646,14 +955,22 @@ def codex_rate_limits(login):
 
     def reply(rid):
         while True:  # skip notifications and server requests until the reply with our id
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise queue.Empty
-            raw = lines.get(timeout=remaining)
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise queue.Empty
+                raw = lines.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(L["codex_timeout"].format(s=f"{allowance:.3g}")) from None
             assert raw is not None, gone()
             msg = json.loads(raw)
             if msg.get("id") == rid and type(msg.get("id")) is int and "method" not in msg:
-                assert "error" not in msg, L["codex_refused"].format(folder=folder, error=msg["error"])
+                error = msg.get("error")
+                # As codex 0.177.3 words it: -32600 when the folder holds no ChatGPT login, and a 401 passed on from
+                # ChatGPT when the login it holds has run out.
+                if error is not None and (error["code"] == -32600 or "401 Unauthorized" in error["message"]):
+                    raise LoginError(L["codex_lapsed"].format(folder=folder, error=error), codex_sign_in(login))
+                assert error is None, L["codex_refused"].format(folder=folder, error=error)
                 return msg["result"]
 
     try:
@@ -665,20 +982,20 @@ def codex_rate_limits(login):
         r = reply(1)
         # Signing in again can put another account's login in a folder. The reply names the account it describes.
         found = r["accountId"]
-        assert found == login.account, L["codex_wrong_account"].format(
-            folder=folder, found=found, expected=login.account)
+        if found != login.account:
+            raise LoginError(L["codex_wrong_account"].format(folder=folder, found=found, expected=login.account),
+                             codex_sign_in(login))
         if login.short is None:
             send({"id": 3, "method": "account/read", "params": {"refreshToken": False}})
             r = dict(r, workspaceName=reply(3)["account"].get("workspaceName"))
         # Read only this verified account's tokens. A failed second call leaves the quota usable.
-        deadline = min(deadline, time.monotonic() + TOKEN_TIMEOUT_S)
+        allowance = min(deadline - time.monotonic(), TOKEN_TIMEOUT_S)
+        deadline = time.monotonic() + allowance
         try:
             send({"id": 2, "method": "account/usage/read"})
             return r, codex_tokens(reply(2))
         except Exception as exc:
-            return r, TokenUsage(error=L["token_error"].format(error=type(exc).__name__))
-    except queue.Empty:
-        raise TimeoutError(L["codex_timeout"].format(s=CODEX_TIMEOUT_S)) from None
+            return r, TokenUsage(error=L["token_error"].format(error=f"{type(exc).__name__}: {exc}"))
     finally:
         p.kill()
         p.wait()
@@ -694,6 +1011,12 @@ def codex_rate_limits(login):
 def parse_codex(r):
     # rateLimits is the main "codex" bucket. Windows are named by length: 5h, 168h (= 7 days).
     s = r["rateLimits"]
+    # The app-server puts the "codex" limit here, or else the first limit the account has.
+    assert s["limitId"] == "codex", f"limitId: {s['limitId']!r}"
+    by_id = r["rateLimitsByLimitId"]
+    assert isinstance(by_id, dict), f"rateLimitsByLimitId: {by_id!r}"
+    # Any other limit has no bar here, and would run out unseen.
+    assert by_id.keys() == {"codex"}, f"rateLimitsByLimitId: {sorted(by_id)!r}"
     windows = []
     for name in ("primary", "secondary"):
         w = s[name]
@@ -709,7 +1032,7 @@ def parse_codex(r):
         windows.append(Window(f"{mins / 60:g}h", used, reset, duration_s=mins * 60, burst=(mins <= 360)))
     check_optional_dict(s["credits"], "credits")
     check_optional_dict(r["rateLimitResetCredits"], "rateLimitResetCredits")
-    return windows, now()
+    return rolling(windows, now())
 
 
 def codex_benefits(r):
@@ -720,11 +1043,11 @@ def codex_benefits(r):
         assert type(count) is int and count >= 0, f"availableCount: {count!r}"
         credits = summary.get("credits")
         if credits is not None:
-            assert isinstance(credits, list)
+            assert isinstance(credits, list), f"credits: {credits!r}"
             expiries = tuple(sorted(epoch(c["expiresAt"]) for c in credits
                                     if c["resetType"] == "codexRateLimits" and c["status"] == "available"
                                     and c["expiresAt"] is not None))
-            assert len(expiries) <= count
+            assert len(expiries) <= count, f"availableCount: {count}, credits: {credits!r}"
     limits = r["rateLimits"]
     cap = limits.get("individualLimit")
     extra = budget = ""
@@ -750,7 +1073,11 @@ def codex_card(service):
     def read():
         r, tokens = codex_rate_limits(CODEX_LOGINS[service])
         allowed = r.get("ordinaryUsageAllowed")
-        assert allowed is None or type(allowed) is bool
+        assert allowed is None or type(allowed) is bool, f"ordinaryUsageAllowed: {allowed!r}"
+        # The row is grayed out by `allowed` alone, so a reason usage is blocked must come with the block.
+        for sign in ("rateLimitReachedType", "spendControlReached"):
+            reached = r["rateLimits"][sign]
+            assert reached in (None, False) or allowed is False, f"{sign} {reached!r} with ordinaryUsageAllowed {allowed!r}"
         workspace = r.get("workspaceName")
         name = f"{workspace} Codex" if workspace else None
         return *parse_codex(r), {"benefits": codex_benefits(r), "tokens": tokens, "allowed": allowed, "account_name": name}
@@ -760,7 +1087,7 @@ def codex_card(service):
 # ------------------------------------------------------------------ Antigravity (official agy CLI)
 
 def agy_usage():
-    search_path = os.pathsep.join(filter(None, [os.environ.get("PATH"), home(".gemini", "bin")]))
+    search_path = os.pathsep.join([os.environ["PATH"], home(".gemini", "bin")])
     exe = shutil.which("agy", path=search_path)
     assert exe, L["agy_missing"]
     return run_cli_json([exe, "usage", "--json"])
@@ -775,8 +1102,9 @@ def parse_antigravity(d):
             rem = b.get("remaining_fraction")
             used = None if rem is None else 100 * (1 - num(rem))
             windows.append(Window(f"{g['name']} {win_kind}", used, opt_iso(b.get("reset_time")),
-                                  duration_s=AGY_WINDOW_S.get(win_kind), burst=(win_kind == "5h"), group=g["name"]))
-    return windows, now()
+                                  duration_s=AGY_WINDOW_S[win_kind], burst=(win_kind == "5h"), group=g["name"]))
+    assert windows, f"groups: {d!r}"
+    return rolling(windows, now())
 
 
 def antigravity_card():
@@ -792,17 +1120,14 @@ def copilot_usage():
 
 
 def month_duration_s(reset_at):
-    if reset_at is None:
-        return None
     r = reset_at.astimezone(dt.timezone.utc)
     if r.day != 1:
         return None
-    py, pm = (r.year - 1, 12) if r.month == 1 else (r.year, r.month - 1)
-    return (r - r.replace(year=py, month=pm)).total_seconds()
+    return (r - (r - dt.timedelta(days=1)).replace(day=1)).total_seconds()
 
 
 def parse_copilot(d):
-    reset_at = opt_iso(d.get("quota_reset_date_utc"))
+    reset_at = iso(d["quota_reset_date_utc"])
     dur_s = month_duration_s(reset_at)
     windows, timestamps = [], []
     for k, s in d["quota_snapshots"].items():
@@ -813,16 +1138,14 @@ def parse_copilot(d):
         num(s["entitlement"])
         num(s["remaining"])
         windows.append(Window(k, used, reset_at, duration_s=dur_s))
-        ts = opt_iso(s.get("timestamp_utc"))
-        if ts is not None:
-            timestamps.append(ts)
-    return windows, max(timestamps, default=now())
+        timestamps.append(iso(s["timestamp_utc"]))
+    assert windows, f"quota_snapshots: {d['quota_snapshots']!r}"
+    return windows, max(timestamps)
 
 
 def copilot_benefits(d):
-    premium = d["quota_snapshots"].get("premium_interactions", {})
-    used = premium.get("overage_count")
-    if used is None or num(used) == 0:
+    used = d["quota_snapshots"]["premium_interactions"]["overage_count"]
+    if num(used) == 0:
         return Benefits()
     return Benefits(extra=f'{L["units"]} {used}')
 
@@ -884,27 +1207,95 @@ def readers():
     return {k: v for k, v in available.items() if k in claude or k in codex or k in OTHER}
 
 
-def all_cards():
-    return [read() for read in readers().values()]
+# ------------------------------------------------------------------ switching the tools between accounts
+
+# A parked login is one that neither Claude Code nor Codex is using. The dashboard keeps it in a folder of
+# its own, the account's dashboard folder plus this suffix, until its account is switched back to.
+# A refresh replaces a login's refresh token, so a login must exist in exactly one place.
+PARKED = "-parked"
+
+
+@dataclasses.dataclass(frozen=True)
+class Tool:
+    """Claude Code or Codex, as a switch sees it."""
+    own: Slot  # Where it keeps the login it uses.
+    accounts: dict[str, str]  # The id of each account in the settings, by service.
+    spots: dict[str, Slot]  # Where each account's login is parked, by account id.
+    check: Callable[[str], object]  # Makes sure that a service's parked login works, refreshing it if due.
+
+
+def tools():
+    claude = {s: dataclasses.replace(l, config_dir=l.config_dir + PARKED) for s, l in CLAUDE_LOGINS.items()}
+    codex = {s: dataclasses.replace(l, home=l.home + PARKED) for s, l in CODEX_LOGINS.items()}
+    return (Tool(ClaudeSlot(home(".claude")), {s: l.org for s, l in claude.items()},
+                 {l.org: ClaudeSlot(home(l.config_dir)) for l in claude.values()}, lambda s: claude_token(claude[s])),
+            Tool(CodexSlot(home(".codex")), {s: l.account for s, l in codex.items()},
+                 {l.account: CodexSlot(home(l.home)) for l in codex.values()}, lambda s: codex_rate_limits(codex[s])))
 
 
 def active_services():
-    """Multi-account services matching the default CLI login (~/.claude.json, ~/.codex/auth.json)."""
+    """The services whose accounts Claude Code and Codex are signed in to."""
     active = set()
-    claude_cfg = home(".claude.json")
-    if os.path.exists(claude_cfg):
-        org = (read_json(claude_cfg).get("oauthAccount") or {}).get("organizationUuid")
-        active.update(svc for svc, login in CLAUDE_LOGINS.items() if login.org == org)
-    codex_auth = home(".codex", "auth.json")
-    if os.path.exists(codex_auth):
-        acct = (read_json(codex_auth).get("tokens") or {}).get("account_id")
-        active.update(svc for svc, login in CODEX_LOGINS.items() if login.account == acct)
+    for tool in tools():
+        owner = tool.own.account(tool.own.read())
+        active.update(service for service, account in tool.accounts.items() if account == owner)
     return active
 
 
-def reset_tooltip(reset_at, idle):
-    blurb = L["idle_tip"] if idle else L["reset_tip"]
-    return f"{local(reset_at)}\n{blurb}" if blurb else local(reset_at)
+def switch_path(service):
+    return "/switch/" + urllib.parse.quote(service, safe="")
+
+
+def switch_login(service, moving):
+    """Put `service`'s account in its tool's own slot and park the login that was there. When the account has no parked
+    login that works, as before its first switch, its tool's browser sign-in makes one first. `moving` is a lock:
+    two switches at once could lose a login or leave it in two places."""
+    tool = next(t for t in tools() if service in t.accounts)
+    account = tool.accounts[service]
+    there = tool.spots[account]
+
+    def in_use():
+        """The login that the tool uses, None when it is signed out, and its account."""
+        login = tool.own.read()
+        owner = tool.own.account(login)
+        assert owner != account, L["switch_same"]
+        assert login is None or owner in tool.spots, L["switch_unknown"].format(where=tool.own, account=owner)
+        return login, owner
+
+    def attempt():
+        with moving:
+            in_use()  # Refuse first: refreshing a stray copy of a login that is in use could end both.
+            tool.check(service)
+            new = there.read()
+            tool.own.store.encoded(tool.own.around(new))  # Refuses what is too long to store before anything moves.
+            login, owner = in_use()  # Again: a running session may have refreshed its login meanwhile.
+            if login is not None:
+                tool.spots[owner].put(login)
+            assert tool.own.read() == login, L["login_changed"].format(where=tool.own)
+            tool.own.put(new)
+            there.clear()
+
+    try:
+        attempt()
+    except LoginError as e:
+        # Not under the lock: it takes the human a minute, or never ends.
+        e.sign_in.run()
+        attempt()
+
+
+def switch_html(card, active):
+    """A row's switch: live on the rows of the accounts that its tool could change to, grayed out on the rest."""
+    e = html.escape
+    # Two opposed arrows. Drawn, not typed, so the pill is as tall as its neighbors whatever fonts are installed.
+    icon = ('<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" '
+            'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h15"/>'
+            '<polyline points="15 4 19 8 15 12"/><path d="M20 16H5"/><polyline points="9 12 5 16 9 20"/></svg>')
+    if card.service in {*CLAUDE_LOGINS, *CODEX_LOGINS}.difference(active):
+        tip = e(L["switch_to"])
+        return (f'<button type="button" class="benefits-badge switch" data-switch="{e(switch_path(card.service))}" '
+                f'data-tip="{tip}" aria-label="{tip}">{icon}</button>')
+    tip = e(L["switch_on"])
+    return f'<span class="benefits-badge switch is-muted" data-tip="{tip}" tabindex="0" aria-label="{tip}">{icon}</span>'
 
 
 def refresh_path(service):
@@ -930,8 +1321,6 @@ def ideal_pct(w, at):
 
 def urgency(w, at, expiries=()):
     """Return dp/dt (required pace divided by days left, in ×/day), math.inf if elapsed, or None."""
-    if w.used_pct is None or w.resets_at is None or w.duration_s is None:
-        return None
     assert w.duration_s > 0, f"duration_s must be positive: {w.duration_s!r}"
     assert all(expiry > at for expiry in expiries), "expiries must be in the future"
     left = 100.0 - (w.used_pct + w.lost_pct)
@@ -940,7 +1329,7 @@ def urgency(w, at, expiries=()):
     seconds_left = diff_s(w.resets_at, at)
     if seconds_left <= 0:
         return math.inf
-    # A banked Codex reset can replace the scheduled date. Finish the current allowance
+    # A free Codex reset can replace the scheduled date. Finish the current allowance
     # by the first expiry, then one more per subsequent expiry inside the current window.
     deadlines = [(left, seconds_left)]
     deadlines.extend((left + 100 * i, diff_s(expiry, at))
@@ -949,23 +1338,11 @@ def urgency(w, at, expiries=()):
 
 
 def live_benefits(card, at):
-    """A redraw can reuse an older snapshot after one of its banked resets has expired."""
-    b = getattr(card, "benefits", Benefits())
+    """A redraw can reuse an older snapshot after one of its free resets has expired."""
+    b = card.benefits
     live = tuple(t for t in b.expiries if t > at)
     expired = len(b.expiries) - len(live)
     return dataclasses.replace(b, resets=b.resets - expired, expiries=live) if expired else b
-
-
-def reset_urgency(resets, expiries, at):
-    """CSS state class for a row's free-reset pill: muted at 0/unknown, orange <= 7d, red <= 1d."""
-    if not resets:
-        return " is-muted"
-    left = diff_s(expiries[0], at) if expiries else math.inf
-    if left <= 86400:
-        return " is-urgent"
-    if left <= 7 * 86400:
-        return " is-soon"
-    return ""
 
 
 def benefits_html(card, at):
@@ -983,10 +1360,10 @@ def benefits_html(card, at):
 
     count_str = "—" if b.resets is None else str(b.resets)
     reset_tip = (L["claude_resets"] if b.resets is None and card.service in CLAUDE_LOGINS
-                 else "\n".join([L["resets"].format(count=count_str), *map(local, b.expiries)]))
-    expiries_json = json.dumps([[int(t.timestamp() * 1000), local(t)] for t in b.expiries], separators=(",", ":"))
-    reset_attrs = "" if b.resets is None else f' data-count="{b.resets}" data-expiries="{e(expiries_json)}"'
-    reset_pill = pill("reset-credit" + reset_urgency(b.resets, b.expiries, at), f"↺ {count_str}",
+                 else L["resets"].format(count=count_str))
+    expiries = [int(t.timestamp() * 1000) for t in b.expiries]
+    reset_attrs = "" if b.resets is None else f' data-count="{b.resets}" data-expiries="{expiries}"'
+    reset_pill = pill("reset-credit" if b.resets else "reset-credit is-muted", f"↺ {count_str}",
                       reset_tip, href=url if card.service in CLAUDE_LOGINS else None, attrs=reset_attrs)
 
     extra_text = b.extra or "$0"
@@ -998,35 +1375,38 @@ def benefits_html(card, at):
 
 def burst_for(card, w):
     """The short limit shared by this login's rows in the same model group."""
-    return next((b for b in card.windows if b.burst and getattr(b, "group", "") == getattr(w, "group", "")), None)
+    return next((b for b in card.windows if b.burst and b.group == w.group), None)
+
+
+def wait_end(card, b):
+    """The Unix time until which a row waits for its short limit `b`. −∞ if it doesn't, ∞ if only a new reading can tell."""
+    timed = b is not None and exhausted(b) and b.resets_at is not None and card.as_of < b.resets_at
+    untimed = {True: -math.inf, None: -math.inf, False: math.inf}[card.allowed]
+    # Codex can still explicitly allow use when its rounded short percentage reaches 100.
+    return b.resets_at.timestamp() if timed and not card.allowed else untimed
 
 
 def waiting(card, b, at):
-    # Codex can still explicitly allow use when its rounded short percentage reaches 100.
-    allowed = getattr(card, "allowed", None)
-    if b is not None and exhausted(b) and b.resets_at is not None and card.as_of < b.resets_at:
-        return allowed is not True and at < b.resets_at
-    return allowed is False
+    return at.timestamp() < wait_end(card, b)
 
 
 def burst_html(card, w, at):
     b = burst_for(card, w)
     if w.burst or b is None or b.used_pct is None:
         return ""
-    pct = format_pct(b.used_pct, card.service)
+    pct = format_pct(b.used_pct, card.service, card.places)
     hours = b.duration_s / 3600
     tip = f"{hours:g} h · {pct}"
-    countdown = ""
+    countdown = date = ""
     if b.resets_at is not None:
-        tip += " · " + local(b.resets_at)
+        date = f' data-date="{int(b.resets_at.timestamp() * 1000)}"'
         if not exhausted(b) or waiting(card, b, at):
             countdown = f'<time data-resets-at="{int(b.resets_at.timestamp() * 1000)}"></time>'
-    return (f'<span class="burst" data-tip="{html.escape(tip)}" style="--used:{clamp(b.used_pct)}%">'
+    return (f'<span class="burst" data-tip="{html.escape(tip)}"{date} style="--used:{clamp(b.used_pct)}%">'
             f'<i aria-hidden="true"></i>{countdown}</span>')
 
 
-def priority_rows(cards, at=None):
-    at = now() if at is None else at
+def priority_rows(cards, at):
     ranked, unranked = [], []
     for c in cards:
         for w in visible_windows(c):
@@ -1045,14 +1425,13 @@ def priority_rows(cards, at=None):
 
 def history_key(card, w):
     # Splitting a weekly pool changes the denominator of the bar still named seven_day.
-    split = w.name == "seven_day" and any(other.name == "Fable weekly" for other in card.windows)
-    return card.service, w.name, split
+    return card.service, w.name, w.fable_limit
 
 
 def visible_windows(card):
     """A short limit belongs beside its group's longer bar unless it is the only reading."""
-    groups = {getattr(w, "group", "") for w in card.windows if not w.burst}
-    return (w for w in card.windows if not w.burst or getattr(w, "group", "") not in groups)
+    groups = {w.group for w in card.windows if not w.burst}
+    return (w for w in card.windows if not w.burst or w.group not in groups)
 
 
 def record_history(directory, cards):
@@ -1062,19 +1441,66 @@ def record_history(directory, cards):
         db.execute("""CREATE TABLE IF NOT EXISTS readings (
             service TEXT, quota TEXT, split INTEGER, deadline REAL, observed REAL, pct REAL,
             PRIMARY KEY (service, quota, split, observed)) WITHOUT ROWID""")
+        # quota: the window's name. split: whether that is only the non-Fable half of its pool. deadline: the window's reset.
+        # observed: the card's as-of time.
         for card in cards:
             stamp = card.as_of.timestamp()
             for w in visible_windows(card):
                 if w.used_pct is None:
                     continue
                 key = history_key(card, w)
-                deadline = w.resets_at.timestamp() if w.resets_at else None
+                reset = w.resets_at.timestamp() if w.resets_at else None
+                [deadline] = db.execute("""SELECT COALESCE((SELECT deadline FROM (SELECT deadline FROM readings
+                    WHERE service=? AND quota=? AND split=? ORDER BY observed DESC LIMIT 1)
+                    WHERE ABS(deadline - ?) < ?), ?)""", (*key, reset, SAME_RESET_S, reset)).fetchone()
                 db.execute("INSERT OR REPLACE INTO readings VALUES (?,?,?,?,?,?)",
                            (*key, deadline, stamp, w.used_pct))
-                history[key] = db.execute("""SELECT observed, pct FROM readings
-                    WHERE service=? AND quota=? AND split=? AND deadline IS ? AND observed<=?
-                    ORDER BY observed""", (*key, deadline, stamp)).fetchall()
+                # No idle time has a deadline, so the graph of this one starts after the last reading that had one.
+                history[key] = db.execute("""
+                    WITH seen AS (SELECT * FROM readings WHERE service=? AND quota=? AND split=? AND observed<=?)
+                    SELECT observed, pct FROM seen WHERE deadline IS ? AND observed > COALESCE(
+                        (SELECT MAX(observed) FROM seen WHERE ? IS NULL AND deadline IS NOT NULL), 0)
+                    ORDER BY observed""", (*key, stamp, deadline, deadline)).fetchall()
     return history
+
+
+def record_waste(directory, cards):
+    """Work out what went to waste on the (UTC) day of each card's reading, in percent of a whole bar.
+
+    A bar brings in 100% per period, whether or not its clock runs. So whenever the end of its period moves by half a
+    period, 50% has come and gone, and what wasn't used of it is waste. That covers a week that ends with something left,
+    the hours in which nobody starts the next one, and a week that the provider starts over early."""
+    with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS waste (service TEXT, quota TEXT, day INTEGER, pct REAL,
+                      PRIMARY KEY (service, quota, day)) WITHOUT ROWID""")
+        for card in cards:
+            at = card.as_of.timestamp()
+            for w in card.windows:
+                # Nobody saves up five hours, and a budget without a period never expires.
+                if w.burst or w.duration_s is None:
+                    continue
+                # A clock that hasn't started would run out a whole period from now. A reading that has some use but no reset
+                # doesn't tell when its period ends. The day's first reading is compared with the last one before that day.
+                db.execute("""
+                    WITH series AS (SELECT observed, pct, COALESCE(deadline, observed + :period) AS ends FROM readings
+                                    WHERE service = :service AND quota = :quota AND split = 0 AND observed <= :at
+                                    AND (deadline IS NOT NULL OR pct = 0)),
+                         recent AS (SELECT * FROM series WHERE observed >= COALESCE(
+                                    (SELECT MAX(observed) FROM series WHERE observed < :day * 86400), 0))
+                    INSERT OR REPLACE INTO waste
+                    SELECT :service, :quota, :day, TOTAL(MAX(0, 100 * (ends - before) / :period - used)) FROM (
+                        SELECT ends, LAG(ends) OVER by_time AS before, LAG(pct) OVER by_time AS used
+                        FROM recent WINDOW by_time AS (ORDER BY observed))""",
+                           {"service": card.service, "quota": w.name, "at": at, "day": int(at // 86400), "period": w.duration_s})
+
+
+def wasted(directory):
+    """What went to waste of each bar on each day, as {service: {quota: {day: percent}}}."""
+    waste = {}
+    with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db:
+        for service, quota, day, pct in db.execute("SELECT * FROM waste"):
+            waste.setdefault(service, {}).setdefault(quota, {})[day] = pct
+    return waste
 
 
 def previous_week(directory, cards):
@@ -1098,31 +1524,41 @@ def previous_week(directory, cards):
 
 
 def prior_deadlines(directory, at):
-    """Most recent recorded reset timestamp per window series, when already elapsed."""
+    """The reset of each window series' last clock, if it has passed. A clock that shows 0% and is gone before its reset
+    was never started (Gemini's, from Dec 19 to 20, 2026). One gone early with some use means that the provider started the
+    period over. Its reset never comes."""
     with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db:
-        rows = db.execute("""SELECT service, quota, split, deadline FROM (
-                SELECT service, quota, split, deadline,
-                       ROW_NUMBER() OVER (PARTITION BY service, quota, split ORDER BY observed DESC) AS rn
-                FROM readings WHERE deadline IS NOT NULL)
-            WHERE rn = 1 AND deadline <= ?""", (at.timestamp(),)).fetchall()
+        rows = db.execute("""
+            SELECT service, quota, split, (
+                SELECT deadline FROM readings AS r
+                WHERE (service, quota, split) = (series.service, series.quota, series.split)
+                AND (pct > 0 OR deadline <= (SELECT MIN(observed) FROM readings
+                    WHERE (service, quota, split) = (r.service, r.quota, r.split) AND observed > r.observed))
+                ORDER BY observed DESC LIMIT 1) AS reset
+            FROM (SELECT DISTINCT service, quota, split FROM readings) AS series
+            WHERE reset <= ?""", (at.timestamp(),)).fetchall()
     return {(s, q, bool(sp)): epoch(t) for s, q, sp, t in rows}
 
 
 def disclosure(card, w, label, history, extra, previous=()):
-    """The disclosure follows its row through reordering and even an error or a quota reset."""
-    key = "/".join(urllib.parse.quote(k, safe="") for k in (card.service, label))
+    """The disclosure follows its row through reordering and even an error or a quota reset. A trend is a graph over time,
+    of usage or of waste. `data-trend` is the key for what a tab remembers: whether it is open, its projection, its row's place."""
+    key = "/".join(urllib.parse.quote(k, safe="") for k in (card.service, w.name))
     # Accessible name for this bar's usage history.
     name = f"Usage history · {html.escape(label)}"
     plot = ""
     if w.used_pct is not None:
         samples = [(card.as_of.timestamp(), w.used_pct)] if history is None else history[history_key(card, w)]
-        plot = _plot(samples, w, name, lambda pct: format_pct(pct, card.service), previous)
+        plot = _plot(samples, w, name, lambda pct: format_pct(pct, card.service, card.places), previous)
     return (f'<details class="trend" data-trend="trend/{key}"><summary aria-label="{name}"></summary>'
             f'{plot}{extra}</details>')
 
 
-def _plot(samples, w, name, percent, previous=()):
-    """Plot the whole period. Without a known period only the observed range has meaning."""
+def _plot(samples, w, name, percent, previous=(), *, areas=(), level=100, dates="minute"):
+    """Plot the whole period. Without a known period only the observed range has meaning.
+
+    `areas` are (color, outline) pairs to draw under the line, `level` is the percentage to label besides 0%, and `dates`
+    is the unit of time that dates are written to."""
     first, last = samples[0][0], samples[-1][0]
     target = pace_dot = pace_key = ""
     # An estimated deadline can put the latest reading outside the stated period.
@@ -1130,13 +1566,14 @@ def _plot(samples, w, name, percent, previous=()):
     if start is not None and start.timestamp() <= last <= w.resets_at.timestamp():
         first, last = start.timestamp(), w.resets_at.timestamp()
         samples = [(t, p) for t, p in samples if t >= first]
-        target = '<line class="target" x1="0" y1="100" x2="100" y2="{top}"/>'
+        target = '<line class="target" x1="0" y1="100" x2="100" y2="{usable}"/>'
         pace_dot = '<span class="pace-dot" aria-hidden="true"></span>'
         pace_key = '<span class="pace-key"></span>'
     else:
         previous = ()
-    ceiling = max(100, max(p for line in (samples, *previous) for _, p in line))
-    top = 100 - 10000 / ceiling
+    ceiling = max(level, max(p for line in (samples, *previous) for _, p in line))
+    # Heights of `level` and of what other models have left of it, in percent of the plot from its top edge.
+    top, usable = (100 - 100 * p / ceiling for p in (level, level - w.lost_pct))
 
     def x(t):
         return 100 * (t - first) / (last - first) if first < last else 50
@@ -1144,19 +1581,49 @@ def _plot(samples, w, name, percent, previous=()):
     def points(line):
         return " ".join(f"{x(t):.6f},{100 - 100 * max(0, p) / ceiling:.6f}" for t, p in line)
 
-    background = "".join(f'<path class="previous" d="M{points(line)}"/>' for line in previous)
+    background = "".join([*(f'<path class="previous" d="M{points(line)}"/>' for line in previous),
+                          *(f'<path class="area" style="--accent: var({color})" d="M{points(line)}Z"/>' for color, line in areas)])
     values = html.escape(json.dumps([(int(t * 1000), percent(p)) for t, p in samples], separators=(",", ":")))
     callout = (f'<div class="callout" aria-hidden="true">'
                f'<div class="callout-time"></div>'
                f'<div class="callout-vals"><span class="usage-key"></span>{pace_key}</div></div>')
     return (
-        f'<figure data-values="{values}" data-start="{int(first * 1000)}" data-end="{int(last * 1000)}">'
-        f'<div class="plot" role="slider" tabindex="0" aria-label="{name}" aria-valuemin="0" '
-        f'aria-valuemax="{len(samples) - 1}" style="--top:{top}%">'
+        f'<figure data-dates="{dates}" data-values="{values}" data-start="{int(first * 1000)}" data-end="{int(last * 1000)}">'
+        f'<div class="plot" role="slider" tabindex="0" aria-label="{name}" data-level="{level:,}%" aria-valuemin="0" '
+        f'aria-valuemax="{len(samples) - 1}" style="--top:{top}%;--usable:{usable}%">'
+        '<div class="lost"></div><div class="limit"></div>'
         '<svg aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none">'
-        f'{background}{target.format(top=top)}<polyline points="{points(samples)}"/></svg>'
+        f'{background}{target.format(usable=usable)}<polyline points="{points(samples)}"/></svg>'
         f'<span class="cursor" aria-hidden="true"></span><i></i>{pace_dot}{callout}</div>'
         '<div class="dates"><span></span><span></span></div></figure>')
+
+
+def waste_html(cards, waste, at):
+    """The foot of the page: all quota that went to waste, as a running total by day, made up of each bar's part."""
+    e = html.escape
+    percent = "{:,.1f}%".format
+    # Whole pools, because a week that ends unused is the same loss however its bars are divided.
+    parts = [(sum(days.values()), days, *bar_meta(card, quota))
+             for card in map(whole_pool, cards) for quota, days in waste.get(card.service, {}).items()]
+    parts.sort(key=lambda part: part[0], reverse=True)
+    today = int(at.timestamp() // 86400)
+    span = range(min((min(days) for _, days, *_ in parts), default=today), today + 1)
+    times = [span[0] * 86400, *(day * 86400 for day in span[1:]), at.timestamp()]
+    areas, line = [], [0.0] * len(times)
+    for _, days, _, color in parts:
+        below = line
+        line = [a + b for a, b in zip(below, [0.0, *itertools.accumulate(days.get(day, 0.0) for day in span)], strict=True)]
+        areas.append((color, [*zip(times, line), *zip(reversed(times), reversed(below))]))
+    total = line[-1]
+    level = next(n * 10 ** k for k in itertools.count(2) for n in (1, 2, 5) if n * 10 ** k >= total)
+    tip = e(L["waste"])
+    legend = "".join(f'<li style="--accent: var({color})"><span class="dot" aria-hidden="true"></span>{e(label)} <b>{percent(part)}</b></li>'
+                     for part, _, label, color in parts)
+    plot = _plot(list(zip(times, line)), Window("waste", total, None), tip, percent, areas=areas, level=level, dates="day")
+    return (f'<section class="trend waste" data-trend="waste"><div class="waste-total" data-tip="{tip}" tabindex="0">'
+            '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" '
+            'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>'
+            f'<path d="M10 11v5M14 11v5"/></svg>{percent(total)}</div>{plot}<ul>{legend}</ul></section>')
 
 
 GRAPH_CSS = """
@@ -1167,7 +1634,6 @@ GRAPH_CSS = """
   top: 0;
   width: 24px;
   height: 44px;
-  cursor: pointer;
   display: grid;
   place-items: center;
   list-style: none;
@@ -1198,12 +1664,13 @@ GRAPH_CSS = """
   -webkit-user-select: none;
 }
 .plot::before, .plot::after { position: absolute; right: calc(100% + 5px); font-size: 10px; }
-.plot::before { content: "100%"; top: var(--top); transform: translateY(-50%); }
+.plot::before { content: attr(data-level); top: var(--top); transform: translateY(-50%); }
 .plot::after { content: "0%"; bottom: 0; transform: translateY(50%); }
-.plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.plot svg { display: block; position: relative; width: 100%; height: 100%; overflow: visible; }
 .plot svg > * { fill: none; stroke-width: 2px; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .plot .target { stroke: var(--red); }
 .plot .previous { stroke: var(--accent); opacity: 0.23; pointer-events: none; }
+.plot .area { fill: color-mix(in srgb, var(--accent) 55%, var(--bg)); stroke: var(--bg); stroke-width: 1px; }
 .plot polyline { stroke: var(--accent); stroke-width: 2.75px; }
 .plot .projection { stroke: var(--accent); stroke-dasharray: 0.5 5; stroke-linecap: round; }
 .plot.is-projected .usage-key::before { width: 14px; height: 0; background: none;
@@ -1213,7 +1680,7 @@ GRAPH_CSS = """
   top: -6px;
   bottom: 0;
   width: 0;
-  border-left: 1px dashed var(--text-muted, #636874);
+  border-left: 1px dashed var(--text-muted);
   pointer-events: none;
   opacity: 0;
   transition: opacity 110ms ease-out;
@@ -1232,12 +1699,12 @@ GRAPH_CSS = """
   background: var(--accent);
 }
 .plot.is-active i { width: 8px; height: 8px; border: 1px solid var(--bg); }
-.plot.is-outside i { opacity: 0.35; box-shadow: none; }
+.plot.is-outside i { opacity: 0.35; }
 .plot .pace-dot {
   width: 9px;
   height: 9px;
   background: var(--red);
-  border: 1.5px solid var(--bg, #fff);
+  border: 1.5px solid var(--bg);
   opacity: 0;
   transition: opacity 110ms ease-out;
 }
@@ -1250,9 +1717,9 @@ GRAPH_CSS = """
   max-width: 100%;
   padding: 5px 9px;
   border-radius: 7px;
-  background: var(--callout-bg, rgba(255, 255, 255, 0.96));
-  border: 1px solid var(--callout-border, rgba(17, 19, 24, 0.12));
-  box-shadow: var(--callout-shadow, 0 4px 12px rgba(17, 19, 24, 0.08), 0 1px 2px rgba(17, 19, 24, 0.04));
+  background: var(--callout-bg);
+  border: 1px solid var(--callout-border);
+  box-shadow: var(--callout-shadow);
   white-space: nowrap;
   pointer-events: none;
   opacity: 0;
@@ -1265,7 +1732,7 @@ GRAPH_CSS = """
 .callout-time {
   font-size: 10.5px;
   line-height: 1.3;
-  color: var(--text-muted, #636874);
+  color: var(--text-muted);
   font-feature-settings: "tnum" 1;
 }
 .callout-vals {
@@ -1277,7 +1744,7 @@ GRAPH_CSS = """
   line-height: 1.35;
   font-feature-settings: "tnum" 1;
 }
-.usage-key, .pace-key { display: inline-flex; align-items: center; gap: 5px; color: var(--text, #111318); }
+.usage-key, .pace-key { display: inline-flex; align-items: center; gap: 5px; color: var(--text); }
 .usage-key { font-weight: 600; }
 .pace-key { font-weight: 500; }
 .usage-key::before, .pace-key::before {
@@ -1287,19 +1754,29 @@ GRAPH_CSS = """
 }
 .usage-key::before { width: 7px; height: 7px; border-radius: 100%; background: var(--accent); }
 .pace-key::before { width: 11px; height: 2px; background: var(--red); }
-.plot.is-outside .usage-key { color: var(--text-muted, #636874); font-weight: 500; }
-.plot.is-outside .usage-key::before { background: transparent; border: 1.5px solid var(--text-muted, #636874); }
+.plot.is-outside .usage-key { color: var(--text-muted); font-weight: 500; }
+.plot.is-outside .usage-key::before { background: transparent; border: 1.5px solid var(--text-muted); }
 .trend .dates { display: flex; justify-content: space-between; margin: 9px 0 0 36px; font-size: 10px; }
+.waste { --accent: var(--text); margin-bottom: 20px; }
+.waste figure { margin-top: 10px; }
+.waste polyline { stroke-width: 1.5px; }
+.waste-total { display: inline-flex; align-items: center; gap: 5px; margin-left: 36px; font-size: 14px; font-weight: 600;
+               color: var(--text); }
+.waste ul { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 10px 5px 0 36px; padding: 0; list-style: none; }
+.waste li { display: inline-flex; align-items: center; gap: 5px; overflow-wrap: anywhere; }
+.waste b { font-weight: 500; color: var(--text); }
 .trend .dates.single { justify-content: center; }
 .trend .dates.single span:last-child { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .plot .callout, .plot .cursor, .plot .pace-dot { transition: none; }
 }
 @media (forced-colors: active) {
+  .trend > summary::before { forced-color-adjust: none; border-left-color: CanvasText; }
   .plot .target { stroke: CanvasText; stroke-dasharray: 5 3; }
+  .waste .dot { background: var(--accent); }
   .plot polyline, .plot .projection, .plot .previous { stroke: LinkText; }
   .plot .cursor { border-left-color: CanvasText; }
-  .plot i { background: LinkText; border-color: Canvas; box-shadow: none; forced-color-adjust: none; }
+  .plot i { background: LinkText; border-color: Canvas; forced-color-adjust: none; }
   .plot .pace-dot { background: Canvas; border-color: CanvasText; forced-color-adjust: none; }
   .plot .callout { background: Canvas; color: CanvasText; border-color: CanvasText; box-shadow: none; }
   .plot.is-outside .usage-key { color: GrayText; }
@@ -1309,28 +1786,29 @@ GRAPH_CSS = """
 
 
 GRAPH_JS = """
-  const graphClock = {timeZone: "America/Los_Angeles", month: "2-digit", day: "2-digit",
-                      hour: "2-digit", minute: "2-digit", hourCycle: "h23"};
-  const axisDate = new Intl.DateTimeFormat("en-US", graphClock);
-  const sampleDate = new Intl.DateTimeFormat("en-US", {...graphClock, timeZoneName: "short"});
-  const fmtAxis = ms => axisDate.format(ms).replace(",", "");
-  const fmtSample = ms => sampleDate.format(ms).replace(",", "");
-  if (!window.__graphDismiss) {
-    window.__graphDismiss = true;
-    const resetAll = target => document.querySelectorAll(".plot.is-active").forEach(p => {
-      if (!target || !p.contains(target)) p._reset?.();
-    });
-    document.addEventListener("pointerdown", e => resetAll(e.target));
-    document.addEventListener("keydown", e => { if (e.key === "Escape") resetAll(); });
-    window.addEventListener("scroll", () => resetAll());
-    window.addEventListener("resize", () => resetAll());
-  }
+  // The page's only date formatter. It uses the time zone of whoever reads the page.
+  const dateFormat = style => {
+    const date = new Intl.DateTimeFormat("en-US", style);
+    return ms => date.format(ms).replace(",", "");
+  };
+  // How a graph writes the dates under it and the one beside the pointer.
+  const day = {month: "2-digit", day: "2-digit"}, clock = {hour: "2-digit", minute: "2-digit", hourCycle: "h23"};
+  const dateStyles = {minute: [{...day, ...clock}, {...day, ...clock, timeZoneName: "short"}],
+                      day: [{...day, year: "numeric"}, {...day, year: "numeric", ...clock}]};
+  const resetAll = target => document.querySelectorAll(".plot.is-active").forEach(p => {
+    if (!p.contains(target)) p._reset();
+  });
+  document.addEventListener("pointerdown", e => resetAll(e.target));
+  document.addEventListener("keydown", e => { if (e.key === "Escape") resetAll(); });
+  // Also the graphs nobody is reading: their hidden readouts would stay where the wider plot had them.
+  window.addEventListener("resize", () => document.querySelectorAll(".plot").forEach(p => p._reset()));
   document.querySelectorAll("details[data-trend]").forEach(d => {
     const key = d.dataset.trend;
     d.open = history.state?.[key] === true;
     d.ontoggle = () => history.replaceState({...history.state, [key]: d.open}, "");
   });
   document.querySelectorAll(".trend figure").forEach(fig => {
+    const [fmtAxis, fmtSample] = dateStyles[fig.dataset.dates].map(dateFormat);
     const start = Number(fig.dataset.start), end = Number(fig.dataset.end);
     const dates = fig.querySelector(".dates");
     if (start === end) {
@@ -1351,24 +1829,25 @@ GRAPH_JS = """
     const timeEl = callout.querySelector(".callout-time");
     const usageKey = callout.querySelector(".usage-key");
     const paceKey = callout.querySelector(".pace-key");
-    const topPct = parseFloat(plot.style.getPropertyValue("--top")) || 0;
+    // Heights of 100% and of what other models have left of it, in percent of the plot from its top edge.
+    const [fullY, usableY] = ["--top", "--usable"].map(name => parseFloat(plot.style.getPropertyValue(name)));
+    const usageAt = y => (100 * (100 - y) / (100 - fullY)).toFixed(1) + "%";
     const last = values.length - 1;
     const obsFirst = values[0][0], obsLast = values[last][0];
     // Store the chosen time, so fresh samples extend the same interval after a poll.
-    const projectionKey = "projection/" + fig.closest("details").dataset.trend;
+    const projectionKey = "projection/" + fig.closest("[data-trend]").dataset.trend;
     const current = points.getItem(last);
     function project(ms) {
       plot.querySelector(".projection")?.remove();
-      if (!(obsFirst <= ms && ms < obsLast && current.y > topPct)) return;
+      if (!(obsFirst <= ms && ms < obsLast && obsLast < end && current.y > usableY)) return;
       const i = values.findIndex(([t]) => t > ms);
       const a = points.getItem(i - 1), b = points.getItem(i);
       const fraction = (ms - values[i-1][0]) / (values[i][0] - values[i-1][0]);
       const x = a.x + fraction * (b.x - a.x), y = a.y + fraction * (b.y - a.y);
       // In SVG, y falls as usage rises. Clip at either boundary of the chart.
-      if (x >= current.x) return;
       const slope = (y - current.y) / (current.x - x);
-      const boundary = slope > 0 ? topPct : 100;
-      const dx = Math.min(100 - current.x, slope === 0 ? Infinity : (current.y - boundary) / slope);
+      const boundary = slope < 0 ? 100 : usableY;  // A flat line never reaches one.
+      const dx = Math.min(100 - current.x, (current.y - boundary) / slope);
       const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
       line.setAttribute("class", "projection");
       line.setAttribute("x1", x);
@@ -1383,92 +1862,68 @@ GRAPH_JS = """
       projection = project(ms);
       history.replaceState({...history.state, [projectionKey]: projection ? ms : null}, "");
     }
-    const stops = [];
-    if (paceKey && start < obsFirst) stops.push({edge: true, x: 0, time: start});
-    for (let i = 0; i <= last; i++) stops.push({edge: false, index: i});
-    if (paceKey && end > obsLast) stops.push({edge: true, x: 100, time: end});
+    // A stop is a place that the arrow keys reach: the cursor's x and time, the usage as text, and the dot's position.
+    const stops = values.map(([time, usage], i) => {
+      const {x, y} = points.getItem(i);
+      return {x, time, usage, dot: {x, y}, outside: false, projected: false};
+    });
+    // Before the first reading and after the last one the usage is unknown, and the dot stays on that reading.
+    const unread = (x, time, near) => ({x, time, usage: "—", dot: near.dot, outside: true, projected: false});
+    if (start < obsFirst) stops.unshift(unread(0, start, stops[0]));
+    const firstSample = stops.length - values.length;
+    const restStop = firstSample + last;
+    if (end > obsLast) stops.push(unread(100, end, stops[restStop]));
     plot.setAttribute("aria-valuemax", stops.length - 1);
-    const restStop = stops.findIndex(s => !s.edge && s.index === last);
-    let selected = restStop;
-    function render(xPct, timeMs, usageStr, observed, projected = false) {
-      const timeTxt = fmtSample(timeMs);
-      timeEl.textContent = timeTxt;
-      usageKey.textContent = usageStr;
-      const parts = [timeTxt, usageStr];
+    let selected;
+    function show(index, stop) {
+      selected = index;
+      plot.setAttribute("aria-valuenow", index);
+      dot.style.left = stop.dot.x + "%";
+      dot.style.top = stop.dot.y + "%";
+      const texts = [fmtSample(stop.time), stop.usage];
+      [timeEl.textContent, usageKey.textContent] = texts;
       if (paceKey) {
-        const paceTxt = xPct.toFixed(1) + "%";
-        paceKey.textContent = paceTxt;
-        parts.push(paceTxt);
+        const paceY = 100 - (100 - usableY) * stop.x / 100;
+        paceDot.style.left = stop.x + "%";
+        paceDot.style.top = paceY + "%";
+        paceKey.textContent = usageAt(paceY);
+        texts.push(paceKey.textContent);
       }
-      plot.classList.toggle("is-outside", !observed);
-      plot.classList.toggle("is-projected", projected);
-      cursor.style.left = xPct + "%";
-      if (paceDot) {
-        paceDot.style.left = xPct + "%";
-        paceDot.style.top = (100 - (100 - topPct) * xPct / 100) + "%";
-      }
-      const plotW = plot.clientWidth;
-      if (plotW) {
-        const tipW = callout.offsetWidth;
-        const left = Math.max(0, Math.min(plotW * xPct / 100 - tipW / 2, plotW - tipW));
-        callout.style.transform = `translate3d(${left}px,0,0)`;
-        callout.classList.toggle("is-inside", plot.getBoundingClientRect().top < callout.offsetHeight + 8);
-      }
-      plot.setAttribute("aria-valuetext", parts.join(", "));
+      plot.classList.toggle("is-outside", stop.outside);
+      plot.classList.toggle("is-projected", stop.projected);
+      cursor.style.left = stop.x + "%";
+      const plotW = plot.clientWidth, tipW = callout.offsetWidth;
+      const left = Math.max(0, Math.min(plotW * stop.x / 100 - tipW / 2, plotW - tipW));
+      callout.style.transform = `translate3d(${left}px,0,0)`;
+      callout.classList.toggle("is-inside", plot.getBoundingClientRect().top < callout.offsetHeight + 8);
+      plot.setAttribute("aria-valuetext", texts.join(", "));
     }
     function forecast(x) {
-      const y = Math.max(topPct, Math.min(100, current.y - (x - current.x) * projection.slope));
-      dot.style.left = x + "%";
-      dot.style.top = y + "%";
-      const pct = 100 * (100 - y) / (100 - topPct);
-      render(x, start + (end - start) * x / 100, pct.toFixed(1) + "%", true, true);
+      const y = Math.max(usableY, Math.min(100, current.y - (x - current.x) * projection.slope));
+      return {x, time: start + (end - start) * x / 100, usage: usageAt(y), dot: {x, y}, outside: false, projected: true};
     }
-    function selectStop(idx) {
-      selected = Math.max(0, Math.min(idx, stops.length - 1));
-      const stop = stops[selected];
-      plot.setAttribute("aria-valuenow", selected);
-      if (stop.edge) {
-        if (stop.x === 100 && projection) return forecast(projection.endX);
-        const p = points.getItem(stop.x === 0 ? 0 : last);
-        dot.style.left = p.x + "%";
-        dot.style.top = p.y + "%";
-        render(stop.x, stop.time, "—", false);
-      } else {
-        const p = points.getItem(stop.index);
-        dot.style.left = p.x + "%";
-        dot.style.top = p.y + "%";
-        render(p.x, values[stop.index][0], values[stop.index][1], true);
-      }
+    function selectStop(index) {
+      const i = Math.max(0, Math.min(index, stops.length - 1));
+      show(i, projection && i > restStop ? forecast(projection.endX) : stops[i]);
     }
     function reset() {
       plot.classList.remove("is-active");
       selectStop(restStop);
     }
     function scrub(clientX) {
-      const rect = plot.getBoundingClientRect();
-      if (!rect.width) return;
-      const u = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      const xPx = u * rect.width;
-      const firstX = points.getItem(0).x * rect.width / 100;
-      const lastX = points.getItem(last).x * rect.width / 100;
+      const rect = plot.getBoundingClientRect(), px = 100 / rect.width;
+      const x = Math.max(0, Math.min(100, (clientX - rect.left) * px));
+      const time = start + (end - start) * x / 100, firstX = points.getItem(0).x;
       plot.classList.add("is-active");
-      if (projection && xPx > lastX && xPx <= projection.endX * rect.width / 100 + 3) {
-        selected = stops.length - 1;
-        plot.setAttribute("aria-valuenow", selected);
-        return forecast(Math.min(u * 100, projection.endX));
-      }
-      if (start === end || (xPx >= firstX - 6 && xPx <= lastX + 6)) {
-        const time = start + (end - start) * u;
+      if (projection && x > current.x && x <= projection.endX + 3 * px) {
+        show(stops.length - 1, forecast(Math.min(x, projection.endX)));
+      } else if (start === end || (x >= firstX - 6 * px && x <= current.x + 6 * px)) {
         let i = 0;
         while (i < last && (values[i][0] + values[i + 1][0]) / 2 < time) i++;
-        selectStop(stops.findIndex(s => !s.edge && s.index === i));
+        selectStop(firstSample + i);
       } else {
-        selected = xPx < firstX ? 0 : stops.length - 1;
-        plot.setAttribute("aria-valuenow", selected);
-        const p = points.getItem(xPx < firstX ? 0 : last);
-        dot.style.left = p.x + "%";
-        dot.style.top = p.y + "%";
-        render(u * 100, start + (end - start) * u, "—", false);
+        const edge = x < firstX ? 0 : stops.length - 1;
+        show(edge, {...stops[edge], x, time});
       }
     }
     plot._reset = reset;
@@ -1477,7 +1932,7 @@ GRAPH_JS = """
     plot.onpointerdown = event => {
       down = event.clientX;
       scrub(event.clientX);
-      if (event.isTrusted && event.pointerType !== "mouse") plot.setPointerCapture(event.pointerId);
+      if (event.pointerType !== "mouse") plot.setPointerCapture(event.pointerId);
     };
     plot.onclick = event => {
       if (Math.abs(event.clientX - down) > 5) return;
@@ -1502,7 +1957,7 @@ GRAPH_JS = """
     plot.onkeydown = event => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        choose(values[stops[selected].index]?.[0]);
+        choose(stops[selected].time);
         selectStop(selected);
       }
       const next = {ArrowLeft: selected - 1, ArrowRight: selected + 1, ArrowDown: selected - 1,
@@ -1523,7 +1978,7 @@ CONTROL_CSS = """
 .sort {
   display: grid;
   margin: 0 calc(var(--refresh-width) + 6px) 15px 20px;
-  grid-template-columns: 30px auto 30px var(--main-clock);
+  grid-template-columns: 30px auto 30px 30px;
   border-bottom: 1px solid var(--track-ring);
   padding-bottom: 5px;
 }
@@ -1536,7 +1991,6 @@ CONTROL_CSS = """
   cursor: pointer;
 }
 .sort button:is(:hover,[aria-pressed=true]) { color: var(--text); background: var(--hover-bg); }
-.sort button:last-child { justify-self: end; }
 .sort svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8;
             stroke-linecap: round; stroke-linejoin: round; }
 .grip { cursor: grab; touch-action: none; user-select: none; overflow-wrap: anywhere; }
@@ -1551,9 +2005,8 @@ CONTROL_CSS = """
           gap: 6px; pointer-events: none; }
 .alarms button { background: var(--text); color: var(--bg); padding: 12px 18px; font: 600 16px var(--font);
                  border: none; box-shadow: var(--callout-shadow); border-radius: 9px;
-                 pointer-events: auto; cursor: pointer; }
+                 pointer-events: auto; cursor: pointer; overflow-wrap: anywhere; }
 .alarms button::after { content: "×"; margin-left: 18px; }
-@media (max-width: 410px) { .sort { margin-right: 4px; } }
 """
 
 
@@ -1564,8 +2017,6 @@ CONTROL_JS = """
   const label = row => row.querySelector(".name").textContent;
   const headers = document.querySelectorAll("[data-sort]");
   function arrange(order) {
-    const manual = Array.isArray(order);
-    const positions = new Map(manual ? order.map((key, i) => [key, i]) : []);
     const deadline = row => Number(row.querySelector("." + order + " time")?.dataset.resetsAt ?? Infinity);
     const by = {
       urgency: () => 0,
@@ -1573,8 +2024,13 @@ CONTROL_JS = """
       burst: (a, b) => deadline(a) - deadline(b),
       reset: (a, b) => deadline(a) - deadline(b)
     };
-    const index = row => positions.get(rowKey(row)) ?? Infinity;
-    list.append(...ranked.slice().sort(manual ? (a, b) => index(a) - index(b) : by[order]));
+    // After a drag `order` is the list of the rows' keys. A row that isn't in it comes last.
+    function dragged() {
+      const positions = new Map(order.map((key, i) => [key, i]));
+      const index = row => positions.get(rowKey(row)) ?? Infinity;
+      return (a, b) => index(a) - index(b);
+    }
+    list.append(...ranked.slice().sort(by[order] ?? dragged()));
     headers.forEach(h => h.ariaPressed = String(h.dataset.sort === order));
     history.replaceState({...history.state, order}, "");
   }
@@ -1597,11 +2053,12 @@ CONTROL_JS = """
       to[below ? "after" : "before"](row);
       arrange(Array.from(list.children, rowKey));
       grip.focus({preventScroll:true});
+      setTimeout(dismiss);  // Once Firefox has sent the click that ends a drag, which would pin the name's tooltip.
     }
     grip.onpointerdown = event => {
       if (event.button !== 0) return;
       row.classList.add("dragging");
-      if (event.isTrusted) grip.setPointerCapture(event.pointerId);
+      grip.setPointerCapture(event.pointerId);
     };
     grip.onpointermove = event => {
       if (!row.classList.contains("dragging")) return;
@@ -1615,6 +2072,7 @@ CONTROL_JS = """
     };
     grip.onpointerup = () => move(target, after);
     grip.onpointercancel = cancel;
+    grip.onlostpointercapture = reloadWhenReady;  // The last event of every drag.
     grip.addEventListener("keydown", event => {
       if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
       event.preventDefault();
@@ -1627,7 +2085,7 @@ CONTROL_JS = """
   const alarms = history.state?.alarms ?? {};
   const notices = document.querySelector(".alarms");
   const title = document.title;
-  const clocks = Array.from(document.querySelectorAll(".clocks time"), time => {
+  const clocks = Array.from(document.querySelectorAll(".burst time, .reset time"), time => {
     const box = time.parentElement, row = box.closest(".row"), ms = Number(time.dataset.resetsAt);
     const id = [rowKey(row), box.className, ms].join("/");
     box.onclick = () => {
@@ -1678,23 +2136,22 @@ def sort_header():
         for (key, path), label in zip(icons.items(), L["sort"], strict=True))
 
 def bar_meta(card, win_name):
-    key = card.service, win_name
-    label, color = BAR_META.get(key, (win_name, "--text-muted"))
-    name = getattr(card, "account_name", None)
+    label, color = BAR_META.get((card.service, win_name), (win_name, "--text-muted"))
     if card.service in CODEX_LOGINS:
-        base, color = BAR_META[card.service, "168h"]
-        account = name or base
+        account = CODEX_LOGINS[card.service].short or card.account_name or CODEX_LOGINS[card.service].home
         label = account if win_name == "168h" else f"{account} · {win_name}"
+        _, color = BAR_META[card.service, "168h"]
     if card.service in CLAUDE_LOGINS:
-        account = name or CLAUDE_LOGINS[card.service].short or card.service
-        label, color = claude_bars(account).get(win_name, (label, color))
-        if win_name == "seven_day" and fable_window(card) is None:
-            label = account
+        account = CLAUDE_LOGINS[card.service].short or card.account_name or CLAUDE_LOGINS[card.service].config_dir
+        label, color = claude_bars(account, fable_window(card) is not None).get(win_name, (label, color))
     return label, color
 
 
-def error_bars(service):
-    return [meta for (svc, _), meta in BAR_META.items() if svc == service] or [(service, "--text-muted")]
+def usual_windows(service):
+    """What a card without a window shows: those that the service usually has, with nothing known about them."""
+    windows = [Window(window, None, None) for svc, window in BAR_META if svc == service]
+    assert windows, service
+    return windows
 
 
 def token_table(cards, at):
@@ -1710,7 +2167,7 @@ def token_table(cards, at):
     for c in cards:
         if c.service not in CODEX_LOGINS:
             continue
-        t = getattr(c, "tokens", None) or TokenUsage()
+        t = c.tokens
         days = [n for day, n in (t.daily or {}).items() if start <= day < end]
         label, _ = bar_meta(c, "168h")
         recent = count(sum(days)) if days else count(None)
@@ -1722,29 +2179,53 @@ def token_table(cards, at):
             f'<th>{e(L["lifetime"])}</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
-def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active=None, *,
-              public_url=None, colors=None, previous=None):
+def settings_html():
+    """The last part of the page's foot: a form for the settings, which the page's script fills in. Each entry has the name of
+    the field it is for."""
     e = html.escape
-    at = now() if at is None else at
+    # The entries of an account, and how many characters each has room for at least.
+    entries = {"config_dir": 16, "home": 16, "short": 10, "org": 36, "account": 36}
+
+    def box(name, label, value=""):
+        return f'<label><input type="checkbox" name="{name}" value="{e(value)}"> {e(label)}</label>'
+
+    def accounts(provider, title, login):
+        fields = login.__dataclass_fields__
+        account = "".join(f'<input name="{name}" size="{size}" placeholder="{e(L["entries"][name])}" '
+                          f'aria-label="{e(L["entries"][name])}"{" required" * (fields[name].default is dataclasses.MISSING)}>'
+                          for name, size in entries.items() if name in fields)
+        return (f'<fieldset name="{provider}" aria-label="{title}">{title} '
+                f'<button type="button" class="add" aria-label="{e(L["add"])}">+</button>'
+                f'<template><div>{account}<button type="button" aria-label="{e(L["remove"])}">×</button></div></template></fieldset>')
+
+    return (f'<details class="settings" data-trend="settings"><summary>{e(L["settings"])}'
+            ' <span class="diagnostic" role="status"></span></summary>'
+            f'<form autocomplete="off" spellcheck="false" data-settings="{e(SETTINGS)}">'
+            f'{box("prefer_fable", L["prefer_fable"])}{accounts("claude", "Claude", ClaudeLogin)}{accounts("codex", "Codex", CodexLogin)}'
+            f'<p>{"".join(box("other", s, s) for s in sorted(SINGLE_SERVICES))}</p>'
+            f'<p><button class="save">{e(L["save"])}</button></p></form></details>')
+
+
+def html_page(cards, at, fetched=None, history=None, deadlines={}, active=(), *,
+              public_url=None, colors={}, previous={}, waste={}):
+    e = html.escape
     # When each service was last read, keyed by service.
     fetched = {c.service: at for c in cards} if fetched is None else fetched
     assert fetched.keys() == {c.service for c in cards}, "one fetch time per service"
-    deadlines = deadlines or {}
-    active = set() if active is None else set(active)
 
     def prepare(card):
         c = dashboard_card(card)
         return dataclasses.replace(c, windows=[
             dataclasses.replace(w, resets_at=w.resets_at or deadlines.get(history_key(c, w)))
             for w in c.windows
-        ])
+        ] or usual_windows(c.service))
 
     ranked, unranked = priority_rows(map(prepare, cards), at)
 
-    def refresh_button(path, age, label):
+    def refresh_button(path, age, label, turns):
         if public_url:
             return age
-        return (f'<button type="button" class="refresh-btn" data-refresh="{e(path)}" '
+        return (f'<button type="button" class="refresh-btn{" is-loading" * turns}" data-refresh="{e(path)}" '
                 f'aria-label="{e(L["refresh"].format(label=label))}">'
                 '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" '
                 'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1753,73 +2234,78 @@ def html_page(cards, at=None, fetched=None, history=None, deadlines=None, active
 
     def render_row(card, label, color_var, w):
         used_pct = w.used_pct
-        is_error = used_pct is None
-        cls = "row is-error" if is_error else ("row is-exhausted" if exhausted(w) else "row")
-        if card.service in active:
-            cls += " is-active"
-        err_attr = f' data-error="{e(card.error)}"' if card.error else ""
-        if waiting(card, burst_for(card, w), at):
-            cls += " waiting"
-        if is_error or w.resets_at is None:
-            muted = f'— {e(L["reset_suffix"])}' if L["reset_suffix"] else "—"
+        unread = used_pct is None
+        # Never read. A poll that will do it starts as soon as the page is open.
+        new = fetched[card.service] == NEVER
+        # The last read failed, but the next poll may mend that. Until then only the refresh icon tells.
+        retrying = bool(card.error and card.patience)
+        error = None if retrying else card.error
+        states = {"is-error": error or unread and not new, "is-exhausted": exhausted(w),
+                  "is-active": card.service in active,
+                  "waiting": waiting(card, burst_for(card, w), at)}
+        cls = " ".join(["row", *(name for name, on in states.items() if on)])
+        err_attr = f' data-error="{e(error)}"' if error else ""
+        wait_ms = json.dumps(1000 * wait_end(card, burst_for(card, w)))
+        if w.resets_at is None:
+            muted = f'— {e(L["reset_suffix"])}'.rstrip()
             reset_el = f'<span class="reset is-muted">{muted}</span>'
         else:
-            idle = w.resets_at < at
-            tip = e(reset_tooltip(w.resets_at, idle)).replace("\n", "&#10;")
-            suffix = L["idle_suffix"] if idle else L["reset_suffix"]
-            tail = f" {e(suffix)}" if suffix else ""
-            reset_el = (f'<span class="reset" title="{tip}" data-reset-date="{e(local(w.resets_at))}">'
-                        f'<time data-resets-at="{int(w.resets_at.timestamp() * 1000)}"></time>{tail}</span>')
+            # The script fills in the countdown, the word after it (in place of the space) and the tooltip.
+            reset_el = (f'<span class="reset" data-tip=""><time data-resets-at="{int(w.resets_at.timestamp() * 1000)}">'
+                        '</time> </span>')
         ideal = ideal_pct(w, card.as_of)
-        fill_el = "" if is_error else f'<div class="fill" style="width:{clamp(used_2dp(used_pct))}%"></div>'
-        limit_el = (f'<div class="fable-limit" title="{e(L["fable_limit"])}"></div>'
-                    if not is_error and w.name == "seven_day" and fable_window(card) else "")
-        now_el = ("" if is_error or ideal is None else
+        filled = 0.0 if unread else clamp(used_2dp(used_pct))
+        fill_el = "" if unread else f'<div class="fill" style="width:{filled}%"></div>'
+        # The bar is as long as its quota, or as its usage if that is more.
+        length = max(100.0, used_pct or 0.0)
+        limit_el = f'<div class="fable-limit" title="{e(L["fable_limit"])}"></div>' if w.fable_limit else ""
+        now_el = ("" if unread or ideal is None else
                   f'<div class="now" style="left:{ideal}%" data-tip="{e(L["asof_tick"])} · {ideal:.1f}%"></div>'
                   f'<div class="ghost" data-tip="{e(L["live_tick"])}" data-reset-ms="{int(w.resets_at.timestamp() * 1000)}" '
                   f'data-duration-ms="{int(w.duration_s * 1000)}"></div>')
-        pct_txt = "—" if is_error else format_pct(used_pct, card.service)
+        pct_txt = "—" if unread else format_pct(used_pct, card.service, card.places)
         hint = e(w.budget_hint).replace("\n", "&#10;")
         pct_el = (
             f'<button type="button" class="pct duet-btn" data-duet="{e(w.edit_value)}">{e(pct_txt)}</button>'
             if card.service == "Claude Duet" else f'<span class="pct">{e(pct_txt)}</span>'
         )
-        age = (f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" '
-               f'data-fetched-at="{int(fetched[card.service].timestamp() * 1000)}"></time>')
+        # A read that failed makes a reading no fresher.
+        fresh = card.as_of if card.error else fetched[card.service]
+        age = "" if new else (
+               f'<time class="age" data-as-of="{int(card.as_of.timestamp() * 1000)}" '
+               f'data-fetched-at="{int(fresh.timestamp() * 1000)}"></time>')
         burst = burst_html(card, w, at)
-        badges = "" if public_url else benefits_html(card, at)
-        color_var = (colors or {}).get(card.service, color_var)
-        diag = '<div class="diagnostic" role="status"></div>' if card.error else ""
-        trend = disclosure(card, w, label, history, diag, (previous or {}).get(history_key(card, w), ()))
+        badges = "" if public_url else benefits_html(card, at) + switch_html(card, active)
+        color_var = colors.get(card.service, color_var)
+        diag = '<div class="diagnostic" role="status"></div>' if error else ""
+        sign_in = "" if card.sign_in is None else (
+            f'<button type="button" class="sign-in" data-tip="{e(card.error)}"><code>{e(card.sign_in)}</code>'
+            '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" '
+            'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g><rect x="8" y="8" width="12" height="12" '
+            'rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></g><polyline points="4 13 9 18 20 6"/></svg></button>')
+        trend = disclosure(card, w, label, history, diag, previous.get(history_key(card, w), ()))
         return (
-            f'<div class="{cls}" style="--accent: var({color_var})"{err_attr}>'
+            f'<div class="{cls}" style="--accent: var({color_var})" data-wait-end="{wait_ms}"{err_attr}>'
             f'<div class="row-head">'
             f'<div class="identity"><span class="name" title="{hint}" data-move="{e(L["move"])}"><span class="dot" aria-hidden="true"></span>{e(label)}</span>{badges}</div>'
-            f'<div class="clocks">{burst}{reset_el}</div></div>'
-            f'<div class="row-meter"><div class="clip">{fill_el}</div>{now_el}{limit_el}'
-            f'{pct_el}</div>'
-            f'<div class="status">{refresh_button(refresh_path(card.service), age, label)}</div>{trend}</div>'
+            f'{burst}</div>'
+            f'<div class="row-meter" style="--filled:{filled}cqw;--lost:{100 * w.lost_pct / length}%">'
+            f'<div class="clip">{fill_el}</div>'
+            f'<div class="usable" style="width:{100 * (100 - w.lost_pct) / length}%">{now_el}{limit_el}</div>'
+            f'{pct_el}{reset_el}</div>{sign_in}'
+            f'<div class="status">{refresh_button(refresh_path(card.service), age, label, new or retrying)}</div>{trend}</div>'
         )
 
-    rows_html = []
-    for r in ranked:
-        label, color_var = bar_meta(r.card, r.window.name)
-        rows_html.append(render_row(r.card, label, color_var, r.window))
-    for c, w in unranked:
-        label, color_var = bar_meta(c, w.name)
-        rows_html.append(render_row(c, label, color_var, w))
-    for c in cards:
-        if not c.windows:
-            for label, color_var in error_bars(c.service):
-                rows_html.append(render_row(c, label, color_var, Window(label, None, None)))
+    rows_html = [render_row(c, *bar_meta(c, w.name), w) for c, w in [*((r.card, r.window) for r in ranked), *unranked]]
 
     # The page is dated by its oldest fetch, which schedules its next poll.
     # Refreshing every row one at a time therefore counts the same as refreshing them all.
     fetched_ms = int(min(fetched.values(), default=at).timestamp() * 1000)
     title = "quotidian"
     url = public_url or DASHBOARD_URL
-    totals = "" if public_url else (f'<details data-trend="tokens"><summary>{e(L["tokens"])}</summary>\n'
-                                    f'{token_table(cards, at)}\n</details>')
+    foot = "" if public_url else (f'<footer>{waste_html(cards, waste, at)}'
+                                  f'<details data-trend="tokens"><summary>{e(L["tokens"])}</summary>\n'
+                                  f'{token_table(cards, at)}\n</details>{settings_html()}</footer>')
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
@@ -1900,7 +2386,6 @@ html, body {{
 }}
 .wrap {{
   --refresh-width: 56px;
-  --main-clock: 140px;
   max-width: 680px;
   margin: 0 auto;
   padding: clamp(40px, 9vh, 96px) clamp(20px, 5vw, 36px) 48px;
@@ -1913,6 +2398,12 @@ html, body {{
   gap: 20px;
 }}
 .row {{
+  /* The colors of a bar's filled part and of text on it. */
+  --fill: var(--accent);
+  --on-fill: white;
+  /* The color of the hatching, and how much of it is in the gaps between the lines. */
+  --hatch: var(--c-pink);
+  --haze: 10%;
   position: relative;
   margin-left: 24px;
   display: grid;
@@ -1931,6 +2422,7 @@ html, body {{
 }}
 .row-head {{
   display: flex;
+  flex-wrap: wrap;
   font-size: 14px;
   align-items: baseline;
   gap: 3px 8px;
@@ -1940,11 +2432,9 @@ html, body {{
   display: inline-flex;
   align-items: baseline;
   gap: 9px;
-  font-size: 14px;
   font-weight: 500;
   line-height: 1.3;
   letter-spacing: -0.01em;
-  color: var(--text);
 }}
 .identity, .burst {{
   display: flex;
@@ -1969,6 +2459,7 @@ html, body {{
   align-items: center;
   padding: 3px 6px;
   background: var(--hover-bg);
+  border: 0;
   border-radius: 5px;
   color: var(--text);
   text-decoration: none;
@@ -1991,6 +2482,14 @@ html, body {{
 }}
 .benefits-badge.is-muted:is(:hover, :focus-visible) {{ opacity: 1; }}
 a.benefits-badge {{ cursor: pointer; }}
+/* The switch that can be clicked is the one filled pill. */
+button.switch {{ margin: 0; font: inherit; cursor: pointer; color: white; background: var(--accent); }}
+button.switch:hover:not(:disabled) {{ filter: brightness(1.15); }}
+button.switch:active:not(:disabled) {{ transform: scale(0.93); }}
+button.switch:disabled {{ cursor: default; opacity: 0.4; }}
+button.switch.is-loading {{ opacity: 1; }}
+button.switch.is-loading svg {{ animation: pulse 1.2s ease-in-out infinite; }}
+button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); outline: 1px dashed var(--err); }}
 .burst i {{
   width: 14px;
   height: 14px;
@@ -1998,26 +2497,29 @@ a.benefits-badge {{ cursor: pointer; }}
   background: conic-gradient(currentColor var(--used), var(--track) 0);
   mask: radial-gradient(closest-side, transparent 58%, black 65%);
 }}
-.clocks {{
-  display: grid;
-  grid-template-columns: auto var(--main-clock);
-  align-items: center;
-  margin-left: auto;
-}}
-.clocks [data-tip] {{ cursor: pointer; padding-block: 5px; margin-block: -5px; }}
-.clocks [aria-disabled=true] {{ cursor: help; }}
-.clocks [aria-pressed=true]::before, .alarms button::before {{ content: "🔔"; font-size: 11px; margin-right: 3px; }}
-.clocks [data-tip]:hover {{ background: var(--hover-bg); }}
+:is(.burst, .reset)[data-tip] {{ cursor: pointer; }}
+:is(.burst, .reset)[aria-disabled=true] {{ cursor: help; }}
+.burst[aria-pressed=true]::before, .alarms button::before {{ content: "🔔"; font-size: 11px; margin-right: 3px; }}
+:is(.burst, .reset)[data-tip]:hover {{ background: var(--hover-bg); }}
 .waiting .burst {{ color: var(--stale); }}
 .waiting .row-meter {{ filter: grayscale(1); }}
-.waiting .pct:not(.inside) {{ color: var(--text); }}
 .diagnostic {{ color: var(--err); white-space: pre-wrap; margin-top: 10px; overflow-wrap: anywhere; }}
-.burst {{ min-width: 24px; justify-content: flex-end; flex-wrap: nowrap; gap: 4px; }}
+.burst {{
+  margin: -5px 0 -5px auto;
+  padding-block: 5px;
+  min-width: 24px;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 4px;
+}}
+/* Wide enough for 4h 59m 59s, so that no row changes its height when a digit goes. A bell takes more. */
+.burst:has(time) {{ min-width: 84px; }}
+.burst[aria-pressed=true] {{ min-width: 105px; }}
 [role=tooltip] {{
-  position: fixed;
+  position: absolute;
   z-index: 10;
   width: max-content;
-  max-width: min(340px, 100vw - 20px);
+  max-width: min(340px, 100% - 20px);
   padding: 10px 13px;
   border-radius: 8px;
   font: 13px/1.5 var(--font);
@@ -2039,20 +2541,9 @@ a.benefits-badge {{ cursor: pointer; }}
   background: var(--accent);
   box-shadow: inset 0 0 0 1px var(--track-ring);
 }}
-.reset {{
-  margin-left: auto;
-  grid-column: 2;
-  font-size: 12.5px;
-  font-weight: 400;
-  line-height: 1.3;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum" 1;
-  white-space: nowrap;
-}}
-.reset.is-muted {{ opacity: 0.45; }}
 .row-meter {{
-  --pct-right: 0px;
+  grid-area: 2 / 1;
+  container-type: inline-size;
   position: relative;
   display: grid;
   align-items: center;
@@ -2065,6 +2556,18 @@ a.benefits-badge {{ cursor: pointer; }}
   background: var(--track);
   overflow: hidden;
 }}
+/* Fable quota that other models have used up: the right end of a Fable bar and the top of its graph. The lines are
+   1px wide, with soft edges, and 5px apart. */
+.clip::before, .plot .lost {{
+  --line: color-mix(in srgb, var(--hatch) 50%, transparent);
+  --gap: color-mix(in srgb, var(--hatch) var(--haze), transparent);
+  content: "";
+  position: absolute;
+  background: repeating-linear-gradient(-45deg, var(--line) 0 0.1px, var(--gap) 0.9px 4.1px, var(--line) 4.9px 5px);
+  pointer-events: none;
+}}
+.clip::before {{ inset: 0 0 0 auto; width: var(--lost); }}
+.plot .lost {{ inset: var(--top) 0 auto 0; height: calc(var(--usable) - var(--top)); }}
 .clip::after {{
   content: "";
   position: absolute;
@@ -2075,14 +2578,17 @@ a.benefits-badge {{ cursor: pointer; }}
 }}
 .fill {{
   height: 100%;
-  background: var(--accent);
+  background: var(--fill);
 }}
+/* The part of a bar that its own models can still get to use, which the pace ticks divide up. The orange
+   bracket stands at its end. */
+.usable {{ position: absolute; inset: 0 auto 0 0; pointer-events: none; }}
 .fable-limit {{
   position: absolute;
   inset: -5px -12px -5px auto;
   width: 24px;
-  z-index: 3;
-  cursor: help;
+  z-index: 2;
+  pointer-events: auto;
 }}
 .fable-limit::before {{
   content: "";
@@ -2093,6 +2599,14 @@ a.benefits-badge {{ cursor: pointer; }}
   border-width: 2px 3px 2px 0;
   border-radius: 0 3px 3px 0;
 }}
+/* The bracket's level on the graph of the same row: 100% of the non-Fable half. */
+.row:has(.fable-limit) .plot .limit {{
+  position: absolute;
+  inset: var(--top) 0 auto 0;
+  border-top: 2px solid var(--c-orange);
+  transform: translateY(-1px);
+  pointer-events: none;
+}}
 .now, .ghost {{
   position: absolute;
   top: -4px;
@@ -2102,7 +2616,7 @@ a.benefits-badge {{ cursor: pointer; }}
   background: var(--tick);
   border-radius: 1px;
   box-shadow: 0 0 0 1.5px var(--bg);
-  pointer-events: none;
+  pointer-events: auto;
   z-index: 2;
 }}
 .ghost {{
@@ -2111,40 +2625,57 @@ a.benefits-badge {{ cursor: pointer; }}
   opacity: 0.4;
   z-index: 1;
 }}
-.now[data-tip], .ghost[data-tip] {{ pointer-events: auto; }}
 .now::before, .ghost::before {{ content: ""; position: absolute; inset: 0 -7px; }}
-.pct {{
+/* The percentage and the main countdown lie on the bar. The script gives the stylesheet their text to draw in
+   two copies, one for the bare track and one for the fill, each cut off where the fill ends. So both labels
+   stay legible while the fill's end passes them. Outlines keep the ticks, the bracket and the hatching out of the
+   digits. Each has the color of what is behind it. */
+.pct, .reset {{
   position: absolute;
-  right: var(--pct-right);
+  z-index: 3;
   padding: 0 6px;
-  font: 400 11px/1 var(--font);
-  color: var(--text-muted);
+  border-radius: 3px;
+  font: 400 11px/14px var(--font);
+  color: var(--ink);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }}
-span.pct {{ pointer-events: none; }}
-.pct.inside {{ color: white; }}
-.row.is-exhausted .pct.inside {{
-  color: color-mix(in srgb, var(--text) 65%, var(--text-muted));
+/* --edge: where the fill ends, from the left side of a copy. --tint: how much of the hatching's color is behind it. The
+   more of the bar is hatched, the darker the percentage, so that it is legible once the hatching reaches it. */
+.pct {{ left: 0; --ink: color-mix(in srgb, var(--text) var(--lost), var(--text-muted)); --edge: var(--filled); --tint: clamp(0%, var(--lost) - 85%, var(--haze)); }}
+.reset {{ right: 0; --ink: var(--text); --edge: calc(100% - 100cqw + var(--filled)); --tint: min(var(--lost), var(--haze)); }}
+:is(.pct, .reset)[data-text] {{ color: transparent; }}
+:is(.pct, .reset)::before, :is(.pct, .reset)::after {{
+  content: attr(data-text) / "";
+  position: absolute;
+  inset-block: 0;
+  padding: inherit;
+  color: var(--ink);
+  paint-order: stroke;
+  -webkit-text-stroke: 3px color-mix(in srgb, var(--hatch) var(--tint), var(--track));
+  clip-path: inset(-2px -2px -2px var(--edge));
 }}
-.row-meter:is(:hover, :focus-within) .pct:not(.inside) {{ color: var(--text); }}
-.row-meter:is(:hover, :focus-within) .pct {{ text-shadow: 0 0 currentColor; }}
+:is(.pct, .reset)::after {{
+  color: var(--on-fill);
+  -webkit-text-stroke-color: var(--fill);
+  clip-path: inset(-2px calc(100% - var(--edge)) -2px -2px);
+}}
+.pct::before, .pct::after {{ left: 0; }}
+.reset::before, .reset::after {{ right: 0; }}
+.reset[aria-pressed=true]::before, .reset[aria-pressed=true]::after {{ content: "🔔 " attr(data-text) / ""; }}
+span.pct {{ pointer-events: none; }}
+.reset.is-muted {{ opacity: 0.45; }}
+.row-meter:is(:hover, :focus-within) .pct {{ --ink: var(--text); }}
 .duet-btn {{
-  justify-self: end;
+  min-width: 56px;
   height: 24px;
+  line-height: 24px;
+  text-align: left;
   border: 0;
   border-radius: 4px;
   background: transparent;
   cursor: pointer;
   transition: background-color 0.15s ease;
-}}
-.duet-btn::after {{
-  /* Keep the hit target on the track without counting it toward the label width. */
-  --target: 56px;
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 min(0px, 100% + var(--pct-right) - var(--target));
-  width: var(--target);
 }}
 .duet-btn:hover:not(:disabled) {{ background: var(--hover-bg); }}
 .duet-btn:focus-visible {{
@@ -2154,8 +2685,7 @@ span.pct {{ pointer-events: none; }}
 .duet-btn:disabled {{ cursor: default; }}
 .duet-input {{
   position: absolute;
-  right: -6px;
-  margin-right: min(var(--pct-right), 100% - 11ch);
+  left: 0;
   top: -6px;
   bottom: -6px;
   width: calc(11ch + 12px);
@@ -2168,9 +2698,8 @@ span.pct {{ pointer-events: none; }}
   font: 500 14px/1 var(--font);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
-  text-align: right;
   outline: none;
-  z-index: 3;
+  z-index: 4;
 }}
 .duet-input::placeholder {{ color: var(--text-muted); opacity: 1; }}
 .duet-input:disabled {{ opacity: 0.6; }}
@@ -2178,7 +2707,7 @@ span.pct {{ pointer-events: none; }}
   border-color: var(--err);
   animation: shake 0.28s ease-in-out;
 }}
-.row.is-exhausted .fill {{ opacity: 0.34; }}
+.row.is-exhausted {{ --fill: color-mix(in srgb, var(--accent) 34%, var(--track)); --on-fill: var(--text); }}
 .row.is-exhausted .dot {{ opacity: 0.45; }}
 .row.is-exhausted .name {{ color: var(--text-muted); }}
 .row.is-exhausted .now {{ background: var(--text-muted); }}
@@ -2186,17 +2715,40 @@ span.pct {{ pointer-events: none; }}
   background: transparent;
   box-shadow: inset 0 0 0 2px var(--accent);
 }}
-.row.is-error .clip {{
-  background-color: var(--err-bg);
-  border: 1px dashed var(--err-border);
-}}
+.row.is-error {{ --track: var(--err-bg); }}
+.row.is-error .clip {{ border: 1px dashed var(--err-border); }}
 .row.is-error .clip::after {{ display: none; }}
-.row.is-error .pct {{ color: var(--err); }}
+.row.is-error .pct {{ --ink: var(--err); }}
+/* The command that renews a login, over the bar of a row that is gray until then. Its icon turns from two sheets into
+   a check mark once the command has been copied. */
+.sign-in {{
+  grid-area: 2 / 1;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -6px 0;
+  padding: 0 7px;
+  border: 1px solid var(--err-border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font: 11px/24px ui-monospace, Menlo, Consolas, monospace;
+  cursor: copy;
+}}
+.sign-in code {{ flex: 1; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; font: inherit; }}
+.sign-in svg {{ flex: none; }}
+.sign-in polyline, .sign-in.is-copied g {{ display: none; }}
+.sign-in.is-copied polyline {{ display: inline; }}
+.sign-in:hover {{ background: color-mix(in srgb, var(--text) 7%, var(--bg)); }}
+.sign-in:focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
+.row:has(.sign-in) > .row-head {{ filter: grayscale(1); opacity: 0.4; }}
+/* The command covers all of the bar. Hidden, its ticks and countdown are no stops for Tab either. */
+.row:has(.sign-in) > .row-meter {{ visibility: hidden; }}
 .status {{
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 3px;
 }}
 details {{ color: var(--text-muted); font-size: 13px; }}
 summary {{ width: fit-content; line-height: 26px; cursor: pointer; }}
@@ -2207,7 +2759,6 @@ footer {{
 }}
 footer table {{
   border-collapse: collapse;
-  font-size: 13px;
   font-variant-numeric: tabular-nums;
   width: 100%;
   text-align: right;
@@ -2215,6 +2766,34 @@ footer table {{
 footer th, footer td {{ padding: 8px 0; border-bottom: 1px solid var(--track-ring); font-weight: 400; }}
 footer th:first-child, footer .diagnostic {{ text-align: left; }}
 footer tbody {{ color: var(--text); }}
+.settings form {{ padding: 4px 0; color: var(--text); line-height: 26px; }}
+.settings fieldset {{ min-width: 0; padding: 0; border: 0; }}
+.settings :is(fieldset, p) {{ margin: 12px 0 0; }}
+.settings p {{ display: flex; flex-wrap: wrap; gap: 0 14px; }}
+.settings label {{ display: flex; align-items: center; gap: 6px; width: fit-content; }}
+.settings [type=checkbox] {{ margin: 0; accent-color: var(--text); }}
+/* One account. Its id moves to a second line where the first has no room for it. */
+.settings div {{ position: relative; display: flex; flex-wrap: wrap; gap: 2px; margin-top: 6px; padding-right: 28px; }}
+/* Forced colors draw the transparent border. */
+.settings div input, .settings button {{
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: var(--hover-bg);
+  color: inherit;
+  font: 11px ui-monospace, Menlo, Consolas, monospace;
+}}
+.settings div input {{ flex: auto; min-width: 0; text-overflow: ellipsis; }}
+.settings ::placeholder {{ color: var(--text-muted); }}
+.settings button {{ width: 26px; padding: 0 0 2px; color: var(--text-muted); font: 16px/1 var(--font); cursor: pointer; }}
+.settings button:hover {{ color: var(--text); }}
+.settings div button {{ position: absolute; right: 0; height: 100%; }}
+.settings .save {{ width: auto; padding: 0 12px; color: inherit; font: inherit; }}
+.settings .save:disabled {{ cursor: default; opacity: 0.4; }}
+.settings form :focus-visible {{ outline: 2px solid var(--focus); }}
+/* What is wrong with the settings. It stands beside the title or below it, so it also shows while the section is closed. */
+.settings .diagnostic:not(:empty) {{ display: inline-block; margin: 0 0 0 14px; line-height: 1.4; }}
 @media (max-width: 520px) {{
   footer {{ margin-inline: 0; }}
   footer table {{ font-size: 11px; }}
@@ -2226,41 +2805,29 @@ footer tbody {{ color: var(--text); }}
 }}
 .age {{
   font-size: 9px;
-  font-weight: 400;
   line-height: 1.2;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
-  white-space: normal;
   text-wrap: balance;
   opacity: 0.58;
 }}
 .status:is(:hover, :focus-within) .age {{ opacity: 1; }}
-.age.is-stale {{ color: var(--stale); opacity: 1; }}
+.age.is-stale, .row.is-error .age {{ color: var(--stale); opacity: 1; }}
 @media (max-width: 520px) {{
   .wrap {{ padding-block: 32px; }}
   .identity {{ margin-left: 16px; }}
   .name {{ margin-left: -16px; }}
   .row {{ margin-left: 16px; }}
-  .reset {{ font-size: 11px; }}
-  .wrap {{ --main-clock: 122px; }}
-}}
-@media (max-width: 630px) {{
-  .row-head {{ flex-direction: column; gap: 6px; align-items: flex-start; }}
-  .clocks {{ width: 100%; }}
-}}
-@media (max-width: 410px) {{
-  .row-head {{ grid-column: 1 / -1; grid-row: 1; }}
-  .identity {{ padding-right: var(--refresh-width); }}
-  .row .status {{ grid-row: 1; align-self: start; }}
-  .row .status .refresh-btn {{ height: 26px; }}
-  .clocks {{ padding-right: 4px; }}
 }}
 .refresh-btn {{
   width: var(--refresh-width);
-  height: 26px;
+  height: 44px;
   padding: 0;
+  font-family: inherit;
   display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
   align-items: center;
   justify-content: center;
   border: 1px solid transparent;
@@ -2273,12 +2840,6 @@ footer tbody {{ color: var(--text); }}
 .refresh-btn:hover:not(:disabled) {{
   color: var(--text);
   background: var(--hover-bg);
-}}
-.row .refresh-btn {{
-  flex-direction: column;
-  gap: 2px;
-  height: 44px;
-  font-family: inherit;
 }}
 .refresh-btn:active:not(:disabled) {{ transform: scale(0.93); }}
 .refresh-btn:focus-visible {{
@@ -2300,6 +2861,7 @@ footer tbody {{ color: var(--text); }}
   animation: shake 0.28s ease-in-out;
 }}
 @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+@keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.35; }} }}
 @keyframes shake {{
   0%, 100% {{ transform: translateX(0); }}
   25% {{ transform: translateX(-3px); }}
@@ -2308,18 +2870,22 @@ footer tbody {{ color: var(--text); }}
 @media (prefers-reduced-motion: reduce) {{
   .refresh-btn.is-loading svg {{ animation: pulse 1.2s ease-in-out infinite; }}
   .status.is-refresh-error .refresh-btn, .duet-input.is-duet-error {{ animation: none; }}
-  @keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.35; }} }}
 }}
 @media (forced-colors: active) {{
   .age {{ opacity: 1; }}
   .dot {{ forced-color-adjust: none; background: CanvasText; box-shadow: none; }}
+  .burst i {{ forced-color-adjust: none; background: conic-gradient(CanvasText var(--used), GrayText 0); }}
   .row.is-error .dot {{ background: Canvas; box-shadow: inset 0 0 0 2px CanvasText; }}
   .clip {{ border: 1px solid CanvasText; }}
-  .fill {{ forced-color-adjust: none; background: CanvasText; }}
-  .fable-limit::before {{ border-color: CanvasText; }}
+  .clip::before, .plot .lost {{ forced-color-adjust: none; }}
+  .row {{ --track: Canvas; --err-bg: Canvas; --fill: CanvasText; --on-fill: Canvas; --hatch: GrayText; }}
+  .row-meter {{ --text: CanvasText; --text-muted: CanvasText; --err: CanvasText; }}
+  .row.is-exhausted {{ --fill: GrayText; --on-fill: Canvas; }}
+  .fill, .pct, .reset {{ forced-color-adjust: none; }}
+  .fable-limit::before, .row:has(.fable-limit) .plot .limit {{ border-color: CanvasText; }}
   .benefits-badge {{ border: 1px solid currentColor; }}
   .benefits-badge.is-muted {{ opacity: 1; border-style: dotted; }}
-  span.benefits-badge.is-muted, .reset.is-muted {{ opacity: 1; color: GrayText; }}
+  span.benefits-badge.is-muted, .reset.is-muted {{ opacity: 1; color: GrayText; --ink: GrayText; }}
   .benefits-badge.is-soon {{ border-width: 2px; }}
   .benefits-badge.is-urgent {{ border-width: 2px; border-style: dashed; }}
   .row.is-exhausted .fill, .row.is-exhausted .dot {{ background: GrayText; opacity: 1; }}
@@ -2339,7 +2905,7 @@ footer tbody {{ color: var(--text); }}
 }}
 </style></head><body><main class="wrap" data-fetched-at="{fetched_ms}">
 <div class="sort">{sort_header()}</div><div class="rows">{"".join(rows_html)}</div>
-<footer>{totals}</footer></main>
+{foot}</main>
 <div role="tooltip" id="tip" hidden></div>
 <div class="alarms" role="alert"></div>
 <script>
@@ -2365,16 +2931,20 @@ footer tbody {{ color: var(--text); }}
     const box = el.getBoundingClientRect();
     const x = (box.left + box.right - tip.offsetWidth) / 2;
     const above = box.top - tip.offsetHeight - 8;
-    tip.style.left = Math.max(10, Math.min(x, innerWidth - 10 - tip.offsetWidth)) + "px";
-    tip.style.top = Math.max(6, Math.min(above >= 6 ? above : box.bottom + 8,
-                                        innerHeight - tip.offsetHeight - 6)) + "px";
+    // The window's width without its scrollbar.
+    const {{clientWidth}} = document.documentElement;
+    tip.style.left = Math.max(10, Math.min(x, clientWidth - 10 - tip.offsetWidth)) + "px";
+    // In the page's coordinates, so that it scrolls along with `el`.
+    tip.style.top = scrollY + Math.max(6, Math.min(above >= 6 ? above : box.bottom + 8,
+                                                  innerHeight - tip.offsetHeight - 6)) + "px";
   }}
 {CONTROL_JS}
+  const fmtReset = dateFormat({{weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short"}});
+  document.querySelectorAll(".burst[data-date]").forEach(el => {{ el.dataset.tip += " · " + fmtReset(Number(el.dataset.date)); }});
   // Keep the original title as the description when scripts are disabled.
   document.querySelectorAll("[title], [data-tip]").forEach(el => {{
     const text = el.dataset.tip || el.title;
     el.removeAttribute("title");
-    if (!text) return;
     el.dataset.tip = text;
     if (!el.textContent.trim()) el.setAttribute("aria-label", text);
     el.onfocus = () => describe(el);
@@ -2396,7 +2966,7 @@ footer tbody {{ color: var(--text); }}
   }});
   document.addEventListener("click", event => {{
     const el = event.target.closest("[data-tip]");
-    if (!el || el.matches("a, button, .clocks [aria-pressed]") || el === pinned) {{
+    if (!el || el.matches("a, button") || el === pinned) {{
       if (el?.tagName === "A") el.blur();
       return dismiss();
     }}
@@ -2404,13 +2974,12 @@ footer tbody {{ color: var(--text); }}
     describe(el);
   }});
   document.addEventListener("keydown", event => {{ if (event.key === "Escape") dismiss(); }});
-  window.addEventListener("scroll", dismiss);
   window.addEventListener("resize", dismiss);
   const THIN = "\\u2009";
-  const RESET_SUFFIX = {json.dumps(L["reset_suffix"]).replace("</", "<\\/")};
-  const IDLE_SUFFIX = {json.dumps(L["idle_suffix"]).replace("</", "<\\/")};
-  const RESET_TIP = {json.dumps(L["reset_tip"]).replace("</", "<\\/")};
-  const IDLE_TIP = {json.dumps(L["idle_tip"]).replace("</", "<\\/")};
+  const RESET_SUFFIX = {js(L["reset_suffix"])};
+  const IDLE_SUFFIX = {js(L["idle_suffix"])};
+  const RESET_TIP = {js(L["reset_tip"])};
+  const IDLE_TIP = {js(L["idle_tip"])};
   const STALE_S = {STALE_S};
   const POLL_MS = {POLL_S * 1000};
   let nextPoll = Number(document.querySelector("main[data-fetched-at]").dataset.fetchedAt) + POLL_MS;
@@ -2431,70 +3000,47 @@ footer tbody {{ color: var(--text); }}
     const now = Date.now();
     checkAlarms(now);
     document.querySelectorAll("[data-resets-at]").forEach(el => {{
-      const left = (Number(el.dataset.resetsAt) - now) / 1000;
-      el.textContent = fmtHms(left);
-      const box = el.closest(".reset");
-      if (box) {{
-        const idle = left < 0;
-        const suffix = idle ? IDLE_SUFFIX : RESET_SUFFIX;
-        const tail = el.nextSibling || box.appendChild(document.createTextNode(""));
-        tail.nodeValue = suffix ? " " + suffix : "";
-        const blurb = idle ? IDLE_TIP : RESET_TIP;
-        box.dataset.tip = blurb ? box.dataset.resetDate + "\\n" + blurb : box.dataset.resetDate;
-        if (described === box) tip.textContent = box.dataset.tip;
-      }}
+      el.textContent = fmtHms((Number(el.dataset.resetsAt) - now) / 1000);
+    }});
+    document.querySelectorAll(".reset time").forEach(time => {{
+      const box = time.parentElement, reset = Number(time.dataset.resetsAt);
+      const [suffix, blurb] = reset < now ? [IDLE_SUFFIX, IDLE_TIP] : [RESET_SUFFIX, RESET_TIP];
+      // <time> stays where it is: the browser drops a click if what was pressed leaves the page before the release.
+      time.nextSibling.nodeValue = (" " + suffix).trimEnd();
+      box.dataset.tip = (fmtReset(reset) + "\\n" + blurb).trimEnd();
     }});
     document.querySelectorAll(".reset-credit[data-expiries]").forEach(badge => {{
       const all = JSON.parse(badge.dataset.expiries);
-      const live = all.filter(([ms]) => ms > now);
-      if (live.length !== all.length) {{
-        const n = Number(badge.dataset.count) - (all.length - live.length);
-        badge.dataset.count = n;
-        badge.dataset.expiries = JSON.stringify(live);
-        badge.textContent = "↺ " + n;
-        const label = {json.dumps(L["resets"]).replace("</", "<\\/")}.replace("{{count}}", n);
-        badge.dataset.tip = badge.ariaLabel = [label, ...live.map(([, d]) => d)].join("\\n");
-        if (described === badge) dismiss();
-      }}
-      const n = Number(badge.dataset.count);
-      const left = live.length ? live[0][0] - now : Infinity;
+      const live = all.filter(ms => ms > now);
+      const n = Number(badge.dataset.count) - (all.length - live.length);
+      badge.dataset.count = n;
+      badge.dataset.expiries = JSON.stringify(live);
+      badge.textContent = "↺ " + n;
+      const label = {js(L["resets"])}.replace("{{count}}", n);
+      badge.dataset.tip = badge.ariaLabel = [label, ...live.map(fmtReset)].join("\\n");
+      const left = Math.min(...live) - now;  // Infinity when none is left
       badge.classList.toggle("is-muted", n === 0);
       badge.classList.toggle("is-urgent", n > 0 && left <= 86400e3);
       badge.classList.toggle("is-soon", n > 0 && left > 86400e3 && left <= 7 * 86400e3);
     }});
-    document.querySelectorAll(".waiting .burst time").forEach(el => {{
-      el.closest(".row").classList.toggle("waiting", now < Number(el.dataset.resetsAt));
+    document.querySelectorAll(".row").forEach(row => {{
+      row.classList.toggle("waiting", now < Number(row.dataset.waitEnd));
     }});
     document.querySelectorAll(".ghost").forEach(el => {{
       const left = (Number(el.dataset.resetMs) - now) / Number(el.dataset.durationMs);
       const elapsed = Math.max(0, Math.min(100, 100 * (1 - left)));
       el.style.left = elapsed + "%";
-      el.dataset.tip = el.ariaLabel = {json.dumps(L["live_tick"])} + " · " + elapsed.toFixed(1) + "%";
-      if (described === el) tip.textContent = el.dataset.tip;
+      el.dataset.tip = el.ariaLabel = {js(L["live_tick"])} + " · " + elapsed.toFixed(1) + "%";
     }});
-    document.querySelectorAll(".fill").forEach(fill => {{
-      const meter = fill.closest(".row-meter");
-      const pct = meter.querySelector(".pct");
-      const width = pct.offsetWidth;
-      const ticks = Array.from(meter.querySelectorAll(".now, .ghost"), t => t.offsetLeft).sort((a, b) => a - b);
-      // Try both sides of the fill edge, moving past any tick that cuts through the label.
-      let left = fill.offsetWidth, right = left;
-      for (const x of ticks) {{
-        if (x > left && x < left + width) left = x;
-      }}
-      for (const x of ticks.reverse()) {{
-        if (x < right && x > right - width) right = x;
-      }}
-      const inside = right >= width;
-      pct.classList.toggle("inside", inside);
-      meter.style.setProperty("--pct-right", (meter.clientWidth - (inside ? right : left + width)) + "px");
-    }});
+    if (described) tip.textContent = described.dataset.tip;
+    // The stylesheet draws each label on the bar from this, once for the track and once for the fill.
+    document.querySelectorAll(".pct, .reset").forEach(el => {{ el.dataset.text = el.textContent; }});
     // Each reading's age shows the stale color once its own fetch is STALE_S old.
     document.querySelectorAll("[data-as-of]").forEach(el => {{
       el.textContent = fmtHms(Math.max(0, (now - Number(el.dataset.asOf)) / 1000));
       el.classList.toggle("is-stale", now - Number(el.dataset.fetchedAt) >= STALE_S * 1000);
     }});
-    if (now >= nextPoll && idle()) {{
+    if (now >= nextPoll && mayPoll()) {{
       // Scheduling the next poll now makes a failed poll wait a full interval too.
       nextPoll = now + POLL_MS;
       post("/poll");
@@ -2502,65 +3048,147 @@ footer tbody {{ color: var(--text); }}
   }}
   const shared = {json.dumps(bool(public_url))};
   const online = !shared && location.protocol !== "file:";
-  if (shared) setTimeout(() => location.reload(), POLL_MS);
+  if (shared) setTimeout(() => {{ updated = true; reloadWhenReady(); }}, POLL_MS);
   const buttons = [...document.querySelectorAll("[data-refresh]")];
-  const duetBtn = document.querySelector(".duet-btn");
+  const switches = [...document.querySelectorAll("[data-switch]")];
+  const forms = [...document.querySelectorAll(".settings form")];  // None on the public page.
   let pending = 0, updated = false;
-  // Check for saved code separately from the five-minute usage poll.
-  const ready = () => !pending && !document.querySelector(".duet-input");
-  const idle = () => online && !document.hidden && ready();
+  // Check for saved code and settings separately from the five-minute usage poll.
+  const ready = () => !pending && !document.querySelector(".duet-input, .dragging");
+  const mayPoll = () => online && !document.hidden && ready();
   setInterval(async () => {{
-    if (!idle()) return;
+    if (!mayPoll()) return;
     const response = await fetch("/revision");
-    if (response.ok && await response.text() !== "{REVISION}" && idle()) location.reload();
+    const current = await response.text();
+    updated ||= response.ok && current !== "{edition()}";
+    reloadWhenReady();
   }}, 2000);
-  // A navigation would cancel outstanding requests and discard any unfinished Duet edit.
+  const route = btn => btn.dataset.refresh ?? btn.dataset.switch;
+  // Why the last request to each route failed, or null. Kept across reloads as long as the route has a button.
+  const failed = Object.fromEntries([...buttons, ...switches].map(btn => [route(btn), history.state?.failed?.[route(btn)]]));
+  function showFailed() {{
+    history.replaceState({{...history.state, failed}}, "");
+    for (const btn of buttons) {{
+      btn.parentElement.classList.toggle("is-refresh-error", failed[btn.dataset.refresh] != null);
+    }}
+    for (const btn of switches) {{
+      const reason = failed[btn.dataset.switch];
+      btn.classList.toggle("is-switch-error", reason != null);
+      btn.dataset.tip = btn.ariaLabel = reason ?? {js(L["switch_to"])};
+    }}
+  }}
+  // A navigation would cancel outstanding requests and discard an unfinished drag or an edit of Duet or of the settings.
   function reloadWhenReady() {{
-    if (!updated || !ready()) return;
-    const failed = buttons.filter(b => b.parentElement.classList.contains("is-refresh-error"));
-    history.replaceState({{...history.state, failed: failed.map(b => b.dataset.refresh)}}, "");
-    location.reload();
+    if (updated && ready() && !forms.some(edited)) location.reload();
   }}
   async function post(path, body) {{
-    ++pending;
-    const peers = buttons.filter(btn => btn.dataset.refresh === path);
-    for (const btn of peers) {{
-      btn.disabled = true;
-      btn.classList.add("is-loading");
-      btn.parentElement.classList.remove("is-refresh-error");
-    }}
-    const ok = await fetch(path, {{method: "POST", headers: {{"X-Refresh": "1"}}, body}})
-      .then(response => response.ok, () => false);
-    for (const btn of peers) {{
-      btn.disabled = false;
-      btn.classList.remove("is-loading");
-    }}
-    for (const btn of path === "/poll" ? buttons : peers) {{
-      btn.parentElement.classList.toggle("is-refresh-error", !ok);
-    }}
-    --pending;
-    updated ||= ok;
+    const peers = [...buttons, ...switches].filter(btn => route(btn) === path);
+    const busy = on => peers.forEach(btn => {{
+      btn.disabled = on;
+      btn.classList.toggle("is-loading", on);
+    }});
+    // A poll has no button and holds back no reload: the server finishes it without the page.
+    pending += peers.length;
+    busy(true);
+    failed[path] = null;
+    showFailed();
+    const response = await fetch(path, {{method: "POST", headers: {{"X-Refresh": "1"}}, body}})
+      .catch(error => ({{ok: false, text: () => String(error)}}));
+    const reason = response.ok ? null : await response.text();
+    busy(response.ok);  // Until a reload shows what has changed.
+    for (const p of path === "/poll" ? buttons.map(route) : [path]) failed[p] = reason;
+    showFailed();
+    pending -= peers.length;
+    updated ||= response.ok;
     reloadWhenReady();
-    return ok;
+    return response;
   }}
   for (const btn of buttons) {{
     btn.disabled = !online;
-    btn.parentElement.classList.toggle("is-refresh-error", !!history.state?.failed?.includes(btn.dataset.refresh));
     btn.onclick = () => post(btn.dataset.refresh);
+  }}
+  // A switch that failed shows why.
+  for (const btn of switches) {{
+    btn.disabled = !online;
+    btn.onclick = () => post(btn.dataset.switch).then(({{ok}}) => ok || describe(btn));
+  }}
+  showFailed();
+  function addAccount(list) {{
+    const blank = list.querySelector("template");
+    blank.before(blank.content.cloneNode(true));
+    return blank.previousElementSibling;
+  }}
+  function fill(form, settings) {{
+    form.elements.prefer_fable.checked = settings.prefer_fable;
+    for (const box of form.querySelectorAll("[name=other]")) box.checked = settings.other.includes(box.value);
+    for (const provider of ["claude", "codex"]) {{
+      for (const account of settings[provider]) {{
+        const row = addAccount(form.elements[provider]);
+        for (const entry of row.querySelectorAll("input")) entry.value = account[entry.name] ?? "";
+      }}
+    }}
+  }}
+  // The settings in a form, as JSON. An entry left empty is left out.
+  function said(form) {{
+    const accounts = name => Array.from(form.elements[name].querySelectorAll("div"), account => Object.fromEntries(
+      Array.from(account.querySelectorAll("input"), entry => [entry.name, entry.value]).filter(([, value]) => value)));
+    return JSON.stringify({{
+      prefer_fable: form.elements.prefer_fable.checked,
+      other: Array.from(form.querySelectorAll("[name=other]:checked"), box => box.value),
+      claude: accounts("claude"),
+      codex: accounts("codex")
+    }});
+  }}
+  const saved = new Map();
+  // Whoever closes the section gives up what isn't saved yet. The next reload discards it.
+  function edited(form) {{ return form.parentElement.open && said(form) !== saved.get(form); }}
+  for (const form of forms) {{
+    // A server that has just started has no settings. Then those of this browser count, even if the server refuses them.
+    const settings = form.dataset.settings || localStorage.settings;
+    if (settings) fill(form, JSON.parse(settings));
+    saved.set(form, said(form));
+    async function send(text) {{
+      const shown = said(form);
+      pending++;  // A reload waits until the browser has them too.
+      const {{ok}} = await post("/settings", text);
+      pending--;
+      form.parentElement.querySelector(".diagnostic").textContent = failed["/settings"] ?? "";
+      if (!ok) return;
+      localStorage.settings = text;
+      saved.set(form, shown);
+      reloadWhenReady();
+    }}
+    form.querySelector(".save").disabled = !online;
+    form.onsubmit = event => {{
+      event.preventDefault();
+      send(said(form));
+    }};
+    for (const add of form.querySelectorAll(".add")) {{
+      add.onclick = () => addAccount(add.parentElement).querySelector("input").focus();
+    }}
+    form.addEventListener("click", ({{target}}) => {{
+      if (target.matches("div button")) target.parentElement.remove();
+    }});
+    if (settings && !form.dataset.settings) send(settings);
+  }}
+  for (const btn of document.querySelectorAll(".sign-in")) {{
+    btn.onclick = async () => {{
+      await navigator.clipboard.writeText(btn.textContent);
+      btn.classList.add("is-copied");
+    }};
   }}
   tick();
   window.addEventListener("resize", tick);
   setInterval(tick, 1000);
-  document.addEventListener("visibilitychange", () => {{ if (!document.hidden) tick(); }});
-  if (duetBtn) {{
+  document.addEventListener("visibilitychange", tick);
+  for (const duetBtn of document.querySelectorAll(".duet-btn")) {{
     duetBtn.disabled = !online;
     duetBtn.addEventListener("click", () => {{
-      if (duetBtn.disabled || duetBtn.parentElement.querySelector(".duet-input")) return;
       const input = document.createElement("input");
       input.type = "text";
       input.className = "duet-input";
       input.placeholder = "0/500";
-      input.value = duetBtn.dataset.duet || "";
+      input.value = duetBtn.dataset.duet;
       duetBtn.style.visibility = "hidden";
       duetBtn.parentElement.appendChild(input);
       input.focus();
@@ -2574,13 +3202,15 @@ footer tbody {{ color: var(--text); }}
       }}
       input.addEventListener("blur", close);
       input.addEventListener("keydown", async ev => {{
-        if (ev.key === "Escape") {{ ev.preventDefault(); close(); duetBtn.focus(); return; }}
+        // The entry closes when it loses the focus.
+        if (ev.key === "Escape") {{ ev.preventDefault(); input.blur(); duetBtn.focus(); return; }}
+        // Chrome leaves the keyboard on a disabled entry until it next redraws, so a quick second Enter still arrives.
         if (ev.key !== "Enter" || busy) return;
         ev.preventDefault();
         busy = true;
         input.disabled = true;
         input.classList.remove("is-duet-error");
-        const ok = await post("/duet", input.value);
+        const {{ok}} = await post("/duet", input.value);
         busy = false;
         if (ok) return close();
         input.disabled = false;
@@ -2594,32 +3224,85 @@ footer tbody {{ color: var(--text); }}
 </script></body></html>"""
 
 
-def write_dashboard(cards=None, fetched=None):
-    cards = all_cards() if cards is None else cards
+def write_dashboard(cards, fetched=None):
     at = max([now(), *(c.as_of for c in cards)])
     displayed = list(map(dashboard_card, cards))
-    history = record_history(data_dir(), displayed)
+    history = record_history(data_dir(), [view(c) for view in VIEWS.values() for c in cards])
+    record_waste(data_dir(), map(whole_pool, cards))
     previous = previous_week(data_dir(), displayed)
     deadlines = prior_deadlines(data_dir(), at)
-    active = active_services()
+    try:
+        active = active_services()
+    except Exception:
+        # The numbers come from other logins. All that is missing is which accounts are in use.
+        traceback.print_exc()
+        active = set()
     atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history,
-                                        deadlines=deadlines, active=active, previous=previous))
+                                        deadlines=deadlines, active=active, previous=previous,
+                                        waste=wasted(data_dir())))
     return cards, at
+
+
+def packet(cards):
+    """Export visible usage only. Never serialize the underlying Card or Window."""
+    def quota(w):
+        return [w.used_pct, w.resets_at.timestamp() if w.resets_at else None, w.duration_s]
+
+    rows = []
+    for card in map(dashboard_card, cards):
+        for w in visible_windows(card):
+            label, color = bar_meta(card, w.name)
+            # Claude names a personal account's organization after its owner's email address.
+            assert "@" not in label, label
+            short = burst_for(card, w)
+            rows.append(dict(label=label, color=color, observed=card.as_of.timestamp(),
+                             quota=quota(w), lost=w.lost_pct, fable_limit=w.fable_limit, allowed=card.allowed,
+                             places=PCT_PLACES.get(card.service, 0),
+                             burst=quota(short) if short and short is not w else None,
+                             # The page doesn't show these two. The order of its rows depends on them. A lone short limit
+                             # has a row of its own, because its group has no longer limit.
+                             lone=w.burst, expiries=[t.timestamp() for t in card.benefits.expiries]))
+    return json.dumps(rows, allow_nan=False, separators=(",", ":")).encode()
 
 
 # The fetch time of a service the server has never read: older than any reading.
 NEVER = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
 
 
+def merged(last, card, patient=False):
+    """What to show of a service once `card` has been read after `last`. `patient`: nobody asked for this very read, so it's
+    soon enough if the next poll mends a failure."""
+    if card.error:
+        # The last reading and its time stay. The error shows once no patience is left.
+        patience = max(0, last.patience - 1) if patient and card.sign_in is None else 0
+        return dataclasses.replace(last, error=card.error, sign_in=card.sign_in, patience=patience)
+    resets = {w.name: w.resets_at for w in last.windows}
+
+    def steady(w):
+        """An alarm belongs to one reset time, so the first one read stays."""
+        first = resets.get(w.name)
+        same = None not in (first, w.resets_at) and abs(diff_s(first, w.resets_at)) < SAME_RESET_S
+        return dataclasses.replace(w, resets_at=first) if same else w
+    return dataclasses.replace(card, windows=list(map(steady, card.windows)), patience=PATIENCE)
+
+
 def redraw(cards, fetched):
-    """Rewrite the page from the server's readings and their fetch times, both keyed by service."""
+    """Rewrite the page from the server's readings and their fetch times, both keyed by service. Returns the readings as
+    drawn, for the next time."""
+    cards = {service: renewed(card) for service, card in cards.items()}
     write_dashboard(list(cards.values()), fetched=fetched)
+    return cards
 
 
 LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$")
 
 
 def request_handler(snapshot):
+    # A save of this file starts it without settings. `snapshot` outlives that, and has them.
+    if vars(snapshot).setdefault("settings", SETTINGS) and not SETTINGS:
+        apply_settings(snapshot.settings)
+    # Set once a browser has told the server its settings.
+    settled = vars(snapshot).setdefault("settled", threading.Event())
     read = readers()
     every = list(read)
     folder = os.path.dirname(SOURCE)
@@ -2628,7 +3311,29 @@ def request_handler(snapshot):
         "/favicon.svg": (os.path.join(folder, "favicon.svg"), "image/svg+xml"),
         "/preview.png": (os.path.join(folder, "preview.png"), "image/png"),
     }
-    plans = {refresh_path(s): [s] for s in every} | {"/poll": every, "/duet": every}
+    moving = vars(snapshot).setdefault("switching", threading.Lock())
+
+    def settle(text):
+        """Go by the settings that a browser sent. As after a save of this file, that takes a fresh copy of the code. So each
+        copy has the same settings for as long as it runs, and nothing changes if anything is wrong with the new ones."""
+        with snapshot.lock:
+            saved = runpy.run_path(SOURCE)
+            saved["apply_settings"](text)
+            fresh = saved["request_handler"](snapshot)
+            # A new account has a row at once, though nothing to show in it yet.
+            cards = {s: Card(s, [], now()) for s in saved["readers"]()} | snapshot.cards
+            # What failed counts as never read, so it's due at once. This change may have corrected its entry.
+            fresh.publish(cards, {s: NEVER if card.error else snapshot.fetched.get(s, NEVER) for s, card in cards.items()})
+            snapshot.settings, snapshot.handler = text, fresh
+        settled.set()
+
+    # Each POST route: what it changes, and the services it then rereads. A switch rereads none. It moves logins,
+    # and the redraw moves the highlight. Other settings reread none either. A new account is due with the next poll.
+    plans = {refresh_path(s): (lambda: None, [s]) for s in every}
+    plans |= {"/poll": (lambda: None, every), "/duet": (set_duet, every), "/settings": (settle, [])}
+    plans |= {switch_path(s): (functools.partial(switch_login, s, moving), []) for s in (*CLAUDE_LOGINS, *CODEX_LOGINS)}
+    # Each POST route that takes a body: the most bytes it takes, and what makes the change's arguments of them.
+    bodies = {"/duet": (64, parse_duet_input), "/settings": (65536, lambda text: [text])}
     # Coalesce concurrent polls, but let row requests run during a poll.
     sweep = vars(snapshot).setdefault("sweep", threading.Lock())
     published = vars(snapshot).setdefault("published", {})
@@ -2638,7 +3343,8 @@ def request_handler(snapshot):
         locks.setdefault(service, threading.Lock())
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        revision = str(REVISION).encode()
+        revision = edition().encode()
+        packet = staticmethod(packet)
 
         def log_message(self, *args):
             pass
@@ -2649,6 +3355,14 @@ def request_handler(snapshot):
                 self.send_error(403)
                 return False
             return True
+
+        def _send(self, code, content_type, body):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             if not self._allow_host():
@@ -2668,14 +3382,10 @@ def request_handler(snapshot):
                 self.send_error(404)
                 return
             except OSError:
+                traceback.print_exc()
                 self.send_error(500)
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send(200, content_type, body)
 
         def do_POST(self):
             if not self._allow_host():
@@ -2686,35 +3396,36 @@ def request_handler(snapshot):
             if self.headers.get("X-Refresh") != "1":
                 self.send_error(403)
                 return
-            duet_pair = None
-            if self.path == "/duet":
+            args = ()
+            if self.path in bodies:
+                most, parse = bodies[self.path]
                 try:
                     cls = self.headers.get_all("Content-Length") or []
                     assert len(cls) == 1 and re.fullmatch(r"[0-9]+", cls[0].strip())
                     n = int(cls[0].strip())
-                    assert 0 < n <= 64
+                    assert 0 < n <= most
                     raw = self.rfile.read(n)
                     assert len(raw) == n
-                    duet_pair = parse_duet_input(raw.decode("utf-8"))
+                    args = parse(raw.decode("utf-8"))
                 except (AssertionError, ValueError, OverflowError):
                     self.send_error(400)
                     return
             try:
-                with sweep if plans[self.path] is every else contextlib.nullcontext():
+                with sweep if plans[self.path][1] is every else contextlib.nullcontext():
                     # A save can replace the handler while this connection waits for its request.
-                    snapshot.handler.update(self.path, duet_pair)
-            except Exception:
-                self.send_error(500)
+                    snapshot.handler.update(self.path, args)
+            except Exception as e:
+                traceback.print_exc()
+                self._send(500, "text/plain; charset=utf-8", f"{type(e).__name__}: {e}".encode())
                 return
             self.send_response(204)
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
 
         @staticmethod
-        def update(path, duet_pair):
-            if duet_pair is not None:
-                set_duet(*duet_pair)
-            services = plans[path]
+        def update(path, args):
+            change, services = plans[path]
+            change(*args)
             # Tabs that become visible together share the first tab's new snapshot.
             oldest = min((snapshot.fetched.get(s, NEVER) for s in services), default=NEVER)
             if path == "/poll" and diff_s(now(), oldest) < POLL_S:
@@ -2727,17 +3438,20 @@ def request_handler(snapshot):
                     order[s] = time.monotonic_ns()
                     assert cards[s].service == s, f"the {s} reader returned {cards[s].service}"
             with snapshot.lock:
-                # Another request may have already published a newer read while this poll was running.
+                # Another request may have already published a newer read while this poll was running. And what was read by old
+                # settings doesn't count. The new ones may correct them.
                 for s in services:
-                    if published.get(s, -1) > order[s]:
+                    if published.get(s, -1) > order[s] or snapshot.settings != SETTINGS:
                         del cards[s], fetched[s], order[s]
+                cards = {s: merged(snapshot.cards.get(s, card), card, patient=services is every) for s, card in cards.items()}
                 snapshot.handler.publish(snapshot.cards | cards, snapshot.fetched | fetched)
                 published.update(order)
 
         @staticmethod
         def publish(cards, fetched):
-            redraw(cards, fetched)
+            # An account can leave the settings while the server runs. Its old reading would look overdue forever.
+            cards, fetched = ({s: v for s, v in kept.items() if s in read} for kept in (cards, fetched))
             # Only a page that was written replaces the readings in memory.
-            snapshot.cards, snapshot.fetched = cards, fetched
+            snapshot.cards, snapshot.fetched = redraw(cards, fetched), fetched
 
     return Handler
