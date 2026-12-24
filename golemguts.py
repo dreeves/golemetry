@@ -7,7 +7,7 @@ Terminology:
   window  = one usage limit with optional reset time and duration (e.g. Claude seven_day).
   burst   = short-term nested throttle cap (e.g. 5h inside 7d); excluded from waste-priority ranking.
   pool    = a Claude login's weekly quota, which all its models share.
-  budget  = half of that pool: Fable's, or the other models'. (The budget in `Benefits` is the cap on extra usage.)
+  budget  = half of that pool: Fable's, or the other models'.
   as-of   = when the service's numbers were true: fetch/snapshot time for live sources, entry time for Duet.
   pace    = rate needed to use the remaining quota by reset, as a multiple of the normal rate over the full window.
   on pace = with as much of the quota used, in percent, as of the period is over (`ideal_pct`): where the ticks on a bar and
@@ -143,6 +143,8 @@ L = { # stringles
     "claude_wrong_org": "ERROR claude_wrong_org: {where} / {found} / {expected}. Log in again:",
     # "The Claude Code login at {where} ran out on {date}. Sign in again:"
     "claude_ran_out": "ERROR claude_ran_out: {where} / {date}. Log in again:",
+    # "Sign in again, in the browser" (a button beside the command for it, on a row whose login has run out)
+    "sign_in": "Log in again:",
     # "The access token of the Claude Code login at {where} has expired and Claude Code did not refresh it. It
     # said: {said}. If the login itself no longer works, sign in again: {sign_in}"
     "claude_stale_login": "ERROR claude_stale_login: {where} / {said}. Log in again: {sign_in}",
@@ -228,7 +230,7 @@ class Window:
     duration_s: float | None = None
     burst: bool = False
     edit_value: str = ""
-    lost_pct: float = 0.0  # Fable budget taken by other models, separate from actual Fable usage
+    lost_pct: float = 0.0  # Fable budget taken by other models ("unusable" in README.md), separate from actual Fable usage
     fable_limit: bool = False  # Whether the other half of its pool is Fable's, which usage past 100% eats into
     budget_hint: str = ""
     group: str = ""  # Antigravity gives each model group an independent short limit.
@@ -252,7 +254,7 @@ class Benefits:
     resets: int | None = None  # Unknown if the provider omitted the summary.
     expiries: tuple[dt.datetime, ...] = ()  # Earliest first. Codex can return fewer dates than resets.
     extra: str = ""  # Amount spent, with its unit.
-    budget: str = ""  # Cap and fraction spent when known.
+    cap: str = ""  # Cap and fraction spent when known.
 
 
 @dataclasses.dataclass
@@ -305,10 +307,6 @@ def home(*parts):
 
 def data_dir():
     return os.path.dirname(os.path.abspath(__file__))
-
-
-def html_path():
-    return os.path.join(data_dir(), "dashboard.html")
 
 
 def duet_path():
@@ -726,7 +724,7 @@ def parse_claude(d):
         for r in bd["rows"]:
             assert isinstance(r["display_name"], str), f"display_name not a str: {r['display_name']!r}"
             num(r["percent_of_limit"])
-        bd_start = opt_iso(bd.get("window_started_at"))
+        bd_start = opt_iso(bd["window_started_at"])
 
     def precise(d, key):
         """Each percentage comes twice: whole, rounded up (38 for 37.4), and to tenths in `<key>_precise`."""
@@ -739,7 +737,8 @@ def parse_claude(d):
     for k, v in d.items():
         if isinstance(v, dict) and "utilization" in v and "resets_at" in v:
             resets = opt_iso(v["resets_at"])
-            if k == "seven_day" and resets is not None and bd_start is not None:
+            if k == "seven_day" and resets is not None and bd is not None:
+                assert bd_start is not None, f"window_started_at: {bd_start}, resets_at: {resets}"
                 dur = diff_s(resets, bd_start)
                 assert dur > 0, f"seven_day duration must be positive: {dur!r}"
             else:
@@ -792,13 +791,13 @@ def claude_benefits(eu):
         return f"${amount(n)}" if currency == "USD" else f"{currency or L['units']} {amount(n)}"
 
     spent = "" if eu["used_credits"] == 0 and not pct and (currency == "USD" or eu.get("monthly_limit") is None) else money(eu["used_credits"])
-    budget = ""
+    cap = ""
     if eu.get("monthly_limit") is not None:
-        cap = f"${amount(eu['monthly_limit'])}" if currency == "USD" else amount(eu["monthly_limit"])
-        budget += f" / {cap}"
+        limit = f"${amount(eu['monthly_limit'])}" if currency == "USD" else amount(eu["monthly_limit"])
+        cap += f" / {limit}"
     if fraction:
-        budget += f" · {fraction}"
-    return Benefits(extra=spent, budget=budget)
+        cap += f" · {fraction}"
+    return Benefits(extra=spent, cap=cap)
 
 
 def claude_card(service):
@@ -1047,12 +1046,12 @@ def codex_benefits(r):
                                     and c["expiresAt"] is not None))
             assert len(expiries) <= count, f"availableCount: {count}, credits: {credits!r}"
     limits = r["rateLimits"]
-    cap = limits.get("individualLimit")
-    extra = budget = ""
-    if cap is not None:
-        unit = cap.get("unit", "credit")
+    individual = limits.get("individualLimit")
+    extra = cap = ""
+    if individual is not None:
+        unit = individual.get("unit", "credit")
         assert unit in ("usd", "credit"), f"unknown individualLimit unit: {unit!r}"
-        used, raw_limit = cap["used"], cap["limit"]
+        used, raw_limit = individual["used"], individual["limit"]
         assert isinstance(used, (str, int, float)) and not isinstance(used, bool), f"used: {used!r}"
         assert isinstance(raw_limit, (str, int, float)) and not isinstance(raw_limit, bool), f"limit: {raw_limit!r}"
         used_num = decimal.Decimal(str(used))
@@ -1060,11 +1059,11 @@ def codex_benefits(r):
         limit = "∞" if raw_limit == "unlimited" else raw_limit
         if unit == "usd":
             extra = "" if used_num == 0 else f"${used}"
-            budget = f' / {"∞" if limit == "∞" else f"${limit}"}'
+            cap = f' / {"∞" if limit == "∞" else f"${limit}"}'
         else:
             extra = "" if used_num == 0 and limit == "∞" else f'{L["credits"]} {used}'
-            budget = f" / {limit}"
-    return Benefits(count, expiries, extra, budget)
+            cap = f" / {limit}"
+    return Benefits(count, expiries, extra, cap)
 
 
 def codex_card(service):
@@ -1281,6 +1280,10 @@ def switch_login(service, moving):
         attempt()
 
 
+def sign_in_path(service):
+    return "/sign-in/" + urllib.parse.quote(service, safe="")
+
+
 def switch_html(card, active):
     """A row's switch: live on the rows of the accounts that its tool could change to, grayed out on the rest."""
     e = html.escape
@@ -1365,7 +1368,7 @@ def benefits_html(card, at):
                       reset_tip, href=url if card.service in CLAUDE_LOGINS else None, attrs=reset_attrs)
 
     extra_text = b.extra or "$0"
-    extra_tip = L["extra"].format(amount=extra_text + b.budget)
+    extra_tip = L["extra"].format(amount=extra_text + b.cap)
     extra_cls = "extra-usage" if b.extra else "extra-usage is-muted"
     extra_pill = pill(extra_cls, extra_text, extra_tip, href=url)
     return reset_pill + extra_pill
@@ -1389,18 +1392,17 @@ def waiting(card, b, at):
 
 
 def burst_html(card, w, at):
-    b = burst_for(card, w)
-    if w.burst or b is None or b.used_pct is None:
-        return ""
-    pct = format_pct(b.used_pct, card.service, card.places)
-    hours = b.duration_s / 3600
-    tip = f"{hours:g} h · {pct}"
+    """The ring that shows a row's short limit. It's fainter if there is none, or none with a percentage."""
+    b = burst_for(card, w) or Window("5h", None, None, 5 * 3600, burst=True)
+    unknown = b.used_pct is None
+    pct = "—" if unknown else format_pct(b.used_pct, card.service, card.places)
+    tip = f"{b.duration_s / 3600:g} h · {pct}"
     countdown = date = ""
     if b.resets_at is not None:
         date = f' data-date="{int(b.resets_at.timestamp() * 1000)}"'
         if not exhausted(b) or waiting(card, b, at):
             countdown = f'<time data-resets-at="{int(b.resets_at.timestamp() * 1000)}"></time>'
-    return (f'<span class="burst" data-tip="{html.escape(tip)}"{date} style="--used:{clamp(b.used_pct)}%">'
+    return (f'<span class="burst{" is-muted" * unknown}" data-tip="{html.escape(tip)}"{date} style="--used:{clamp(b.used_pct or 0)}%">'
             f'<i aria-hidden="true"></i>{countdown}</span>')
 
 
@@ -1522,19 +1524,19 @@ def previous_week(directory, cards):
 
 
 def prior_deadlines(directory, at):
-    """The reset of each window series' last clock, if it has passed. A clock that shows 0% and is gone before its reset
-    was never started (Gemini's, from Dec 19 to 20, 2026). One gone early with some use means that the provider started the
-    period over. Its reset never comes."""
+    """When each window series' last clock ended, if it has: at its reset, or, if the provider started the period over before
+    that, at the first reading that shows it. A clock that shows 0% and is gone before its reset was never started
+    (Gemini's, from Dec 19 to 20, 2026)."""
     with contextlib.closing(sqlite3.connect(Path(directory, "history.sqlite"))) as db:
         rows = db.execute("""
             SELECT service, quota, split, (
-                SELECT deadline FROM readings AS r
-                WHERE (service, quota, split) = (series.service, series.quota, series.split)
-                AND (pct > 0 OR deadline <= (SELECT MIN(observed) FROM readings
-                    WHERE (service, quota, split) = (r.service, r.quota, r.split) AND observed > r.observed))
-                ORDER BY observed DESC LIMIT 1) AS reset
+                SELECT MIN(deadline, COALESCE(next, deadline)) FROM (
+                    SELECT *, (SELECT MIN(observed) FROM readings
+                               WHERE (service, quota, split) = (r.service, r.quota, r.split) AND observed > r.observed) AS next
+                    FROM readings AS r WHERE (service, quota, split) = (series.service, series.quota, series.split))
+                WHERE pct > 0 OR deadline <= COALESCE(next, :at) ORDER BY observed DESC LIMIT 1) AS ended
             FROM (SELECT DISTINCT service, quota, split FROM readings) AS series
-            WHERE reset <= ?""", (at.timestamp(),)).fetchall()
+            WHERE ended <= :at""", {"at": at.timestamp()}).fetchall()
     return {(s, q, bool(sp)): epoch(t) for s, q, sp, t in rows}
 
 
@@ -1561,7 +1563,7 @@ def _plot(samples, w, name, percent, previous=(), *, areas=(), level=100, dates=
     target = pace_dot = pace_key = ""
     # An estimated deadline can put the latest reading outside the stated period.
     start = window_start(w)
-    if start is not None and start.timestamp() <= last <= w.resets_at.timestamp():
+    if start is not None and start.timestamp() <= last < w.resets_at.timestamp():
         first, last = start.timestamp(), w.resets_at.timestamp()
         samples = [(t, p) for t, p in samples if t >= first]
         target = '<line class="target" x1="0" y1="100" x2="100" y2="{usable}"/>'
@@ -1946,7 +1948,8 @@ GRAPH_JS = """
       if (event.pointerType === "mouse" && !plot.matches(":focus-visible")) reset();
     };
     plot.onfocus = () => {
-      if (!plot.classList.contains("is-active")) {
+      // Not when the focus comes back along with the tab after a mouse click.
+      if (plot.matches(":focus-visible") && !plot.classList.contains("is-active")) {
         plot.classList.add("is-active");
         selectStop(selected);
       }
@@ -2085,7 +2088,8 @@ CONTROL_JS = """
   const title = document.title;
   const clocks = Array.from(document.querySelectorAll(".burst time, .reset time"), time => {
     const box = time.parentElement, row = box.closest(".row"), ms = Number(time.dataset.resetsAt);
-    const id = [rowKey(row), box.className, ms].join("/");
+    // Only the first class says which clock it is. The others can change with a reading.
+    const id = [rowKey(row), box.classList[0], ms].join("/");
     box.onclick = () => {
       if (Date.now() >= ms) return;
       if (alarms[id]) delete alarms[id];
@@ -2276,7 +2280,14 @@ def html_page(cards, at, fetched=None, history=None, deadlines={}, active=(), *,
         badges = "" if public_url else benefits_html(card, at) + switch_html(card, active)
         color_var = colors.get(card.service, color_var)
         diag = '<div class="diagnostic" role="status"></div>' if error else ""
+        tip = e(L["sign_in"])
+        # The page's script treats the first button like a row's switch.
         sign_in = "" if card.sign_in is None else (
+            f'<button type="button" class="benefits-badge switch" data-switch="{e(sign_in_path(card.service))}" '
+            f'data-tip="{tip}" aria-label="{tip}">'
+            '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" '
+            'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 4h6v16h-6"/><path d="M4 12h10"/>'
+            '<polyline points="10 8 14 12 10 16"/></svg></button>'
             f'<button type="button" class="sign-in" data-tip="{e(card.error)}"><code>{e(card.sign_in)}</code>'
             '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" '
             'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g><rect x="8" y="8" width="12" height="12" '
@@ -2495,7 +2506,8 @@ button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); o
   background: conic-gradient(currentColor var(--used), var(--track) 0);
   mask: radial-gradient(closest-side, transparent 58%, black 65%);
 }}
-:is(.burst, .reset)[data-tip] {{ cursor: pointer; }}
+.burst.is-muted i {{ mask: radial-gradient(closest-side, transparent 74%, black 84%); }}
+:is(.burst, .reset):has(time) {{ cursor: pointer; }}
 :is(.burst, .reset)[aria-disabled=true] {{ cursor: help; }}
 .burst[aria-pressed=true]::before, .alarms button::before {{ content: "🔔"; font-size: 11px; margin-right: 3px; }}
 :is(.burst, .reset)[data-tip]:hover {{ background: var(--hover-bg); }}
@@ -2726,7 +2738,7 @@ span.pct {{ pointer-events: none; }}
   align-items: center;
   gap: 8px;
   margin: -6px 0;
-  padding: 0 7px;
+  padding: 0 7px 0 36px;
   border: 1px solid var(--err-border);
   border-radius: 5px;
   background: var(--bg);
@@ -2741,6 +2753,8 @@ span.pct {{ pointer-events: none; }}
 .sign-in:hover {{ background: color-mix(in srgb, var(--text) 7%, var(--bg)); }}
 .sign-in:focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
 .row:has(.sign-in) > .row-head {{ filter: grayscale(1); opacity: 0.4; }}
+/* The button that runs the command, on its left end. */
+.row > button.switch {{ grid-area: 2 / 1; z-index: 6; place-self: center start; margin-left: 4px; }}
 /* The command covers all of the bar. Hidden, its ticks and countdown are no stops for Tab either. */
 .row:has(.sign-in) > .row-meter {{ visibility: hidden; }}
 .status {{
@@ -2945,12 +2959,14 @@ footer tbody {{ color: var(--text); }}
     el.removeAttribute("title");
     el.dataset.tip = text;
     if (!el.textContent.trim()) el.setAttribute("aria-label", text);
-    el.onfocus = () => describe(el);
+    // Not when the focus comes back along with the tab after a mouse click.
+    el.onfocus = () => {{ if (el.matches(":focus-visible")) describe(el); }};
     el.onblur = dismiss;
     el.onpointerenter = event => {{
       if (event.pointerType === "mouse" && !pinned) describe(el);
     }};
-    el.onpointerleave = () => {{ if (!pinned) dismiss(); }};
+    // The mouse can show a tooltip again at any time, so its click doesn't keep one open. A tap or a key does.
+    el.onpointerleave = event => {{ if (!pinned || pinned === el && event.pointerType === "mouse") dismiss(); }};
     if (!el.matches("a, button")) {{
       el.tabIndex = 0;
       el.setAttribute("role", "button");
@@ -3049,6 +3065,7 @@ footer tbody {{ color: var(--text); }}
   if (shared) setTimeout(() => {{ updated = true; reloadWhenReady(); }}, POLL_MS);
   const buttons = [...document.querySelectorAll("[data-refresh]")];
   const switches = [...document.querySelectorAll("[data-switch]")];
+  const plainTips = new Map(switches.map(btn => [btn, btn.dataset.tip]));
   const forms = [...document.querySelectorAll(".settings form")];  // None on the public page.
   let pending = 0, updated = false;
   // Check for saved code and settings separately from the five-minute usage poll.
@@ -3072,7 +3089,7 @@ footer tbody {{ color: var(--text); }}
     for (const btn of switches) {{
       const reason = failed[btn.dataset.switch];
       btn.classList.toggle("is-switch-error", reason != null);
-      btn.dataset.tip = btn.ariaLabel = reason ?? {js(L["switch_to"])};
+      btn.dataset.tip = btn.ariaLabel = reason ?? plainTips.get(btn);
     }}
   }}
   // A navigation would cancel outstanding requests and discard an unfinished drag or an edit of Duet or of the settings.
@@ -3222,23 +3239,24 @@ footer tbody {{ color: var(--text); }}
 </script></body></html>"""
 
 
-def write_dashboard(cards, fetched=None):
+def draw_dashboard(cards, fetched=None):
     at = max([now(), *(c.as_of for c in cards)])
     displayed = list(map(dashboard_card, cards))
     history = record_history(data_dir(), [view(c) for view in VIEWS.values() for c in cards])
     record_waste(data_dir(), map(whole_pool, cards))
     previous = previous_week(data_dir(), displayed)
     deadlines = prior_deadlines(data_dir(), at)
+    # Both halves of a Claude week have the clock of the whole. A half that nobody uses can't tell whether it ever ran.
+    deadlines |= {(s, quota, split): deadlines.get((s, "seven_day", False)) for s in CLAUDE_LOGINS
+                  for quota, split in (("seven_day", True), ("Fable weekly", False))}
     try:
         active = active_services()
     except Exception:
         # The numbers come from other logins. All that is missing is which accounts are in use.
         traceback.print_exc()
         active = set()
-    atomic_write(html_path(), html_page(cards, at=at, fetched=fetched, history=history,
-                                        deadlines=deadlines, active=active, previous=previous,
-                                        waste=wasted(data_dir())))
-    return cards, at
+    return html_page(cards, at=at, fetched=fetched, history=history, deadlines=deadlines, active=active, previous=previous,
+                     waste=wasted(data_dir()))
 
 
 def packet(cards):
@@ -3285,11 +3303,10 @@ def merged(last, card, patient=False):
 
 
 def redraw(cards, fetched):
-    """Rewrite the page from the server's readings and their fetch times, both keyed by service. Returns the readings as
-    drawn, for the next time."""
+    """Draw the page from the server's readings and their fetch times, both keyed by service. Returns the readings as
+    drawn, for the next time, and the page."""
     cards = {service: renewed(card) for service, card in cards.items()}
-    write_dashboard(list(cards.values()), fetched=fetched)
-    return cards
+    return cards, draw_dashboard(list(cards.values()), fetched=fetched).encode()
 
 
 LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$")
@@ -3304,10 +3321,12 @@ def request_handler(snapshot):
     read = readers()
     every = list(read)
     folder = os.path.dirname(SOURCE)
-    files = {
-        "/": (html_path(), "text/html; charset=utf-8"),
-        "/favicon.svg": (os.path.join(folder, "favicon.svg"), "image/svg+xml"),
-        "/preview.png": (os.path.join(folder, "preview.png"), "image/png"),
+    # Each GET route: its content type, and what returns its bytes.
+    gets = {
+        "/": ("text/html; charset=utf-8", lambda: snapshot.page),
+        "/revision": ("text/plain", lambda: snapshot.handler.revision),
+        "/favicon.svg": ("image/svg+xml", Path(folder, "favicon.svg").read_bytes),
+        "/preview.png": ("image/png", Path(folder, "preview.png").read_bytes),
     }
     moving = vars(snapshot).setdefault("switching", threading.Lock())
 
@@ -3327,9 +3346,13 @@ def request_handler(snapshot):
 
     # Each POST route: what it changes, and the services it then rereads. A switch rereads none. It moves logins,
     # and the redraw moves the highlight. Other settings reread none either. A new account is due with the next poll.
+    # A sign-in renews one of the dashboard's own logins, without a lock, because it takes the human a minute.
     plans = {refresh_path(s): (lambda: None, [s]) for s in every}
-    plans |= {"/poll": (lambda: None, every), "/duet": (set_duet, every), "/settings": (settle, [])}
+    plans |= {"/poll": (lambda: None, every), "/settings": (settle, [])}
+    plans |= {"/duet": (set_duet, [s]) for s in every if s == "Claude Duet"}
     plans |= {switch_path(s): (functools.partial(switch_login, s, moving), []) for s in (*CLAUDE_LOGINS, *CODEX_LOGINS)}
+    plans |= {sign_in_path(s): (lambda made=made, login=login: made(login).run(), [s])
+              for made, logins in ((claude_sign_in, CLAUDE_LOGINS), (codex_sign_in, CODEX_LOGINS)) for s, login in logins.items()}
     # Each POST route that takes a body: the most bytes it takes, and what makes the change's arguments of them.
     bodies = {"/duet": (64, parse_duet_input), "/settings": (65536, lambda text: [text])}
     # Coalesce concurrent polls, but let row requests run during a poll.
@@ -3365,25 +3388,11 @@ def request_handler(snapshot):
         def do_GET(self):
             if not self._allow_host():
                 return
-            try:
-                if self.path == "/revision":
-                    body = snapshot.handler.revision
-                    content_type = "text/plain"
-                elif self.path in files:
-                    path, content_type = files[self.path]
-                    with open(path, "rb") as f:
-                        body = f.read()
-                else:
-                    self.send_error(404)
-                    return
-            except FileNotFoundError:
+            if self.path not in gets:
                 self.send_error(404)
                 return
-            except OSError:
-                traceback.print_exc()
-                self.send_error(500)
-                return
-            self._send(200, content_type, body)
+            content_type, read_body = gets[self.path]
+            self._send(200, content_type, read_body())
 
         def do_POST(self):
             if not self._allow_host():
@@ -3449,7 +3458,7 @@ def request_handler(snapshot):
         def publish(cards, fetched):
             # An account can leave the settings while the server runs. Its old reading would look overdue forever.
             cards, fetched = ({s: v for s, v in kept.items() if s in read} for kept in (cards, fetched))
-            # Only a page that was written replaces the readings in memory.
-            snapshot.cards, snapshot.fetched = redraw(cards, fetched), fetched
+            # Readings that can't be drawn don't replace those in memory.
+            (snapshot.cards, snapshot.page), snapshot.fetched = redraw(cards, fetched), fetched
 
     return Handler

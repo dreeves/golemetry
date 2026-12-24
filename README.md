@@ -1,7 +1,15 @@
 Agent-generated stuff in IGNOREME.md
 
-Run this with:
+Golemetry is a dashboard for all your AI usage to help you not waste your quotas.
+It shows Beeminder-style graphs so you can pace your usage.
+
+## How To Run Golemetry
+
+Run this:
+`
 python3 golemetry.py
+`
+which also opens the dashboard in a browser.
 
 ## Defining the urgency function
 
@@ -70,29 +78,19 @@ ie, i always want to max out my fable usage.
 
 ## Possible Next Tasks
 
-- [SPE] Good problem to have I guess: Opus 5.6 came out and it's supposedly smarter than Fable, so the whole Fable quota thing is moot for now. I guess we need a toggle in settings, for whether to track Fable usage separately? Basically, "Is Fable currently preferrable?".
-- [HOL] Currently getting 2x usage for the holidays. Does that change anything for Golemetry?
-- [COM] Maybe the main countdown should be shown inside the progress bar, at the rightmost end of it. The numerical percentage could then always be left-justified inside the progress bar. Or maybe the progress bar pushes it rightward until there's room for it to display wholy on top of the colored bar, at which point it snaps left and stays put? either that or display it in such a way that it's readable even when the progress bar has partially passed over it.
-- [SWI] Easier switching between accounts. Current buttons seem to be no-ops so far.
-- [WAS] At the bottom show some kind of long-term graph visualizing how much usage we've wasted in total.
-- [GEN] Don't hardcode things like "METU" -- use what the API says and have settings to set short versions of the names. We want this to all work for other people.
-- [ORA] I think the orange bracket is still wrong? Or just that the progress bar should extend past it.
-- [HAT] This seems wrong (quoting a previous agent): "the red pace line still aims at 100% even when the top of a Fable graph is hatched". Should aim at the orange bracket, yes?
-- [UGG] The hatching is hideous.
+- [WAS] For the total-wasted graph, percentage is the wrong unit. Simplest may be "weeks", as in weeks of quota. Ideally it might be tokens, or dollars. For dollars maybe we need to know how much we're paying for each plan. But maybe dollars doesn't work if we're paying for a personal plan and an org plan and they're giving us the same thing but one is much cheaper. We haven't actually wasted more or less depending on which of the plans we max out and while leave partially unused.
+- [ORA] Thinking out loud for now: what if you could drag the orange bracket along the progress bar. If you drag it as far left as it will go then the full progress bar tells you how much non-Fable usage you can use if you don't use Fable. If you drag it as far right as it will go then... wait, did I mix up left/right here? It's hella confusing in words and I don't know if it would be intuitive if implemented. If done right, we could perhaps drop the "is Fable preferrable" checkbox. Or maybe simpler: just always have the non-Fable progress bar include the full fable+non-fable quota, with the orange bracket at the appropriate place. Then it's just up to you: if you care about maximizing fable, don't let the non-fable progress bar go past the orange bracket. That's nice and simple so that's where we should start. The only reason for the dragging would be if we wanted to effectively zoom in to the region up to orange bracket. I think that's what the status quo does -- or technically the max of the orange bracket and the amount of non-fable usage so far.
+- [FIV] I think there's a better way to do the five-hour timers. What about a mini progress bar nestled in the upper right of each entry, where the current 5-hour countdowns are?
 
-- [NOM] Brainstorm better name ideas than "quotidian", maybe puns on "golem"; cf agifriday.substack.com/golems
 - [PUB] Make this accessible from golemetry.dreev.es even if it needs something running on my laptop to keep it up to date.
 - [WHO] What's a reasonable way to let other people use golemetry.dreev.es like if there's some public place each person's golemetry.py script can send their data and then alice can go to golemetry.dreev.es/alice or something to see it. We probably aren't worried about passwords or anything. Nothing too sensitive about one's token usage.
 
 
 ## Tentatively Done
 
-- [LOG] Throw away all the clutter about how long until the login will expire. If the login does expire just gray out the whole entry and put the command to log in again on top of it, perhaps with a click-to-copy.
-- [BEE] An expand/collapse triangle to the left of each progress bar. When expanded, show a simplified and stylized Beeminder-style graph of usage over time where the bright red line indicates perfectly paced linear usage that hits the limit exactly at the reset time.
-- [FIV] Add the five-hour usage quotas as needed. Maybe some subtle very down-popped way to be aware if I'm about to have to wait for some number of hours? Maybe like gray out the whole progress bar and show a countdown till the 5-hour limit is over?
-- [TOO] Proper tooltips that work on mobile instead of title text
-- [GRY] Why are all the refresh buttons graying out when one of them is pressed? Can this be fixed by making the code more elegant and having fewer if-statements? Relatedly, let's try just killing the refresh-all button altogether, with the corresponding simplifications to the code.
-- [EXP] Don't let logins expire or make it seamless to renew them.
-- [TOK] Show actual tokens the best we can. Replace the dumb relative multipliers we currently have in in the Settings section at the bottom.
-- [RES] Seeing how many free resets I have is important. Can the rank order depend on this? If I have a free reset about to expire for provider foo then I want to hurry and hit 100% on foo and then use that reset in time to still hit 100% again before foo's time-based reset happens.
-- [EXT] Need to see extra usage as well.
+- [HOL] Currently getting 2x usage for the holidays. Does that change anything for Golemetry?
+
+
+## Alternative Name Ideas
+
+* `quotidian`

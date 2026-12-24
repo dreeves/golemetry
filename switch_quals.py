@@ -3,6 +3,7 @@
 A parked login is one that neither tool is using: the dashboard keeps it in a folder of its own (the
 account's dashboard folder plus "-parked") until its account is switched back to."""
 import contextlib
+import dataclasses
 import datetime as dt
 import hashlib
 import html
@@ -262,8 +263,7 @@ class SwitchQuals(unittest.TestCase):
         chain = Keychain(h.dir)
         chain.refused.add("Claude Code-credentials")
         with chain.env(h), mock.patch.object(ud, "now", return_value=NOW), contextlib.redirect_stderr(io.StringIO()) as said:
-            ud.write_dashboard(cards())
-            page = Path(ud.html_path()).read_text(encoding="utf-8")
+            page = ud.draw_dashboard(cards())
         self.assertEqual(quals.OutputQuals.rows(page).keys(), quals.OutputQuals.rows(ud.html_page(cards(), NOW)).keys())
         self.assertFalse({label for label in marked(page) if "Fable" in label})
         self.assertIn("security find-generic-password: 36", said.getvalue())
@@ -393,7 +393,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         config = json.dumps({"numStartups": 7, "oauthAccount": {"organizationUuid": ud.CLAUDE_LOGINS["Claude METU"].org}})
         Path(h.dir, ".claude.json").write_text(config)
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             self.assertEqual(click(handler, "Claude plan"), (204, ""))
             after = highlighted(handler)
@@ -416,7 +416,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         metu = codex_login(h, ".codex", "Codex METU", "ACTIVE-METU")
         personal = codex_login(h, ".codex-personal-parked", "OpenAI Codex", "PARKED-PERSONAL")
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             self.assertEqual(click(handler, "OpenAI Codex"), (204, ""))
             found = [stored(h, f, "auth.json") for f in (".codex", ".codex-metu-parked", ".codex-personal-parked")]
@@ -442,7 +442,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         new, codex_new = claude_content("Claude plan", "NEW"), codex_content("OpenAI Codex", "NEW")
         logs = [sign_in_program(h, "claude", new), sign_in_program(h, "codex", codex_new)]
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(cards(), NOW)
             for service in ("Claude plan", "OpenAI Codex"):
                 self.assertEqual(click(handler, service), (204, ""))
             [[_, claude_args, *claude_seen]], [[_, codex_args, *codex_seen]] = (log() for log in logs)
@@ -686,7 +686,7 @@ except FileExistsError:
             self.assertEqual(rows[label][0], gray, label)
 
     def test_page_opened_as_a_file_has_no_live_switch(self):
-        """Replicata: open dashboard.html as a file, where there is no server to post to.
+        """Replicata: save the page and open it as a file, where there is no server to post to.
         Expectata: its switches can't be clicked. Resultata if red: a click pulses, fails and turns the switch red."""
         page = ud.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10)], at=NOW)
         self.assertEqual([len(re.findall(r'<button [^>]*data-switch=[^>]*' + state, quals.browser_dom(page, NOW))) for state in ("", "disabled")],
@@ -704,7 +704,7 @@ except FileExistsError:
         claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
         token = lambda: stored(h, ".claude")["claudeAiOauth"]["accessToken"]
         with h.env(), mock.patch.object(ud, "now", return_value=NOW):
-            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(cards(), NOW)
             bare = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\n\r\n")[0], token(), highlighted(handler)
             ok = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")[0], token(), highlighted(handler)
             other = send(handler, b"POST /switch/GitHub%20Copilot HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")[0]
@@ -778,7 +778,7 @@ with open(path, "w") as f:
             </script>"""), NOW)
 
         with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "html_page", clicking):
-            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             with quals.serving(handler) as url:
                 dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
@@ -799,7 +799,7 @@ with open(path, "w") as f:
         card = quals.OutputQuals.claude_card("Claude plan", 30, 10)
         with h.env(), mock.patch.object(ud, "now", return_value=NOW), \
                 contextlib.redirect_stderr(io.StringIO()) as terminal:
-            handler = golemetry.make_handler(*ud.write_dashboard([card]))
+            handler = golemetry.make_handler([card], NOW)
             code, _, reply = quals.OutputQuals().send(
                 handler, b"POST /switch/Claude%20plan HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
         self.assertEqual(code, 500)
@@ -927,27 +927,33 @@ with open(path, "w") as f:
             dom = quals.chrome_dom(url, "--virtual-time-budget=2000")
         self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [False, ud.L["switch_to"]])
 
-    def test_login_that_ran_out_offers_the_command_that_renews_it(self):
-        """Replicata: the dashboard's own METU logins, for Claude and for Codex, have run out since their last reading.
-        Refresh both rows. Open the page in a browser 390 pixels wide. Click the command on each, run what that copies in
-        a terminal, sign in in the browser, and refresh again.
-        Expectata: both entries are gray, with one command on top of each, as wide as the bar, and no other row affected.
-        Their triangles and refresh buttons can still be clicked, and Tab stops at nothing that is under the command. A click
-        on a command turns its icon into a check mark. The commands work as they are. After them the rows have new readings,
-        and no command.
-        Resultata if red: the way to get a row back has to be dug out of an error message, or doesn't work."""
+    def lapsed(self):
+        """A home in which the dashboard's own METU logins, for Claude and for Codex, have run out, while Claude Code and Codex
+        have personal ones. Also what reads the log of each tool's browser sign-ins, which work."""
         h = Home(codex=False, metu=False)
         h.write_login(ud.CLAUDE_LOGINS["Claude METU"].config_dir, "OLD", "Claude METU", EXPIRED, EXPIRED)
         codex_refusing(h, RAN_OUT, "Codex METU", ud.CODEX_LOGINS["Codex METU"].home)
         codex_login(h, ud.CODEX_LOGINS["Codex METU"].home, "Codex METU", "OLD")
         claude_login(h, ".claude", "Claude plan", "IN-USE")
         codex_login(h, ".codex", "OpenAI Codex", "IN-USE")
-        logs = [sign_in_program(h, "claude", claude_content("Claude METU", "FAKE-METU")),
-                sign_in_program(h, "codex", codex_content("Codex METU", "NEW"))]
+        return h, [sign_in_program(h, "claude", claude_content("Claude METU", "FAKE-METU")),
+                   sign_in_program(h, "codex", codex_content("Codex METU", "NEW"))]
+
+    def test_login_that_ran_out_offers_the_command_that_renews_it(self):
+        """Replicata: the dashboard's own METU logins, for Claude and for Codex, have run out since their last reading.
+        Refresh both rows. Open the page in a browser 390 pixels wide. Click the command on each, run what that copies in
+        a terminal, sign in in the browser, and refresh again.
+        Expectata: both entries are gray, with one command on top of each, as wide as the bar, and no other row affected.
+        The button that runs the command is on its left end and covers none of its text.
+        Their triangles and refresh buttons can still be clicked, and Tab stops at nothing that is under the command. A click
+        on a command turns its icon into a check mark. The commands work as they are. After them the rows have new readings,
+        and no command.
+        Resultata if red: the way to get a row back has to be dug out of an error message, or doesn't work."""
+        h, logs = self.lapsed()
         lapsed = ("Claude METU", "Codex METU")
         labels = {"METU Fable", "METU non-Fable", "METU Codex"}
         with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "fetch_json", fake_fetch):
-            handler = golemetry.make_handler(*ud.write_dashboard(cards()))
+            handler = golemetry.make_handler(cards(), NOW)
             page = lambda: quals.OutputQuals().send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             for service in lapsed:
                 self.assertEqual(post(handler, ud.refresh_path(service)), (204, ""))
@@ -958,6 +964,10 @@ with open(path, "w") as f:
               const hit = el => {
                 const {left, top, width, height} = el.getBoundingClientRect();
                 return document.elementFromPoint(left + width / 2, top + height / 2);
+              };
+              const between = (button, command) => {
+                const [b, all, text] = [button, command, command.querySelector("code")].map(el => el.getBoundingClientRect());
+                return all.left < b.left && b.right <= text.left && all.top <= b.top && b.bottom <= all.bottom;
               };
               for (const row of document.querySelectorAll(".row")) {
                 row.scrollIntoView({block: "center"});
@@ -970,6 +980,7 @@ with open(path, "w") as f:
                     stop => !stop.checkVisibility({visibilityProperty: true}) || stop.contains(hit(stop))),
                   hit(row.querySelector(".row-meter")).closest(".sign-in") !== null,
                   command?.offsetWidth === row.querySelector(".row-meter").offsetWidth,
+                  command !== null && between(row.querySelector("[data-switch^='/sign-in/']"), command),
                   [".refresh-btn", "summary"].every(s => hit(row.querySelector(s)).closest(s) !== null)];
               }
               const drawn = part => [...document.querySelectorAll(".sign-in svg > " + part)].map(e => getComputedStyle(e).display !== "none");
@@ -983,11 +994,70 @@ with open(path, "w") as f:
                 self.assertEqual(post(handler, ud.refresh_path(service)), (204, ""))
             after, sign_ins = page(), [len(log()) for log in logs]
         rows = quals.OutputQuals.rows(after)
-        self.assertEqual(seen, {label: [label in labels] * 5 + [True] for label in rows})
+        self.assertEqual(seen, {label: [label in labels] * 6 + [True] for label in rows})
         self.assertEqual((len(set(copied)), sign_ins), (2, [1, 1]))
         for label in labels:
             self.assertNotIn("is-error", rows[label])
             self.assertNotIn("sign-in", rows[label])
+
+    def test_click_renews_a_login_that_ran_out(self):
+        """Replicata: the dashboard's own METU logins, for Claude and for Codex, have run out. Open the page in a browser. On one
+        row of each account, click the button at the left end of the command, and sign in in the browser.
+        Expectata: one sign-in per click, for that account alone, in the dashboard's own folder for it. The page comes to show
+        new readings, and no command. Claude Code and Codex still have the logins they had.
+        Resultata if red: whoever wants a row back has to paste a command into a terminal."""
+        h, logs = self.lapsed()
+        plain = ud.html_page
+
+        def clicking(*args, **kwargs):
+            """The page. As soon as it is first opened, the first button for each sign-in on it is clicked."""
+            return quals.freeze_clock(plain(*args, **kwargs).replace("</script>", """
+              if (!history.state?.started) {
+                history.replaceState({started: true}, "");
+                const routes = [...document.querySelectorAll("[data-switch^='/sign-in/']")].map(b => b.dataset.switch);
+                for (const route of new Set(routes)) document.querySelector(`[data-switch="${route}"]`).click();
+              }
+            </script>"""), NOW)
+
+        with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "fetch_json", fake_fetch), \
+                mock.patch.object(ud, "html_page", clicking):
+            in_use = stored(h, ".claude"), stored(h, ".codex", "auth.json")
+            handler = golemetry.make_handler(cards(), NOW)
+            for service in ("Claude METU", "Codex METU"):
+                self.assertEqual(post(handler, ud.refresh_path(service)), (204, ""))
+            with quals.serving(handler) as url:
+                dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
+            self.assertEqual((stored(h, ".claude"), stored(h, ".codex", "auth.json")), in_use)
+            claude, codex = (log() for log in logs)
+        self.assertEqual((len(claude), len(codex)), (1, 1))
+        [[_, claude_args, claude_folder, _]], [[_, codex_args, codex_folder, _]] = claude, codex
+        self.assertIn(ud.CLAUDE_LOGINS["Claude METU"].org, " ".join(claude_args))
+        self.assertIn(ud.CODEX_LOGINS["Codex METU"].account, " ".join(codex_args))
+        self.assertEqual((claude_folder, codex_folder),
+                         (ud.CLAUDE_LOGINS["Claude METU"].config_dir, ud.CODEX_LOGINS["Codex METU"].home))
+        rows = quals.OutputQuals.rows(dom)
+        for label in ("METU Fable", "METU non-Fable", "METU Codex"):
+            self.assertNotIn("is-error", rows[label])
+            self.assertNotIn("sign-in", rows[label])
+
+    def test_sign_in_that_fails_says_why(self):
+        """Replicata: a login has run out. Click the button that signs in again. The sign-in fails.
+        Expectata: until the click, the button's tooltip says what the button does. After the failure it has the reason, and the
+        button can be clicked again.
+        Resultata if red: the tooltip is that of another button, or nothing tells why the row is still gray."""
+        card = dataclasses.replace(quals.OutputQuals.claude_card("Claude METU", 30, 10), error="ran out", sign_in="claude auth login")
+        page = ud.html_page([card], at=NOW).replace("</script>", """
+          const [button] = document.querySelectorAll("[data-switch^='/sign-in/']"), before = button.dataset.tip;
+          window.fetch = async () => new Response("no such luck", {status: 500});
+          button.click();
+          const busy = button.disabled;
+          setTimeout(() => document.body.dataset.seen = JSON.stringify(
+            [before, busy, button.disabled, document.querySelector("[role=tooltip]").textContent]), 100);
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 1)
+        self.assertIn("data-seen", dom)
+        self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])),
+                         [ud.L["sign_in"], True, False, "no such luck"])
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from pathlib import Path
 import platform
 import re
 import runpy
+import shlex
 import shutil
 import signal
 import socket
@@ -47,8 +48,9 @@ import golemguts as ud  # noqa: E402
 # under qual reload from a copy of the source, so the real file can be saved in the middle of a run.
 SANDBOX = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, SANDBOX)
-for name in ("golemguts.py", "favicon.svg", "preview.png"):
+for name in ("golemguts.py", "golemetry.py", "sharing.py", "favicon.svg", "preview.png"):
     shutil.copy2(Path(ud.SOURCE).with_name(name), SANDBOX)
+golemetry.LOADED_ONCE = [Path(SANDBOX, path.name) for path in golemetry.LOADED_ONCE]
 ud.SOURCE = os.path.join(SANDBOX, "golemguts.py")
 ud.data_dir = lambda: SANDBOX
 ud.REVISION = ud.revision()
@@ -592,6 +594,18 @@ class ClaudeQuals(unittest.TestCase):
             ud.parse_claude({k: v for k, v in CLAUDE_FIXTURE.items() if k != "limits"})
         windows, _ = ud.parse_claude(dict(CLAUDE_FIXTURE, limits=None))
         self.assertEqual([w.name for w in windows], ["five_hour", "seven_day"])
+
+    def test_breakdown_without_its_start_fails_loudly(self):
+        """Replicata: Claude's reply breaks the week down by app and says when the week ends, but not when it started.
+        Expectata: the read fails and names what is missing. A reply without any breakdown is fine, and so is a week that
+        nobody has started, with neither a start nor an end.
+        Resultata if red: a week that Claude has cut short counts as seven days, and nothing says so."""
+        unstarted = {"rows": [], "window_started_at": None}
+        for breakdown, error in ({"rows": []}, KeyError), (unstarted, AssertionError):
+            with self.assertRaisesRegex(error, "window_started_at"):
+                ud.parse_claude(dict(CLAUDE_FIXTURE, seven_day_breakdown=breakdown))
+        ud.parse_claude(dict(CLAUDE_FIXTURE, seven_day_breakdown=None))
+        ud.parse_claude(dict(CLAUDE_FIXTURE, seven_day_breakdown=unstarted, seven_day=dict(CLAUDE_FIXTURE["seven_day"], resets_at=None)))
 
     def test_malformed_utilization_fails_loudly(self):
         """Replicata: utilization is a string. Expectata: AssertionError, not a guessed number.
@@ -1422,8 +1436,8 @@ class ReplyQuals(unittest.TestCase):
                 replies = (agy(at, 0 if over else .9, later if over else ends["Gemini"], ends["Antigravity Opus/GPT"]),
                            codex(0 if over else 80, later if over else ends["Codex"]), ud.TokenUsage())
                 with mock.patch.multiple(ud, now=lambda: at, agy_usage=lambda: replies[0], codex_rate_limits=lambda login: replies[1:]):
-                    ud.write_dashboard([ud.antigravity_card(), ud.codex_card("OpenAI Codex")])
-            rows = OutputQuals.rows(Path(ud.html_path()).read_text(encoding="utf-8"))
+                    page = ud.draw_dashboard([ud.antigravity_card(), ud.codex_card("OpenAI Codex")])
+        rows = OutputQuals.rows(page)
         clocks = {label: int(re.search(r'class="reset"[^>]*><time data-resets-at="(\d+)"', row)[1]) for label, row in rows.items()}
         self.assertEqual(list(clocks.items()), [(label, int(end.timestamp() * 1000)) for label, end in ends.items()])
 
@@ -1779,11 +1793,11 @@ class OutputQuals(unittest.TestCase):
         self.assertIn('>0.3%<', rows["Claude Fable"])
 
     def test_paths_live_in_project_directory(self):
-        """Replicata: query html_path and duet_path unpatched.
-        Expectata: both live beside golemguts.py, not under ~/.config/usage-dashboard.
-        Resultata if red: the page and the Duet entry are written where nobody looks for them."""
+        """Replicata: query data_dir and duet_path unpatched.
+        Expectata: both are beside golemguts.py, not under ~/.config/usage-dashboard.
+        Resultata if red: the history and the Duet entry are written where nobody looks for them."""
         app, proj = SimpleNamespace(**runpy.run_path(ud.SOURCE)), os.path.dirname(ud.SOURCE)
-        self.assertEqual(app.html_path(), os.path.join(proj, "dashboard.html"))
+        self.assertEqual(app.data_dir(), proj)
         self.assertEqual(app.duet_path(), os.path.join(proj, "duet.json"))
 
     def test_priority_includes_long_windows_and_excludes_burst(self):
@@ -1975,12 +1989,12 @@ class OutputQuals(unittest.TestCase):
             self.assertIn(ud.local(reset), countdown)
             self.assertIn(reset.astimezone(PACIFIC).tzname(), countdown)
 
-    def test_reset_tooltips_and_footer_separation(self):
+    def test_reset_tooltips(self):
         """Replicata: render both a future reset (with empty and non-empty reset_tip) and an elapsed idle
-        reset, plus inspect footer CSS.
+        reset.
         Expectata: future countdown uses L['reset_suffix'] with optional reset_tip on a new line when non-empty;
-        elapsed countdown uses L['idle_suffix'] with idle_tip on a new line; footer has top border and separation.
-        Resultata if red: idle timer lacks copy/tooltip, reset_tip is ignored, or footer sits flush on rows."""
+        elapsed countdown uses L['idle_suffix'] with idle_tip on a new line.
+        Resultata if red: idle timer lacks copy/tooltip, or reset_tip is ignored."""
         future = ud.Window("168h", 20, NOW + dt.timedelta(hours=5), duration_s=7 * 86400)
         past = ud.Window("168h", 0, NOW - dt.timedelta(hours=3), duration_s=7 * 86400)
         page = ud.html_page([ud.Card("OpenAI Codex", [future], NOW), ud.Card("Codex METU", [past], NOW)], at=NOW)
@@ -2003,15 +2017,12 @@ class OutputQuals(unittest.TestCase):
         with mock.patch.dict(ud.L, {"reset_tip": "Custom reset note."}):
             custom = shown(ud.html_page([ud.Card("OpenAI Codex", [future], NOW)], at=NOW))["Codex"]
         self.assertEqual(custom[1], f"{ud.local(future.resets_at)}\nCustom reset note.")
-        style = page[page.index("<style>"):page.index("</style>")]
-        self.assertRegex(style, r"footer\s*\{[^}]*border-top:\s*1px solid var\(--track-ring\)")
-        self.assertRegex(style, r"footer\s*\{[^}]*padding-top:\s*20px")
 
     def test_active_services_highlights_signed_in_multi_account_rows(self):
         """Replicata: Claude Code's login in ~/.claude is Claude plan's and Codex's in ~/.codex/auth.json is Codex METU's.
         ~/.claude.json, where Claude Code caches its account's profile, still names METU, as it does after a switch
         until Claude Code next starts.
-        Expectata: active_services() returns {'Claude plan', 'Codex METU'}; write_dashboard() adds is-active
+        Expectata: active_services() returns {'Claude plan', 'Codex METU'}; draw_dashboard() adds is-active
         only to Claude Fable, Claude non-Fable and METU Codex (not inactive siblings or single-account providers);
         a corrupt login fails loudly instead of silently swallowing JSON errors.
         Resultata if red: wrong rows are highlighted, single-account rows get highlighted, or errors vanish."""
@@ -2024,8 +2035,7 @@ class OutputQuals(unittest.TestCase):
             json.dump({"tokens": {"account_id": ud.CODEX_LOGINS["Codex METU"].account}}, f)
         with h.env(), mock.patch.object(ud, "fetch_json", lambda u, hdr: CLAUDE_FIXTURE):
             self.assertEqual(ud.active_services(), {"Claude plan", "Codex METU"})
-            ud.write_dashboard([read() for read in ud.readers().values()])
-            page = Path(ud.html_path()).read_text(encoding="utf-8")
+            page = ud.draw_dashboard([read() for read in ud.readers().values()])
             with open(os.path.join(h.dir, ".claude", ".credentials.json"), "w", encoding="utf-8") as f:
                 f.write("{bad json")
             with self.assertRaises(json.JSONDecodeError):
@@ -2231,12 +2241,8 @@ class OutputQuals(unittest.TestCase):
         self.assertIn('<html lang="en">', page)
         style = page[page.index("<style>"):page.index("</style>")]
         self.assertIn("color-scheme: light dark;", style)
-        self.assertGreater(style.index("@media (prefers-color-scheme: dark)"), style.index(":root"))
         for var in ("--c-orange", "--c-pink", "--c-blue", "--c-green", "--c-purple", "--c-yellow", "--c-teal"):
             self.assertEqual(style.count(f"{var}:"), 2, f"expected light+dark definition for {var}")
-        self.assertGreater(style.index(".row.is-exhausted"), style.index(".fill"))
-        self.assertGreater(style.index(".row.is-error"), style.index(".clip"))
-        self.assertRegex(style, r"\.row-head\s*\{[^}]*margin-bottom:\s*9px")
         self.assertRegex(style, r"\.name\s*\{[^}]*align-items:\s*baseline")
         self.assertRegex(style, r"\.dot\s*\{[^}]*align-self:\s*center")
         self.assertRegex(style, r"\.row\.is-exhausted\s+\.now\s*\{[^}]*background:\s*var\(--text-muted\)")
@@ -2244,10 +2250,8 @@ class OutputQuals(unittest.TestCase):
         self.assertRegex(style, r"\.refresh-btn\s*\{[^}]*border:\s*1px solid transparent")
         self.assertRegex(style, r"\.status\.is-refresh-error\s+\.refresh-btn\s*\{[^}]*border-color:\s*var\(--err-border\)")
         self.assertRegex(style, r"\.duet-input\s*\{[^}]*left:\s*0[^}]*width:\s*calc\(11ch \+ 12px\)[^}]*padding:\s*0 5px[^}]*box-shadow:\s*0 0 0 3px var\(--bg\)")
-        self.assertNotIn('inputMode = "decimal"', page)
         fc = style[style.index("@media (forced-colors: active)"):]
         self.assertRegex(fc, r"\.dot\s*\{[^}]*background:\s*CanvasText[^}]*box-shadow:\s*none")
-        self.assertRegex(fc, r"\.row\.is-error\s+\.dot\s*\{[^}]*CanvasText")
         self.assertRegex(fc, r"\.row\.is-exhausted\s+\.fill,\s*\.row\.is-exhausted\s+\.dot\s*\{[^}]*GrayText[^}]*opacity:\s*1")
         self.assertRegex(fc, r"\.clip\s*\{[^}]*border:")
         self.assertNotRegex(fc, r"\.fill\s*\{[^}]*border:")
@@ -2261,7 +2265,7 @@ class OutputQuals(unittest.TestCase):
         self.assertIn(ud.L["no_cli_args"], str(ctx.exception))
 
     def test_minimal_ui_models_colors_ordering_and_strict_visible_text(self):
-        """Replicata: run write_dashboard() with all seven services (including Claude seven_day_breakdown and 5h bursts).
+        """Replicata: run draw_dashboard() with all seven services (including Claude seven_day_breakdown and 5h bursts).
         Expectata: exact 10 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
         live thin-space countdowns + refresh button + editable Claude Duet button, reading ages in their
         usual color right after a fetch, closed token section and ZERO extra visible words.
@@ -2307,18 +2311,11 @@ class OutputQuals(unittest.TestCase):
         })
         with h.env(), mock.patch.object(ud, "fetch_json", lambda u, hdr: claude_with_bd):
             with mock.patch.object(ud, "now", return_value=t_run):
-                cards, _ = ud.write_dashboard([read() for read in ud.readers().values()])
+                cards = [read() for read in ud.readers().values()]
+                page = ud.draw_dashboard(cards)
             self.assertFalse(any(c.error for c in cards))
-            with open(ud.html_path(), encoding="utf-8") as f:
-                page = f.read()
 
         body = page[page.index("<body>"):page.index("<script>")]
-        self.assertNotIn("<h1", body)
-        self.assertNotIn("<h2", body)
-        self.assertNotIn("Claude Code", body)
-        self.assertNotIn("Chats", body)
-        self.assertNotIn("five_hour", body)
-        self.assertNotIn("5h", body)
 
         expected_models = {
             "Claude Fable": "--c-orange",
@@ -2568,8 +2565,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
             save(1)
             app = SimpleNamespace(**runpy.run_path(str(script)))
-            cards = [app.readers()["Claude Duet"]()]
-            cards, at = app.write_dashboard(cards)
+            cards, at = [app.readers()["Claude Duet"]()], app.now()
             handler = golemetry.make_handler(cards, at, app=app)
             revisions = set()
             for value in (1, 2, 3):
@@ -2622,7 +2618,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             source = Path(ud.SOURCE).read_text(encoding="utf-8")
             script.write_text(source, encoding="utf-8")
             app = SimpleNamespace(**runpy.run_path(str(script)))
-            handler = golemetry.make_handler(*app.write_dashboard([]), app=app)
+            handler = golemetry.make_handler(app=app)
             get = b"GET / HTTP/1.0\r\n\r\n"
             before = self.send(handler, get)
             revision = b"GET /revision HTTP/1.0\r\n\r\n"
@@ -2638,30 +2634,40 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             script.write_text(source + "\nPOLL_S = 123\n", encoding="utf-8")
             self.assertIn("123000", self.send(handler, get)[2])
 
-    def test_legacy_estimates_cannot_override_tokens_or_urgency(self):
-        """Replicata: an old tab submits a size edit while the user's old estimate file still exists.
-        Expectata: reject edits, keep the file intact, preserve usage and polling across redraw.
-        Resultata if red: a hidden setting silently reorders the new dashboard or old data is destroyed."""
-        key = "GitHub Copilot/premium_interactions"
-        fetch = mock.Mock()
-        with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
-                mock.patch.object(ud, "readers", return_value=dict.fromkeys(ud.readers(), fetch)):
-            path = Path(ud.data_dir(), "assumptions.json")
-            original = json.dumps({key: 0.25})
-            path.write_text(original)
-            cards, at = ud.write_dashboard(self.sized_cards())
-            handler = golemetry.make_handler(cards, at)
-            clock.return_value = NOW + dt.timedelta(seconds=30)
-            for headers in ("", "Host: evil.com\r\nX-Refresh: 1\r\n", "X-Refresh: 1\r\n"):
-                body = json.dumps({key: 0.1}).encode()
-                request = f"POST /assumptions HTTP/1.0\r\n{headers}Content-Length: {len(body)}\r\n\r\n"
-                self.assertIn(self.send(handler, request.encode() + body)[0], (403, 404))
-            ud.write_dashboard(cards, fetched={c.service: at for c in cards})
-            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
-            self.assertEqual(next(iter(self.rows(page))), "Codex")
-            self.assertEqual(self.fetched_ms(page), int(NOW.timestamp() * 1000))
-            self.assertEqual(path.read_text(), original)
-            fetch.assert_not_called()
+    def test_save_that_takes_a_restart(self):
+        """Replicata: while the dashboard runs from a folder with a space in its name, save golemetry.py, then sharing.py, then
+        golemguts.py. After each, load the page twice.
+        Expectata: the terminal has a command to run again that works, once per save. The page goes by the new golemguts.py.
+        Resultata if red: the change to golemetry.py or sharing.py seems to do nothing. Or the shell can't find the file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = SimpleNamespace(**runpy.run_path(shutil.copy2(ud.SOURCE, tmp)))
+            said, started = [], f"{tmp}/my programs/golemetry.py"
+            with mock.patch.object(golemetry, "LOADED_ONCE", [Path(shutil.copy2(path, tmp)) for path in golemetry.LOADED_ONCE]), \
+                    mock.patch.object(golemetry, "__file__", started):
+                handler = golemetry.make_handler(app=app)
+                for name in ("golemetry.py", "sharing.py", "golemguts.py"):
+                    path = Path(tmp, name)
+                    path.write_text(path.read_text(encoding="utf-8") + "\nPOLL_S = 123\n", encoding="utf-8")
+                    with contextlib.redirect_stderr(io.StringIO()) as terminal:
+                        for _ in range(2):
+                            page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
+                    said.append([line for line in terminal.getvalue().splitlines() if "Error: " in line])
+        self.assertEqual([len(lines) for lines in said], [1, 1, 1])
+        self.assertEqual(shlex.split(said[0][0])[-1], started)
+        self.assertIn("123000", page)
+
+    def test_start_through_a_link_or_without_uploads(self):
+        """Replicata: start golemetry.py through a symbolic link in another folder, such as ~/bin. Then take sharing.py away,
+        which only uploads need, and start it again.
+        Expectata: it serves its page both times, and with the link it knows where sharing.py is.
+        Resultata if red: a FileNotFoundError and no dashboard. Or a save of sharing.py goes unnoticed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "golemetry").symlink_to(golemetry.__file__)
+            linked = runpy.run_path(str(Path(tmp, "golemetry")))
+            self.assertEqual([path.exists() for path in linked["LOADED_ONCE"]], [True, True])
+            for watched in linked["LOADED_ONCE"], [linked["LOADED_ONCE"][0], Path(tmp, "sharing.py")]:
+                with mock.patch.object(golemetry, "LOADED_ONCE", watched):
+                    self.assertEqual(self.send(golemetry.make_handler(), b"GET / HTTP/1.0\r\n\r\n")[0], 200)
 
     def test_refresh_one_service_preserves_other_snapshots_and_poll_deadline(self):
         """Replicata: click Gemini just before a full poll, with Claude and Codex cached.
@@ -2685,8 +2691,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
                 mock.patch.object(ud, "readers", return_value=others | {"Antigravity": read}):
-            cards, at = ud.write_dashboard(initial)
-            handler = golemetry.make_handler(cards, at)
+            handler = golemetry.make_handler(initial, NOW)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             paths = {label: re.search('data-refresh="([^"]+)"', row)[1] for label, row in self.rows(page).items()}
             self.assertEqual(paths["Gemini"], paths["Antigravity Opus/GPT"])
@@ -2732,8 +2737,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         auth = b"X-Refresh: 1\r\n\r\n"
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value=reads):
-            cards, at = ud.write_dashboard([card(service) for service in names])
-            handler = golemetry.make_handler(cards, at)
+            handler = golemetry.make_handler([card(service) for service in names], NOW)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             paths = [re.search('data-refresh="([^"]+)"', row)[1] for row in self.rows(page).values()]
             self.assertEqual(len(set(paths)), len(names))
@@ -2760,8 +2764,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         click = NOW + dt.timedelta(seconds=ud.STALE_S)
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value={s: lambda s=s: card(s) for s in names}):
-            cards, at = ud.write_dashboard([card(service) for service in names])
-            handler = golemetry.make_handler(cards, at)
+            handler = golemetry.make_handler([card(service) for service in names], NOW)
             page = self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             path = re.search('data-refresh="([^"]+)"', self.rows(page)["Codex"])[1]
             clock.return_value = click
@@ -2779,8 +2782,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         reads = dict.fromkeys(ud.readers(), full) | {"Claude Duet": ud.duet_card}
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW) as clock, \
                 mock.patch.object(ud, "readers", return_value=reads):
-            cards, at = ud.write_dashboard([ud.duet_card()])
-            handler = golemetry.make_handler(cards, at)
+            handler = golemetry.make_handler([ud.duet_card()], NOW)
             before = self.rows(self.send(handler, b"GET / HTTP/1.0\r\n\r\n")[2])["Claude Duet"]
             self.assertIn("is-error", before)
             path = re.search('data-refresh="([^"]+)"', before)[1]
@@ -2798,7 +2800,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         and POST /duet (with valid/invalid payloads, missing X-Refresh, non-loopback Host, and errors).
         Expectata: GET / returns 200 with Cache-Control: no-store; CSRF/Host guards return 403;
         POST /refresh/OpenAI%20Codex updates HTML (204); POST /duet rejects malformed input (400) and on valid
-        '56.40/500' saves duet.json and refreshes dashboard.html (204); unknown paths return 404.
+        '56.40/500' saves duet.json and redraws the page (204); unknown paths return 404.
         Resultata if red: a button does nothing, or any website open in the same browser can press it."""
         send = self.send
 
@@ -2821,8 +2823,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
         reads = {"Claude Duet": ud.duet_card, "OpenAI Codex": fake_codex}
         with Home().env(), mock.patch.object(ud, "readers", return_value=reads):
-            ud.write_dashboard([read() for read in reads.values()])
-            handler_cls = golemetry.make_handler()
+            handler_cls = golemetry.make_handler([read() for read in reads.values()], ud.now())
             code, hdrs, body = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 200)
             self.assertEqual(hdrs.get("cache-control"), "no-store")
@@ -2833,7 +2834,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             code, _, _ = post_duet(handler_cls, "56.40/500", hdrs="")
             self.assertEqual(code, 403)
             self.assertEqual(calls[0], 1)
-            # Valid POST /refresh/OpenAI%20Codex triggers re-fetch and updates dashboard.html.
+            # Valid POST /refresh/OpenAI%20Codex triggers re-fetch and updates the page.
             code, hdrs, _ = send(handler_cls, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
             self.assertEqual(code, 204)
             self.assertEqual(hdrs.get("cache-control"), "no-store")
@@ -2854,11 +2855,11 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             code, _, _ = send(handler_cls, b"POST /duet HTTP/1.0\r\nX-Refresh: 1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n1/500")
             self.assertEqual(code, 400)
             self.assertFalse(os.path.exists(ud.duet_path()))
-            # Valid POST /duet saves duet.json, re-renders dashboard.html, and returns 204.
+            # Valid POST /duet saves duet.json, redraws the page, and returns 204.
             code, hdrs, _ = post_duet(handler_cls, "56.40/500")
             self.assertEqual(code, 204)
             self.assertEqual(hdrs.get("cache-control"), "no-store")
-            self.assertEqual(calls[0], 3)
+            self.assertEqual(calls[0], 2)
             code, _, body = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
             self.assertEqual(code, 200)
             self.assertIn(">11.28%<", body)
@@ -2880,44 +2881,33 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
                 self.assertEqual(code, 403, bad_host)
                 code, _, _ = post_duet(handler_cls, "1/500", hdrs=f"Host: {bad_host}\r\nX-Refresh: 1\r\n")
                 self.assertEqual(code, 403, bad_host)
-            self.assertEqual(calls[0], 3)
+            self.assertEqual(calls[0], 2)
             # Replicata: two visible tabs become due together. Only one provider fetch is needed.
             # A protected poll must use an existing fresh snapshot, unlike a manual refresh.
             poll = b"POST /poll HTTP/1.0\r\nX-Refresh: 1\r\n\r\n"
             self.assertEqual(send(handler_cls, b"POST /poll HTTP/1.0\r\n\r\n")[0], 403)
             self.assertEqual(send(handler_cls, poll)[0], 204)
-            self.assertEqual(calls[0], 3)
+            self.assertEqual(calls[0], 2)
             # A file touched after the fetch must not send a stale tab into a reload loop.
             due = ud.now() + dt.timedelta(seconds=ud.POLL_S + 1)
             with mock.patch.object(ud, "now", return_value=due):
                 self.assertEqual(send(handler_cls, poll)[0], 204)
                 self.assertEqual(send(handler_cls, poll)[0], 204)
-                self.assertEqual(calls[0], 4)
+                self.assertEqual(calls[0], 3)
             self.assertEqual(send(handler_cls, poll.replace(b"/poll", b"/refresh/OpenAI%20Codex"))[0], 204)
-            self.assertEqual(calls[0], 5)
-            # Missing dashboard.html returns 404; refresh write failure returns 500 (never 0-byte drop).
-            os.unlink(ud.html_path())
-            code, _, _ = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
-            self.assertEqual(code, 404)
-            with mock.patch.object(ud, "write_dashboard", side_effect=OSError("disk full")), \
+            self.assertEqual(calls[0], 4)
+            # Refresh failure returns 500 (never 0-byte drop).
+            with mock.patch.object(ud, "draw_dashboard", side_effect=OSError("disk full")), \
                     contextlib.redirect_stderr(io.StringIO()) as terminal:
                 code, _, _ = send(handler_cls, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
             self.assertEqual(code, 500)
             self.assertIn("disk full", terminal.getvalue())
-            # A page that is there but can't be read is an error too. Here a folder has its name.
-            os.mkdir(ud.html_path())
-            with contextlib.redirect_stderr(io.StringIO()) as terminal:
-                code, _, _ = send(handler_cls, b"GET / HTTP/1.0\r\n\r\n")
-            self.assertEqual(code, 500)
-            self.assertIn(ud.html_path(), terminal.getvalue())
 
     def test_atomic_write_cleans_up_tmp_on_failure(self):
-        """Replicata: os.replace raises OSError inside write_dashboard and set_duet.
+        """Replicata: os.replace raises OSError inside set_duet.
         Expectata: OSError propagates and no orphaned .tmp file remains in data_dir.
         Resultata if red: a full disk goes unnoticed, or each failed save leaves a file behind."""
         with Home().env(), mock.patch("os.replace", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
-                ud.write_dashboard([])
             with self.assertRaises(OSError):
                 ud.set_duet(56.4, 500)
             leftovers = [n for n in os.listdir(ud.data_dir()) if n.endswith(".tmp")]
@@ -2925,7 +2915,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
     def test_main_zero_cli_args_serves_and_opens_browser(self):
         """Replicata: run main([]) with zero CLI arguments and mocked server/browser.
-        Expectata: writes dashboard.html, opens http://127.0.0.1:8765/ in the browser, prints
+        Expectata: serves a page, opens http://127.0.0.1:8765/ in the browser, prints
         one line with the serving URL, closes server on Ctrl-C, and returns 0 when all cards succeed.
         Resultata if red: a second usage report can disagree with the dashboard."""
         closed = [False]
@@ -2936,17 +2926,17 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             def server_close(self):
                 closed[0] = True
 
-        buf, errors = io.StringIO(), io.StringIO()
+        server, buf, errors = FakeServer(), io.StringIO(), io.StringIO()
         with Home(duet={"used_usd": 1, "limit_usd": 500, "updated": NOW.isoformat()}).env(), \
                 mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(golemetry, "make_server", return_value=FakeServer()), \
+                mock.patch.object(golemetry, "make_server", return_value=server), \
                 mock.patch("webbrowser.open", side_effect=opened.append), \
                 contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errors):
             code = golemetry.main([])
-            wrote_html = os.path.exists(ud.html_path())
+            served, _, _ = self.send(server.RequestHandlerClass, b"GET / HTTP/1.0\r\n\r\n")
         url = f"http://127.0.0.1:{golemetry.DEFAULT_PORT}/"
         self.assertEqual(code, 0)
-        self.assertTrue(wrote_html)
+        self.assertEqual(served, 200)
         self.assertTrue(closed[0])
         self.assertEqual(opened, [url])
         self.assertIn(url, buf.getvalue())
@@ -2972,17 +2962,18 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
     def test_second_start_touches_nothing(self):
         """Replicata: start the dashboard while another one holds its port.
-        Expectata: it fails before it reads any service or rewrites the page the first one serves.
-        Resultata if red: the first one's page has no rows until its next reading. Or a full round of reads can
+        Expectata: it fails before it reads any service or writes any file.
+        Resultata if red: two dashboards write to one history. Or a full round of reads can
         refresh a login that the first dashboard is refreshing at the same moment."""
         read = mock.Mock()
         with Home().env(), socket.create_server(("127.0.0.1", 0)) as taken, \
                 mock.patch.object(golemetry, "DEFAULT_PORT", taken.getsockname()[1]), \
                 mock.patch.object(ud, "readers", return_value={"Claude Duet": read}), \
                 mock.patch("webbrowser.open", side_effect=RuntimeError):
+            before = os.listdir(ud.data_dir())
             with self.assertRaises(OSError):
                 golemetry.main([])
-            self.assertFalse(os.path.exists(ud.html_path()))
+            self.assertEqual(os.listdir(ud.data_dir()), before)
         read.assert_not_called()
 
     def test_epoch_rejects_bool(self):

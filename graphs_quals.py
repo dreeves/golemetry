@@ -190,7 +190,7 @@ class GraphQuals(unittest.TestCase):
 
     def test_scrub_outside_observed_range(self):
         """Replicata: scrub into the future (90%) and before first data (5%) on an overage chart (125% max).
-        Expectata: no <figcaption> line; floating callout appears above plot, stays clamped horizontally,
+        Expectata: floating callout appears above plot, stays clamped horizontally,
         shows muted '—' for usage and continuous red-line pace (with overage-adjusted red dot Y), keeps
         the accent dot visible, and resets on mouse pointerleave.
         Resultata if red: future/past scrubbing fails, invents a stale %, misplaces the red dot, or overflows."""
@@ -198,7 +198,6 @@ class GraphQuals(unittest.TestCase):
             guts.record_history(d, [reading(42, 24.5)])
             a = reading(126, 125)
             markup = piece(a, guts.record_history(d, [a]))
-        self.assertNotIn("<figcaption", markup)
         result = inspect(markup, """
             const d = document.querySelector("details");
             d.querySelector("summary").click();
@@ -385,6 +384,19 @@ class GraphQuals(unittest.TestCase):
         """)
         self.assertTrue(shown)
 
+    def test_way_back_from_another_tab_opens_no_readout(self):
+        """Replicata: click a graph with the mouse and move the mouse away. Go to another tab and come back, which gives the
+        graph the focus again.
+        Expectata: its readout stays closed.
+        Resultata if red: it opens, though nobody has asked for it, and covers what is above the graph."""
+        shown = inspect(piece(reading(84, 60)), """
+          document.querySelector('summary').click();
+          const plot = document.querySelector('.plot');
+          plot.focus({focusVisible: false});
+          return [document.activeElement === plot, plot.classList.contains('is-active')];
+        """)
+        self.assertEqual(shown, [True, False])
+
     def test_page_fits_a_phone_that_was_turned_upright(self):
         """Replicata: open a graph on a phone held sideways, then turn the phone upright.
         Expectata: the hidden readout moves along, so it still ends where the graph does.
@@ -412,10 +424,10 @@ class GraphQuals(unittest.TestCase):
         """Replicata: Antigravity Opus/GPT reaches 100% before its deadline, then resets to 0% with
         reset_time omitted while Gemini is still running, Claude Duet is untimed, and Codex resets early
         before its recorded future deadline.
-        Expectata: prior_deadlines recovers only the already-elapsed Antigravity deadline (skipping the
-        still-future canceled Codex deadline and untimed Duet); html_page ranks Antigravity Opus/GPT #1
-        with a negative countdown, keeps Duet and early-reset Codex muted with '— till reset', and keeps
-        the post-reset 0% graph series separate with no red pace line.
+        Expectata: prior_deadlines recovers the already-elapsed Antigravity deadline and, in place of the
+        still-future canceled Codex deadline, the first reading without it (skipping untimed Duet); html_page
+        ranks Antigravity Opus/GPT #1 with a negative countdown and early-reset Codex #2, keeps Duet muted
+        with '— till reset', and keeps both post-reset 0% graph series separate with no red pace line.
         Resultata if red: unstarted rolling window drops to bottom with hidden timer, mixes old 100%
         samples into the new graph, or reuses a still-future canceled deadline."""
         from quals import OutputQuals, browser_dom
@@ -439,14 +451,16 @@ class GraphQuals(unittest.TestCase):
             guts.record_history(d, [pre_agy, pre_codex, duet])
             history = guts.record_history(d, cards)
             deadlines = guts.prior_deadlines(d, after)
-        self.assertEqual(deadlines, {("Antigravity", "Claude and GPT models weekly", False): old_reset})
+        self.assertEqual(deadlines, {("Antigravity", "Claude and GPT models weekly", False): old_reset,
+                                     ("OpenAI Codex", "168h", False): after})
         self.assertEqual(history[("Antigravity", "Claude and GPT models weekly", False)], [(after.timestamp(), 0.0)])
         page = guts.html_page(cards, at=after, history=history, deadlines=deadlines)
         rows = OutputQuals.rows(page)
-        self.assertEqual(list(rows), ["Antigravity Opus/GPT", "Gemini", "Codex", "Claude Duet"])
+        self.assertEqual(list(rows), ["Antigravity Opus/GPT", "Codex", "Gemini", "Claude Duet"])
         self.assertNotIn('class="target"', rows["Antigravity Opus/GPT"])
+        self.assertNotIn('class="target"', rows["Codex"])
         muted = f'— {guts.L["reset_suffix"]}' if guts.L["reset_suffix"] else "—"
-        self.assertIn(f'class="reset is-muted">{muted}</span>', rows["Codex"])
+        self.assertIn(f'data-resets-at="{int(after.timestamp() * 1000)}"', rows["Codex"])
         self.assertIn(f'class="reset is-muted">{muted}</span>', rows["Claude Duet"])
         dom = browser_dom(page, after)
         dom_rows = OutputQuals.rows(dom)
@@ -458,15 +472,23 @@ class GraphQuals(unittest.TestCase):
     def test_idle_time_counts_from_the_end_of_the_last_clock(self):
         """Replicata: a used week runs out at its reset. The next week's clock then does one of three things. It shows 0% to
         its end. It is taken back while the quota is untouched, as Gemini's was on Dec 20. Or the provider starts the
-        week over early, at 60%. After that nobody starts a week. Or the next week is used, but without a known reset.
+        week over early, at 60%. After that nobody starts a week. Or the next week is used, but without a known reset. Or
+        it is used, and then the provider gives neither a percentage nor a reset, before or after the reset it had given. Or
+        that happens to a week that showed 0% to its end.
         Expectata: the first counts from the second reset. The second counts from the first reset, also once the reset
-        that was taken back has passed. The third has no count, because its clock never ran out, nor has the last.
+        that was taken back has passed. The third counts from the first reading that shows the new week, also once the
+        old week's reset has passed. The fourth has no count. The others count from the second reset, but not before
+        that.
         Resultata if red: "The most recent time we could've started this usage window" is off by up to a week."""
         for clock, readings, end in (
                 ("shows 0% to its end", [(170, 0, 336), (335, 0, 336), (340, 0, None)], [336]),
                 ("taken back", [(170, 0, 336), (175, 0, 336), (190, 0, None), (340, 0, None)], [168]),
-                ("started over early", [(170, 1, 336), (250, 60, 336), (260, 0, None), (270, 0, None)], []),
-                ("in use, reset unknown", [(170, 5, None), (200, 10, None)], [])):
+                ("started over early", [(170, 1, 336), (250, 60, 336), (260, 0, None), (270, 0, None)], [260]),
+                ("started over early", [(170, 1, 336), (250, 60, 336), (260, 0, None), (340, 0, None)], [260]),
+                ("in use, reset unknown", [(170, 5, None), (200, 10, None)], []),
+                ("nothing known, too early", [(170, 1, 336), (250, 60, 336), (260, None, None)], []),
+                ("nothing known", [(170, 1, 336), (250, 60, 336), (340, None, None)], [336]),
+                ("0%, then nothing known", [(170, 0, 336), (340, None, None)], [336])):
             with self.subTest(clock=clock), tempfile.TemporaryDirectory() as d:
                 for hours, used, reset in [(100, 90, 168), *readings]:
                     card = guts.Card("OpenAI Codex", [guts.Window("168h", used, reset and START + reset * HOUR, 168 * 3600)], START + hours * HOUR)
@@ -643,13 +665,11 @@ class ProjectionQuals(unittest.TestCase):
 class PreviousWeekQuals(unittest.TestCase):
     @staticmethod
     def page(prior, current):
-        from pathlib import Path
         from unittest import mock
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(guts, "data_dir", return_value=folder), \
                 mock.patch.object(guts, "active_services", return_value=set()), mock.patch.object(guts, "now", return_value=current.as_of):
             guts.record_history(folder, map(guts.dashboard_card, prior))
-            guts.write_dashboard([current])
-            return Path(guts.html_path()).read_text()
+            return guts.draw_dashboard([current])
 
     @staticmethod
     def traces(page):

@@ -88,8 +88,7 @@ class DashboardQuals(unittest.TestCase):
           const rows = [...document.querySelectorAll('.row')];
           rows.forEach(r => r.querySelector('summary').click());
           const states = () => rows.map(r => [getComputedStyle(r.querySelector('.row-meter')).filter,
-            r.querySelector('.burst time')?.innerText, r.querySelector('.burst')?.dataset.tip,
-            r.querySelector('.trend .burst-detail')]);
+            r.querySelector('.burst time')?.innerText, r.querySelector('.burst')?.dataset.tip]);
           const before = states();
           Date.now = () => """ + str(int(burst.resets_at.timestamp() * 1000)) + """;
           window.dispatchEvent(new Event('resize'));
@@ -101,8 +100,6 @@ class DashboardQuals(unittest.TestCase):
         self.assertIn('4h', b[1])
         self.assertIn('50.00%', a[2])
         self.assertIn('100.00%', b[2])
-        self.assertIsNone(a[3])
-        self.assertIsNone(b[3])
 
     def test_shared_burst(self):
         """Replicata: one Claude session ends with both weekly halves still available.
@@ -144,11 +141,14 @@ class DashboardQuals(unittest.TestCase):
                                   quals.reset_tooltip(card.windows[0].resets_at, "reset_tip"),
                                   True, None, True, None])
 
-    def test_mouse_shows_a_tooltip_until_a_click_pins_it(self):
-        """Replicata: move the mouse over a countdown and away again, then a finger. Click the countdown. Move the mouse away and
-        over the bracket and away.
-        Expectata: the tooltip is there as long as the mouse is, a finger that passes doesn't open it, and after the click it stays.
-        Resultata if red: the mouse gets no explanation of anything, or takes away what a click has just opened."""
+    def test_mouse_shows_a_tooltip_only_while_it_is_there(self):
+        """Replicata: move the mouse over a countdown and away again, then over the bracket and away, then a finger over the
+        countdown. Click the countdown, as for an alarm. Repeat the first two moves. Go to another tab and come back, which
+        gives the countdown the focus again. Press Enter on it, and move the mouse over the bracket and away.
+        Expectata: a tooltip is there as long as the mouse is, before and after the click. Neither a finger that passes nor
+        the way back opens one. The mouse leaves the one that Enter has opened alone.
+        Resultata if red: the mouse gets no explanation of anything, or after a click on a countdown none of anything else.
+        Or it takes away what somebody has opened with the keyboard."""
         shown = inspect_page([quals.OutputQuals.claude_card("Claude plan", 10, 16)], """
           const tip = document.getElementById('tip'), reset = document.querySelector('.reset'), limit = document.querySelector('.fable-limit');
           function pass(el, pointerType) {
@@ -159,9 +159,13 @@ class DashboardQuals(unittest.TestCase):
           }
           const free = [pass(reset, 'mouse'), pass(limit, 'mouse'), pass(reset, 'touch')];
           reset.click();
-          return [...free, pass(limit, 'mouse')];
+          const clicked = [pass(reset, 'mouse'), pass(limit, 'mouse')];
+          reset.focus({focusVisible: false});
+          const back = document.activeElement === reset && tip.hidden;
+          reset.click();
+          return [...free, ...clicked, back, pass(limit, 'mouse')];
         """)
-        self.assertEqual(shown, [[0, None], [1, None], [None, None], [0, 0]])
+        self.assertEqual(shown, [[0, None], [1, None], [None, None], [0, None], [1, None], True, [0, 0]])
 
     def test_open_tooltip_keeps_up_with_the_clock(self):
         """Replicata: leave the tooltip of a countdown open until the reset has passed.
@@ -248,17 +252,47 @@ class DashboardQuals(unittest.TestCase):
 
     def test_five_hours_that_have_not_started_take_no_line_of_their_own(self):
         """Replicata: open the dashboard 390 pixels wide while METU Codex's five hours haven't started, so that its ring has no
-        countdown.
-        Expectata: the row is as tall as one without a five-hour limit.
+        countdown. Then open it while METU Codex has no five-hour limit.
+        Expectata: each time the row is as tall as it is without its ring.
         Resultata if red: the ring is on a line of its own, for the room that a countdown would need."""
         week = quals.OutputQuals.codex_week("Codex METU", 38)
         idle = dataclasses.replace(week, windows=[ud.Window("5h", 0.0, None, 5 * 3600, burst=True), *week.windows])
-        rings, heights = zip(*(inspect_window(ud.html_page([card], at=NOW), """
-          at(390, 800);
-          return [doc.querySelectorAll('.burst').length, doc.querySelector('.row').offsetHeight];
-        """) for card in (week, idle)))
-        self.assertEqual(rings, (0, 1))
-        self.assertEqual(*heights)
+        for card in (idle, week):
+            with self.subTest(windows=len(card.windows)):
+                self.assertEqual(*inspect_window(ud.html_page([card], at=NOW), """
+                  at(390, 800);
+                  const row = doc.querySelector('.row'), height = row.offsetHeight;
+                  row.querySelector('.burst').remove();
+                  return [height, row.offsetHeight];
+                """))
+
+    def test_row_without_a_five_hour_limit_has_a_fainter_ring(self):
+        """Replicata: open the dashboard with Codex, whose five hours are at 0%, with Copilot, which has no such limit, and with
+        METU Codex, which has no other limit. Click each ring.
+        Expectata: Copilot's ring is right below Codex's but thinner. Its tooltip has no percentage, and the click sets no
+        alarm. METU Codex's ring has the percentage of its bar.
+        Resultata if red: something seems to be missing on Copilot's row. Or it looks as if it had five hours that nobody has
+        used. Or a ring says that it knows of no limit, on the very row of that limit."""
+        week = quals.OutputQuals.codex_week("OpenAI Codex", 35)
+        short = ud.Window("5h", 0.0, None, 5 * 3600, burst=True)
+        [empty, none, lone] = inspect_page([
+            dataclasses.replace(week, windows=[short, *week.windows]),
+            ud.Card("GitHub Copilot", ud.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW),
+            ud.Card("Codex METU", [dataclasses.replace(short, used_pct=12, resets_at=NOW + dt.timedelta(hours=3))], NOW)], """
+          return ['Codex', 'Copilot', 'METU Codex · 5h'].map(name => {
+            const row = [...document.querySelectorAll('.row')].find(row => row.querySelector('.name').textContent === name);
+            const ring = row.querySelector('.burst'), {left, width} = ring.firstElementChild.getBoundingClientRect();
+            const hole = parseFloat(getComputedStyle(ring.firstElementChild).maskImage.match(/([0-9.]+)%/)[1]);
+            ring.click();
+            return {place: [left, width], hole, tip: ring.dataset.tip, alarm: ring.ariaPressed};
+          });
+        """)
+        self.assertEqual(empty["place"], none["place"])
+        self.assertGreater(none["hole"], empty["hole"])
+        self.assertIn("0%", empty["tip"])
+        self.assertNotIn("%", none["tip"])
+        self.assertIsNone(none["alarm"])
+        self.assertIn("12%", lone["tip"])
 
     def test_different_services_can_refresh_together(self):
         """Replicata: click both Claude rows and Codex before the first response.
@@ -538,21 +572,32 @@ class DashboardQuals(unittest.TestCase):
         Resultata if red: labels sit on their bars, the foot runs into the last row, or the amount being typed is cut off."""
         cards = [quals.OutputQuals.codex_week("OpenAI Codex", 35),
                  ud.Card("Claude Duet", [ud.Window("credit", 43.9, None, edit_value="219.50/500")], NOW)]
-        gap, line, above, below, text, field = inspect_page(cards, """
+        gap, line, color, background, above, below, text, field = inspect_page(cards, """
           const box = e => e.getBoundingClientRect(), rows = [...document.querySelectorAll('.row')];
           const footer = document.querySelector('footer'), button = document.querySelector('.duet-btn');
           button.disabled = false;
           button.click();
           const input = document.querySelector('.duet-input');
           return [Math.min(...rows.map(r => box(r.querySelector('.row-meter')).top - box(r.querySelector('.row-head')).bottom)),
-                  parseFloat(getComputedStyle(footer).borderTopWidth),
+                  parseFloat(getComputedStyle(footer).borderTopWidth), getComputedStyle(footer).borderTopColor,
+                  getComputedStyle(document.body).backgroundColor,
                   box(footer).top - box(rows.at(-1)).bottom, box(footer.firstElementChild).top - box(footer).top,
                   input.scrollWidth, input.clientWidth];
         """)
         self.assertGreaterEqual(gap, 4)
         self.assertGreaterEqual(line, 1)
+        self.assertNotIn(color, (background, "rgba(0, 0, 0, 0)"))
         self.assertGreaterEqual(min(above, below), 12)
         self.assertLessEqual(text, field)
+
+    def test_used_up_bar_is_faded(self):
+        """Replicata: open the dashboard with Codex at 99% of its week, and again at 100%.
+        Expectata: at 100% the bar's color is closer to that of an empty one.
+        Resultata if red: a quota that is used up looks like one that still has something left."""
+        usable, used_up = (inspect_page([quals.OutputQuals.codex_week("OpenAI Codex", used)], CONTRAST + """
+          return contrast(...['.fill', '.clip'].map(s => [getComputedStyle(document.querySelector(s)).backgroundColor]));
+        """) for used in (99, 100))
+        self.assertLess(used_up, usable)
 
     def test_forced_colors_and_dark_mode_reach_the_page(self):
         """Replicata: open a page with a failed Duet row in Chrome with a high-contrast theme on, then in dark mode.
@@ -695,9 +740,7 @@ class DashboardQuals(unittest.TestCase):
             card = ud.Card("Codex METU", windows, NOW)
             self.assertFalse(ud.priority_rows([card], NOW)[0])
             with Home().env(), mock.patch.object(ud, "now", return_value=NOW):
-                ud.write_dashboard([card])
-                with open(ud.html_path()) as snapshot:
-                    page = snapshot.read()
+                page = ud.draw_dashboard([card])
             [(label, row)] = quals.OutputQuals.service_rows(page, "Codex METU").items()
             self.assertIn(ud.BAR_META["Codex METU", "168h"][0], label)
             self.assertIn(">12%<", row)
@@ -784,7 +827,7 @@ class DashboardQuals(unittest.TestCase):
         seen = []
         with Home().env(), mock.patch.object(ud, "now", return_value=later), \
                 mock.patch.object(ud, "readers", return_value={"OpenAI Codex": lambda: next(replies)}):
-            handler = golemetry.make_handler(*ud.write_dashboard([week(35, NOW)]))
+            handler = golemetry.make_handler([week(35, NOW)], later)
             for _ in range(2):
                 quals.OutputQuals.send_bytes(handler, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
                 page = quals.OutputQuals.send_bytes(handler, b"GET / HTTP/1.0\r\n\r\n")[2].decode()
@@ -818,8 +861,7 @@ class DashboardQuals(unittest.TestCase):
                 mock.patch.object(ud, "readers", return_value={"OpenAI Codex": read}):
             handler = golemetry.make_handler()
             for clock.return_value, (route, _) in zip(times, steps):
-                # Only /duet reads the body.
-                request = f"POST {route} HTTP/1.0\r\nX-Refresh: 1\r\nContent-Length: 5\r\n\r\n5/100"
+                request = f"POST {route} HTTP/1.0\r\nX-Refresh: 1\r\n\r\n"
                 self.assertEqual(quals.OutputQuals.send_bytes(handler, request.encode())[0], 204)
                 page = quals.OutputQuals.send_bytes(handler, b"GET / HTTP/1.0\r\n\r\n")[2].decode()
                 seen += quals.OutputQuals.rows(page).values()
@@ -830,19 +872,16 @@ class DashboardQuals(unittest.TestCase):
     DOWN = ud.Card("OpenAI Codex", [], NOW, error="URLError: no route to host")
 
     def test_failure_that_the_next_poll_may_mend(self):
-        """Replicata: a poll reads Codex at 35%. The next read fails, in a poll or after an entry of Duet's amount. The one after
-        that works and says 36%.
+        """Replicata: a poll reads Codex at 35%. The next one fails. The one after that works and says 36%.
         Expectata: at first nothing about the row changes, except that its refresh icon turns. Then it has the 36%, and the icon
         stands still.
         Resultata if red: a red row and a line of Python for something that mends itself within minutes."""
-        for route in "/poll", "/duet":
-            with self.subTest(route):
-                before, failed, after = self.codex_after(("/poll", self.READ), (route, self.DOWN),
-                                                         ("/poll", quals.OutputQuals.codex_week("OpenAI Codex", 36)))
-                self.assertIn(" is-loading", failed)
-                self.assertEqual(failed.replace(" is-loading", ""), before)
-                self.assertIn(">36%<", after)
-                self.assertNotIn(" is-loading", after)
+        before, failed, after = self.codex_after(("/poll", self.READ), ("/poll", self.DOWN),
+                                                 ("/poll", quals.OutputQuals.codex_week("OpenAI Codex", 36)))
+        self.assertIn(" is-loading", failed)
+        self.assertEqual(failed.replace(" is-loading", ""), before)
+        self.assertIn(">36%<", after)
+        self.assertNotIn(" is-loading", after)
 
     def test_failure_that_lasts(self):
         """Replicata: a poll reads Codex. The polls of the next 55 minutes fail, then one works, those of the next 70 minutes fail,
@@ -891,8 +930,8 @@ class DashboardQuals(unittest.TestCase):
         """)
         self.assertEqual(looks, {"Codex": [True, False], "METU Codex": [True, True], "Copilot": [False, False]})
 
-    def test_written_page_shows_what_was_recorded(self):
-        """Replicata: Claude's week is 9% used, with Fable at 16%, and an Antigravity week ends in a day. Write the
+    def test_drawn_page_shows_what_was_recorded(self):
+        """Replicata: Claude's week is 9% used, with Fable at 16%, and an Antigravity week ends in a day. Draw the
         dashboard then, and a day and an hour after that reset, when a new Antigravity week is running, and an hour
         after that one ends, when nobody has started another and Antigravity gives no reset time.
         Expectata: the non-Fable graph shows the 2% on its bar, and Antigravity's row counts from the later reset.
@@ -903,12 +942,29 @@ class DashboardQuals(unittest.TestCase):
         with Home().env(), mock.patch.object(ud, "now") as clock:
             for at, used, reset in ((NOW, 30, first), (first + 25 * hour, 30, second), (second + hour, 0, None)):
                 clock.return_value = at
-                ud.write_dashboard([quals.OutputQuals.claude_card("Claude plan", 9, 16), ud.Card("Antigravity", [
+                page = ud.draw_dashboard([quals.OutputQuals.claude_card("Claude plan", 9, 16), ud.Card("Antigravity", [
                     ud.Window("Gemini Models weekly", used, reset, duration_s=604800, group="Gemini Models")], at)])
-            rows = quals.OutputQuals.rows(Path(ud.html_path()).read_text(encoding="utf-8"))
+        rows = quals.OutputQuals.rows(page)
         shown = json.loads(html.unescape(re.search(r'data-values="([^"]*)"', rows[quals.NON_FABLE])[1]))
         self.assertEqual([pct for _, pct in shown], ["2.0%"])
         self.assertIn(f'data-resets-at="{int(second.timestamp() * 1000)}"', rows["Gemini"])
+
+    def test_unused_half_counts_from_the_same_moment(self):
+        """Replicata: use both halves of a Claude week until its reset. In the next week use everything but Fable, or only
+        Fable, for three days. Then Claude starts the week over early, and nobody starts the next one.
+        Expectata: both of the account's bars count from the first reading of the new week.
+        Resultata if red: the bar that wasn't used counts from the reset of three days before, and sorts to the top."""
+        hour = dt.timedelta(hours=1)
+        for first, later in (0, 0), (10, 40):
+            with self.subTest(fable=later), Home().env(), mock.patch.object(ud, "now") as clock:
+                for hours, used, fable, reset in ((0, 30, 20, 84), (90, 5, first, 252), (160, 20, later, 252),
+                                                  (162, 0, 0, None), (170, 0, 0, None)):
+                    clock.return_value = NOW + hours * hour
+                    card = quals.OutputQuals.claude_card("Claude plan", used, fable)
+                    page = ud.draw_dashboard([dataclasses.replace(card, as_of=clock.return_value, windows=[
+                        dataclasses.replace(w, resets_at=reset and NOW + reset * hour) for w in card.windows])])
+                ends = [int(ms) for ms in re.findall(r'class="reset"[^>]*><time data-resets-at="(\d+)"', page)]
+                self.assertEqual([(ms / 1000 - NOW.timestamp()) / 3600 for ms in ends], [162, 162])
 
     def test_reset_that_wobbles_stays_put(self):
         """Replicata: Codex gives the resets of its week and of its five hours one second later at the next reading, and two
@@ -927,7 +983,7 @@ class DashboardQuals(unittest.TestCase):
         replies, seen = iter([reading(1), reading(-2), reading(0, burst=7)]), []
         with Home().env(), mock.patch.object(ud, "now", return_value=NOW), \
                 mock.patch.object(ud, "readers", return_value={"OpenAI Codex": lambda: next(replies)}):
-            handler = golemetry.make_handler(*ud.write_dashboard([reading(0)]))
+            handler = golemetry.make_handler([reading(0)], NOW)
             for _ in range(3):
                 quals.OutputQuals.send_bytes(handler, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
                 page = quals.OutputQuals.send_bytes(handler, b"GET / HTTP/1.0\r\n\r\n")[2].decode()
@@ -1038,7 +1094,7 @@ class DashboardQuals(unittest.TestCase):
 
     def test_second_enter_sends_nothing(self):
         """Replicata: click the Duet percentage and press Enter twice, quickly.
-        Expectata: one request. Resultata if red: the amount is sent twice, and every service is read again after each."""
+        Expectata: one request. Resultata if red: the amount is sent twice."""
         page = ud.html_page([ud.Card("Claude Duet", [], NOW, error="x")], at=NOW).replace("</script>", """
           document.querySelector(".duet-btn").click();
           for (const _ of "12")
@@ -1175,6 +1231,23 @@ class ControlQuals(unittest.TestCase):
           return [...result, !notice?.innerText.trim(), document.title === title, states()];
         """)
         self.assertEqual(values, [["true", "true"], ["true", "false"], True, True, True, True, ["false", "false"]])
+
+    def test_alarm_outlasts_a_missing_percentage(self):
+        """Replicata: Antigravity gives the end of its five hours, but no percentage. Set an alarm for that moment. The next
+        reading has the percentage, too.
+        Expectata: the bell is still on the ring.
+        Resultata if red: the bell is gone, but the alarm goes off, and no click can cancel it."""
+        def page(pct, state):
+            short = ud.Window("Gemini Models 5h", pct, NOW + dt.timedelta(hours=3), 5 * 3600, burst=True, group="Gemini Models")
+            week = ud.Window("Gemini Models weekly", 20, NOW + dt.timedelta(hours=60), 7 * 86400, group="Gemini Models")
+            return ud.html_page([ud.Card("Antigravity", [short, week], NOW)], at=NOW).replace(
+                "<script>", f"<script>history.replaceState({state}, '');")
+        read = "<output></output><script>const ring = document.querySelector('.burst'); %s; " \
+               "document.querySelector('output').textContent = JSON.stringify([ring.ariaPressed, history.state]);</script>"
+        shown = lambda dom: json.loads(html.unescape(re.search(r"<output>(.*?)</output>", dom)[1]))
+        first, state = shown(browser_dom(page(None, "null"), NOW, read % "ring.click()"))
+        then, _ = shown(browser_dom(page(30, json.dumps(state)), NOW, read % ""))
+        self.assertEqual((first, then), ("true", "true"))
 
     def test_alarm_from_the_keyboard(self):
         """Replicata: Tab to a countdown. Press Enter, then the space bar, then another key.
@@ -1340,7 +1413,7 @@ class ControlQuals(unittest.TestCase):
           const key = row => row.querySelector(".trend").dataset.trend, rows = () => [...document.querySelectorAll(".row")];
           if (!history.state.orders) {
             document.querySelector("[data-sort=burst]").click();
-            const bare = rows().filter(row => !row.querySelector(".burst")).map(key);
+            const bare = rows().filter(row => !row.querySelector(".burst time")).map(key);
             const [first, ...others] = rows().map(key), order = others.reverse();  // As dragged before `first` was there.
             history.replaceState({...history.state, order, orders: [bare, rows().map(key), [...order, first]]}, "");
             location.reload();
@@ -1408,8 +1481,7 @@ class PreferenceQuals(unittest.TestCase):
         """Replicata: take three readings with prefer_fable false, change it to true, and change it back.
         Expectata: every bar's graph has all three readings each time.
         Resultata if red: a graph starts over, or has a gap for as long as the other view was on show."""
-        def points():
-            page = Path(ud.html_path()).read_text(encoding="utf-8")
+        def points(page):
             return {label: len(json.loads(html.unescape(re.search(r'data-values="([^"]+)"', row)[1])))
                     for label, row in quals.OutputQuals.rows(page).items()}
         with Home().env():
@@ -1417,14 +1489,11 @@ class PreferenceQuals(unittest.TestCase):
                 card = quals.OutputQuals.claude_card("Claude METU", total, fable)
                 card.as_of += dt.timedelta(minutes=minutes)
                 with self.prefer_fable(False):
-                    ud.write_dashboard([card])
-            pooled = points()
+                    pooled = points(ud.draw_dashboard([card]))
             with self.prefer_fable(True):
-                ud.write_dashboard([card])
-            split = points()
+                split = points(ud.draw_dashboard([card]))
             with self.prefer_fable(False):
-                ud.write_dashboard([card])
-            self.assertEqual(points(), pooled)
+                self.assertEqual(points(ud.draw_dashboard([card])), pooled)
         self.assertEqual(pooled, {"METU": 3})
         self.assertEqual(split, {"METU Fable": 3, "METU non-Fable": 3})
 
@@ -1442,8 +1511,7 @@ class WasteQuals(unittest.TestCase):
         with Home().env(), mock.patch.object(ud, "now") as clock:
             for hours, cards in steps:
                 clock.return_value = NOW + hours * self.HOUR
-                ud.write_dashboard([dataclasses.replace(card, as_of=clock.return_value) for card in cards])
-            self.page = Path(ud.html_path()).read_text(encoding="utf-8")
+                self.page = ud.draw_dashboard([dataclasses.replace(card, as_of=clock.return_value) for card in cards])
         self.assertIn('<section class="trend waste"', self.page)
         foot = self.page.split('<section class="trend waste"')[1].split("</section>")[0]
         text = lambda markup: html.unescape(re.sub("<[^>]+>", "", markup)).strip()

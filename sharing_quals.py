@@ -195,7 +195,9 @@ class SharingQuals(unittest.TestCase):
                     mock.patch.object(golemetry, "make_server", return_value=local), \
                     mock.patch("webbrowser.open", side_effect=browser), \
                     mock.patch.object(sharing, "ORIGIN", f"http://127.0.0.1:{server.server_port}"), \
-                    mock.patch.object(sharing, "time", mock.Mock(sleep=pause)), contextlib.redirect_stdout(io.StringIO()):
+                    mock.patch.object(sharing, "time", mock.Mock(sleep=pause)), \
+                    mock.patch.object(golemetry, "time", mock.Mock(sleep=mock.Mock(side_effect=SystemExit))), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(golemetry.main([]), 0)
             server.shutdown()
             page = Path("shared", "user-alice", "index.html").read_text()

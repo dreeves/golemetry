@@ -1,5 +1,6 @@
 """Advanced settings: a form on the page, kept by the browser, which hands them to the server."""
 import contextlib
+import datetime as dt
 import html
 import io
 import json
@@ -47,6 +48,29 @@ def apply_settings(text):
     plain_apply(text)
 """
 
+# A stand-in for a slow service: see `polling`.
+SLOW_COPILOT = """
+def copilot_card():
+    shared.asked.set()
+    assert shared.answer.wait(20)
+    return Card("GitHub Copilot", [week("premium_interactions", 7.0)], now())
+"""
+
+# Nothing can be drawn while the disk is full.
+FULL_DISK = """
+plain_draw = draw_dashboard
+def draw_dashboard(*args, **kwargs):
+    assert shared.room, "disk full"
+    return plain_draw(*args, **kwargs)
+"""
+
+# A clock that is `shared.hours` late.
+LATE = """
+plain_now = now
+def now():
+    return plain_now() + dt.timedelta(hours=shared.hours)
+"""
+
 # A stand-in that finds no login in a folder with a typo in its name.
 TYPO = """
 plain_codex_card = codex_card
@@ -65,9 +89,9 @@ def settings(*, claude=(), codex=(), other=(), prefer_fable=False):
 def started(extra="", before="", after=""):
     """A dashboard that has just started: its handler, its code's path, and `shared`, which each copy of the code that the
     server loads can use. `extra` is Python added to the code. The page runs the scripts `before` and `after` around its own."""
-    # The settings that the server was told, how late its clock is, whether the disk has room, and for a slow service: that it
-    # was asked, and that it may answer.
-    shared = SimpleNamespace(told=[], hours=0, room=True, asked=threading.Event(), answer=threading.Event())
+    # The settings that the server was told, how late its clock is, or the time if it stands still, whether the disk has room,
+    # and for a slow service: that it was asked, and that it may answer.
+    shared = SimpleNamespace(told=[], hours=0, clock=quals.NOW, room=True, asked=threading.Event(), answer=threading.Event())
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(quals, "shared", shared, create=True):
         path = Path(tmp, "golemguts.py")
         path.write_text(Path(ud.SOURCE).read_text(encoding="utf-8") + READERS + extra + f"""
@@ -77,7 +101,7 @@ def html_page(*args, **kwargs):
     return page.replace("<script>", {f"<script>{before}</script><script>"!r}, 1)
 """, encoding="utf-8")
         app = SimpleNamespace(**runpy.run_path(str(path)))
-        yield golemetry.make_handler(*app.write_dashboard([]), app=app), path, shared
+        yield golemetry.make_handler(app=app), path, shared
 
 
 @contextlib.contextmanager
@@ -183,6 +207,60 @@ class SettingsQuals(unittest.TestCase):
         [(label, row)] = quals.OutputQuals.rows(dom).items()
         self.assertEqual((label, shared.told), ("Zürich", [text]))
         self.assertIn(">5%<", row)
+
+    def test_readings_go_on_without_a_tab(self):
+        """Replicata: start the dashboard, and close the browser as soon as it has handed over the settings. The first reading
+        can't be drawn, because the disk is full. After that there is room. A minute after the next reading, refresh the
+        account in a tab, and close that.
+        Expectata: the terminal has the reason. The account is read five minutes after the failure, and again five minutes
+        after the click.
+        Resultata if red: whatever is used while nobody looks at the page counts as waste, for good. Or one failure ends the
+        readings until the next restart, or brings one every few seconds. Or a click holds up the next one for minutes."""
+        send, done, minute, seen = quals.OutputQuals.send_bytes, threading.Event(), dt.timedelta(minutes=1), []
+        local = mock.Mock(serve_forever=lambda: self.assertTrue(done.wait(20)))
+
+        def browser(url):
+            body = settings(codex=[WORK]).encode()
+            head = f"POST /settings HTTP/1.0\r\nX-Refresh: 1\r\nContent-Length: {len(body)}\r\n\r\n"
+            self.assertEqual(send(local.RequestHandlerClass, head.encode() + body)[0], 204)
+
+        def look():
+            """Note the time of the reading that the page shows."""
+            page = send(local.RequestHandlerClass, b"GET / HTTP/1.0\r\n\r\n")[2].decode()
+            seen.extend({dt.datetime.fromtimestamp(int(ms) / 1000, dt.UTC)
+                         for ms in re.findall(r'data-as-of="([0-9]+)"', page)}.difference(seen))
+
+        def pause(seconds):
+            """The server's waits are over at once, except on the clock."""
+            look()
+            shared.room = True
+            over = shared.clock + dt.timedelta(seconds=seconds)
+            if len(seen) == 1 and seen[0] + minute <= over:
+                shared.clock = seen[0] + minute
+                self.assertEqual(request(local.RequestHandlerClass, f"POST {ud.refresh_path('acct-work')}")[0], 204)
+                look()
+            shared.clock = over
+            if over > quals.NOW + 13 * minute:
+                done.set()
+                raise SystemExit
+        self.addCleanup(ud.configure_accounts, **quals.ACCOUNTS, prefer_fable=True)
+        ud.configure_accounts(claude={}, codex={}, other=[], prefer_fable=False)  # What a start has.
+        with started(extra="""
+def now():
+    return shared.clock
+
+plain_draw = draw_dashboard
+def draw_dashboard(cards, **kwargs):
+    assert shared.room or not any(card.windows for card in cards), "disk full"
+    return plain_draw(cards, **kwargs)
+""") as (_, path, shared), mock.patch.object(ud, "SOURCE", str(path)), mock.patch("webbrowser.open", side_effect=browser), \
+                mock.patch.object(golemetry, "make_server", return_value=local), \
+                mock.patch.object(golemetry, "time", mock.Mock(sleep=pause), create=True), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as terminal:
+            shared.room = False
+            self.assertEqual(golemetry.main([]), 0)
+        self.assertEqual((terminal.getvalue().count("Traceback"), "disk full" in terminal.getvalue()), (1, True))
+        self.assertEqual([(t - quals.NOW) // minute for t in seen], [5, 6, 11])
 
     def test_browser_without_settings_sends_none(self):
         """Replicata: restart the dashboard and open its page first in a browser that has no settings.
@@ -386,7 +464,7 @@ class SettingsQuals(unittest.TestCase):
         self.assertEqual((account, other), (WORK, ["Antigravity"]))
 
     def test_saved_page_has_no_live_button(self):
-        """Replicata: open dashboard.html as a file, where there is no server to send settings to.
+        """Replicata: save the page and open it as a file, where there is no server to send settings to.
         Expectata: the button of the form is grayed out. Resultata if red: a click on it fails."""
         self.assertRegex(quals.browser_dom(ud.html_page([], at=quals.NOW), quals.NOW), r'<button class="save"[^>]* disabled')
 
@@ -485,11 +563,7 @@ class SettingsQuals(unittest.TestCase):
         Expectata: its row goes, and the page dates from the reading of the other one.
         Resultata if red: the page still dates from the older reading. It finds that overdue, polls, and reloads without
         end."""
-        with started(extra="""
-plain_now = now
-def now():
-    return plain_now() + dt.timedelta(hours=shared.hours)
-""") as (handler, _, shared):
+        with started(extra=LATE) as (handler, _, shared):
             request(handler, "POST /settings", settings(claude=[HOME], codex=[WORK]))
             request(handler, "POST /poll")
             shared.hours = 1
@@ -541,12 +615,7 @@ def claude_card(service):
         Expectata: the next poll reads the account.
         Resultata if red: the first poll ends with the old error, which then counts as new. The row has it for five minutes, as
         if the correction were wrong too."""
-        with started(extra=TYPO + """
-def copilot_card():
-    shared.asked.set()
-    assert shared.answer.wait(20)
-    return Card("GitHub Copilot", [week("premium_interactions", 7.0)], now())
-""") as (handler, _, shared):
+        with started(extra=TYPO + SLOW_COPILOT) as (handler, _, shared):
             request(handler, "POST /settings", settings(codex=[dict(WORK, home=".codex-wrok")], other=["GitHub Copilot"]))
             with polling(handler, shared):
                 request(handler, "POST /settings", settings(codex=[WORK], other=["GitHub Copilot"]))
@@ -554,16 +623,26 @@ def copilot_card():
             self.assertIn(">5%<", rows(handler)["Work"])
             self.assertNotIn("no login there", rows(handler)["Work"])
 
-    def test_page_that_cant_be_written_changes_nothing(self):
+    def test_duet_amount_waits_for_no_other_service(self):
+        """Replicata: while a poll waits for a slow service, enter Claude Duet's amount. Then take Claude Duet out of the
+        settings, and enter another amount in a tab that still has its row.
+        Expectata: the first amount is on the page while the poll still waits. The second is refused, and not saved.
+        Resultata if red: the entry stays open, and the page as it was, until every service has answered. Or an amount is saved
+        that no page shows, and the terminal has a KeyError."""
+        with started(extra=SLOW_COPILOT) as (handler, path, shared):
+            request(handler, "POST /settings", settings(other=["Claude Duet", "GitHub Copilot"]))
+            with polling(handler, shared):
+                self.assertEqual(request(handler, "POST /duet", "5/100"), (204, ""))
+                self.assertIn(">5.00%<", rows(handler)["Claude Duet"])
+            request(handler, "POST /settings", settings(other=["GitHub Copilot"]))
+            self.assertEqual(request(handler, "POST /duet", "6/100")[0], 404)
+            self.assertEqual(json.loads(path.with_name("duet.json").read_text())["used_usd"], 5)
+
+    def test_page_that_cant_be_drawn_changes_nothing(self):
         """Replicata: the disk is full. Enter another account in place of the one that is there, and save. Then make room.
         Expectata: the change is refused, with the reason. The old account's row is still there, and its refresh button works.
         Resultata if red: the page says that the change failed, but the server goes by it until the next restart."""
-        with started(extra="""
-plain_write = write_dashboard
-def write_dashboard(*args, **kwargs):
-    assert shared.room, "disk full"
-    return plain_write(*args, **kwargs)
-""") as (handler, _, shared):
+        with started(extra=FULL_DISK) as (handler, _, shared):
             request(handler, "POST /settings", settings(codex=[WORK]))
             shared.room = False
             status, said = request(handler, "POST /settings", settings(claude=[HOME]))
@@ -572,6 +651,19 @@ def write_dashboard(*args, **kwargs):
             self.assertIn("disk full", said)
             self.assertEqual(request(handler, f"POST {ud.refresh_path('acct-work')}")[0], 204)
             self.assertEqual(list(rows(handler)), ["Work"])
+
+    def test_poll_that_cant_be_drawn_is_tried_again(self):
+        """Replicata: a tab polls while the disk is full. Make room. The tab polls again right away.
+        Expectata: the first poll fails. The second one reads the account again, and the page has the reading.
+        Resultata if red: the server takes a reading that no page shows for a fresh one. The tab reloads the old page, finds
+        it overdue and polls, over and over for five minutes."""
+        with started(extra=FULL_DISK) as (handler, _, shared):
+            request(handler, "POST /settings", settings(codex=[WORK]))
+            shared.room = False
+            self.assertEqual(request(handler, "POST /poll")[0], 500)
+            shared.room = True
+            self.assertEqual(request(handler, "POST /poll")[0], 204)
+            self.assertIn(">5%<", rows(handler)["Work"])
 
     def test_save_of_the_code_during_a_change(self):
         """Replicata: save golemguts.py. While the server loads it, change the settings.
