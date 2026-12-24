@@ -638,6 +638,17 @@ def claude_card(service):
             self.assertEqual(request(handler, "POST /duet", "6/100")[0], 404)
             self.assertEqual(json.loads(path.with_name("duet.json").read_text())["used_usd"], 5)
 
+    def test_amount_for_a_row_that_is_gone_is_refused_in_plain_text(self):
+        """Replicata: take Claude Duet out of the settings. Enter an amount in a tab that still has its row.
+        Expectata: the reply names what is gone, without any markup, because the entry's tooltip shows it as it is.
+        Resultata if red: the tooltip has the source of a web page."""
+        with started() as (handler, _, shared):
+            request(handler, "POST /settings", settings(claude=[HOME]))
+            status, words = request(handler, "POST /duet", "6/100")
+        self.assertEqual(status, 404)
+        self.assertIn("/duet", words)
+        self.assertNotIn("<", words)
+
     def test_page_that_cant_be_drawn_changes_nothing(self):
         """Replicata: the disk is full. Enter another account in place of the one that is there, and save. Then make room.
         Expectata: the change is refused, with the reason. The old account's row is still there, and its refresh button works.

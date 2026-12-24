@@ -190,14 +190,14 @@ def freeze_clock(page, now):
     return page.replace("<script>", f"<script>Date.now = () => {int(now.timestamp() * 1000)};</script><script>")
 
 
-def browser_dom(page, now, checks=""):
+def browser_dom(page, now, checks="", *flags):
     """The page's DOM after its script, then the markup in `checks`, runs in headless Chrome,
     with Date.now() frozen at `now`."""
     assert page.count("</body>") == 1, "expected exactly one </body>"
     with tempfile.TemporaryDirectory() as tmp, once_focused(freeze_clock(page, now)) as page:
         path = Path(tmp, "page.html")
         path.write_text(page.replace("</body>", checks + "</body>"), encoding="utf-8")
-        return chrome_dom(path.as_uri())
+        return chrome_dom(path.as_uri(), *flags)
 
 
 def reset_tooltip(reset, blurb):
@@ -801,6 +801,22 @@ class ClaudeQuals(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "401.*token expired"):
                 ud.fetch_json(url, {"Authorization": "Bearer wrong"})
 
+    def test_refusal_to_be_asked_so_often(self):
+        """Replicata: ask a server that answers with 429, too many requests, and one that answers with 500.
+        Expectata: both cards have the server's words. Only the first one is marked as throttled.
+        Resultata if red: the page treats a wait of some minutes as a failure to look into, or a failure as a wait."""
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(int(self.path.strip("/")))
+                self.end_headers()
+                self.wfile.write(b"later")
+        with serving(Handler) as url:
+            cards = [ud.make_card("Claude plan", lambda: ud.fetch_json(f"{url.rstrip('/')}/{code}", {})) for code in (429, 500)]
+        self.assertEqual([("later" in card.error, card.throttled) for card in cards], [(True, True), (True, False)])
+
     def test_keychain_items_are_the_ones_claude_code_made(self):
         """Replicata: on macOS, read the logins made with CLAUDE_CONFIG_DIR=/Users/dreeves/.claude-personal
         and /Users/dreeves/.claude-metu.
@@ -1254,7 +1270,8 @@ class AntigravityQuals(unittest.TestCase):
             "name": "Gemini Models", "buckets": [{"window": "weekly", "reset_time": iso(48)}]}]}}}
         page = ud.html_page([ud.Card("Antigravity", ud.parse_antigravity(payload)[0], NOW)], at=NOW)
         [row] = OutputQuals.rows(browser_dom(page, NOW)).values()
-        self.assertEqual(re.findall(r'class="(?:pct|reset)"[^>]* data-text="([^"]*)"', row), ["—", "2d 0h 0m 0s".replace(" ", "\u2009")])
+        self.assertEqual([re.sub("<[^>]+>", "", label) for label in re.findall(r'class="(?:pct|reset)"[^>]*>(.*?)</span>', row)],
+                         ["—", "2d 0h 0m 0s".replace(" ", "\u2009\u2007")])
 
 
 class CopilotQuals(unittest.TestCase):
@@ -1608,39 +1625,49 @@ class OutputQuals(unittest.TestCase):
 
     def test_claude_separate_budgets_and_order(self):
         """Replicata: 9 weekly points spent, including 8 on Fable. Codex is at 6%.
-        Expectata: non-Fable at 2% ranks before Codex, Fable at 16% after it.
-        Resultata if red: the combined 9% makes non-Fable rank after Codex."""
+        Expectata: non-Fable is at 1% of the week and Fable at 16% of its limit. Other models have what the whole week has
+        left, 91%, so they rank after Codex with 94% and before Fable with 84%.
+        Resultata if red: non-Fable ranks as if the 8 points that Fable has used were still there."""
         rows = self.claude_rows(9, 16)
-        self.assertEqual(list(rows), [NON_FABLE, "Codex", "Claude Fable"])
-        for model, pct in [(NON_FABLE, 2), ("Claude Fable", 16)]:
+        self.assertEqual(list(rows), ["Codex", NON_FABLE, "Claude Fable"])
+        for model, pct in [(NON_FABLE, 1), ("Claude Fable", 16)]:
             self.assertIn(f'>{pct}.0%<', rows[model])
             self.assertIn(f'class="fill" style="width:{pct}.0%"', rows[model])
             self.assertIn('class="now" style="left:50.0%"', rows[model])
 
     def test_claude_budget_hints(self):
-        """Replicata: 10% used overall, 16% of Fable used. The pink 4% happens to match Claude Code.
-        Expectata: both labels reveal the weekly total and each share of the two half budgets, with the tenths that
-        Claude reports even where they are zero.
-        Resultata if red: a model budget can be mistaken for an interface's share of the week, or 10.0% reads like a
-        rounded 10%."""
-        for total, fable, other_share, fable_share in [(10, 16, 2, 8), (80, 40, 60, 20), (9, 0.3, 8.85, 0.15)]:
+        """Replicata: 10% used overall, 16% of Fable used.
+        Expectata: both labels reveal the weekly total, the two parts that it is made of, and what Fable's part is of its
+        limit, with the tenths that Claude reports even where they are zero.
+        Resultata if red: 16% of Fable's limit can be mistaken for 16% of the week, or 10.0% reads like a rounded 10%."""
+        # The others have used 8.85% in the end, and half of a tenth can go either way.
+        for total, fable, other_shares, fable_share in [(10, 16, [2], 8), (80, 40, [60], 20), (9, 0.3, [8.8, 8.9], 0.15)]:
             with self.subTest(total=total):
                 rows = self.claude_rows(total, fable)
                 for label in (NON_FABLE, "Claude Fable"):
                     title = re.search(r'class="name"[^>]*title="([^"]+)"', rows[label])
                     self.assertIsNotNone(title)
                     amounts = re.findall(r'(\d+(?:\.\d+)?)%', title[1])
-                    self.assertCountEqual(map(float, amounts), [total, other_share, 50, other_share * 2, fable_share, 50, fable])
-                    self.assertEqual([n for n in amounts if "." not in n], ["50", "50"])
+                    self.assertIn(sorted(map(float, amounts)),
+                                  [sorted([total, share, fable_share, 50, fable]) for share in other_shares])
+                    self.assertEqual([n for n in amounts if "." not in n], ["50"])
 
     def test_claude_bars_use_the_precise_percentages(self):
         """Replicata: the live reading of Dec 16: the week at 37.4% and Fable at 36.7%, which the API's
         whole-number fields round up to 38% and 37%.
-        Expectata: Fable shows 36.7% and non-Fable 2 × 37.4 − 36.7 = 38.1%.
-        Resultata if red: the bars use the rounded-up whole numbers, which put non-Fable at 39%."""
+        Expectata: Fable shows 36.7% and non-Fable 37.4 − 36.7 / 2 = 19.05%, to the tenths that Claude gives.
+        Resultata if red: the bars use the rounded-up whole numbers, which put non-Fable at 19.5%, or claim hundredths that
+        nobody has read."""
         rows = self.claude_rows(37.4, 36.7)
-        self.assertIn(">38.1%<", rows[NON_FABLE])
+        self.assertRegex(rows[NON_FABLE], r">19\.[01]%<")
         self.assertIn(">36.7%<", rows["Claude Fable"])
+
+    def test_non_fable_use_is_never_below_zero(self):
+        """Replicata: nothing but Fable has been used, 16.28% of its limit, which is 8.14% of the week. Claude rounds these to 16.3%
+        and 8.1%.
+        Expectata: non-Fable is at 0.0%.
+        Resultata if red: it's at −0.1%."""
+        self.assertIn(">0.0%<", self.claude_rows(8.1, 16.3)[NON_FABLE])
 
     def test_claude_without_a_fable_reading(self):
         """Replicata: Claude supplies just the shared weekly total.
@@ -1657,8 +1684,8 @@ class OutputQuals(unittest.TestCase):
 
     def test_each_claude_login_gets_its_own_split_bars(self):
         """Replicata: the personal plan has used 9% of its week and 16% of Fable; METU 20% and 30%.
-        Expectata: two METU bars named apart from the personal plan's: non-Fable at 2 × 20 − 30 = 10.0%
-        with the Fable bracket, and Fable at 30.0%. The personal bars stay at 2.0% and 16.0%.
+        Expectata: two METU bars named apart from the personal plan's: non-Fable at 20 − 30 / 2 = 5.0%
+        with the Fable bracket, and Fable at 30.0%. The personal bars stay at 1.0% and 16.0%.
         Resultata if red: METU's weekly total shows as its non-Fable use (20%), or METU's bars are missing
         or share the personal plan's names."""
         page = ud.html_page([self.claude_card("Claude plan", 9, 16), self.claude_card("Claude METU", 20, 30)], at=NOW)
@@ -1668,9 +1695,9 @@ class OutputQuals(unittest.TestCase):
         self.assertFalse(plan.keys() & metu.keys())
         [other] = [row for row in metu.values() if 'class="fable-limit"' in row]
         [fable] = [row for row in metu.values() if 'class="fable-limit"' not in row]
-        self.assertIn(">10.0%<", other)
+        self.assertIn(">5.0%<", other)
         self.assertIn(">30.0%<", fable)
-        self.assertIn(">2.0%<", plan[NON_FABLE])
+        self.assertIn(">1.0%<", plan[NON_FABLE])
         self.assertIn(">16.0%<", plan["Claude Fable"])
 
     def test_claude_login_keeps_its_own_names_when_failed_or_unsplit(self):
@@ -1755,17 +1782,20 @@ class OutputQuals(unittest.TestCase):
                 self.assertEqual(re.findall(r'<div class="fable-limit"([^>]*)>', pink), [hint])
 
     def test_non_fable_at_budget_and_beyond(self):
-        """Replicata: Fable has spent 20 points and other models have spent 50, then 60.
-        Expectata: lost_pct tracks the excess 20 points while Fable's orange bar still shows only actual 40% use.
-        Resultata if red: lost quota disappears from math or counts as orange usage."""
-        for total, other, lost in [(70, 100, 0), (80, 120, 20)]:
+        """Replicata: Fable has spent 20 points of the week and other models have spent 50, then 60.
+        Expectata: the pink bar shows 50%, then 60%, and still counts as usable, because the week has something left. Beyond
+        50% it takes quota from Fable, 20% of Fable's limit in the end, while Fable's orange bar still shows only the 40%
+        that Fable has used.
+        Resultata if red: lost quota disappears from math or counts as orange usage, or the pink row looks used up while
+        its models still answer."""
+        for total, lost in [(70, 0), (80, 20)]:
             with self.subTest(total=total):
                 card = ud.dashboard_card(self.claude_card("Claude plan", total, 40))
-                self.assertEqual(ud.fable_window(card).lost_pct, lost)
+                self.assertEqual({w.name: w.lost_pct for w in card.windows}, {"seven_day": 20, "Fable weekly": lost})
                 rows = self.claude_rows(total, 40)
                 pink, orange = rows[NON_FABLE], rows["Claude Fable"]
-                self.assertIn(f'>{other}.0%<', pink)
-                self.assertIn('is-exhausted', pink)
+                self.assertIn(f'>{total - 20}.0%<', pink)
+                self.assertNotIn('is-exhausted', pink)
                 self.assertNotIn('is-exhausted', orange)
                 self.assertIn('>40.0%<', orange)
                 self.assertIn('class="fill" style="width:40.0%"', orange)
@@ -2009,8 +2039,8 @@ class OutputQuals(unittest.TestCase):
             return json.loads(html.unescape(re.search("<output>(.*?)</output>", dom, re.S)[1]))
 
         self.assertEqual(shown(page), {
-            "METU Codex": [f'−3h\u20090m\u20090s {ud.L["idle_suffix"]}'.rstrip(), reset_tooltip(past.resets_at, "idle_tip")],
-            "Codex": [f'5h\u20090m\u20090s {ud.L["reset_suffix"]}'.rstrip(), reset_tooltip(future.resets_at, "reset_tip")]})
+            "METU Codex": [f'−3h\u2009\u20070m\u2009\u20070s {ud.L["idle_suffix"]}'.rstrip(), reset_tooltip(past.resets_at, "idle_tip")],
+            "Codex": [f'5h\u2009\u20070m\u2009\u20070s {ud.L["reset_suffix"]}'.rstrip(), reset_tooltip(future.resets_at, "reset_tip")]})
         with mock.patch.dict(ud.L, {"reset_tip": ""}):
             bare = shown(ud.html_page([ud.Card("OpenAI Codex", [future], NOW)], at=NOW))["Codex"]
         self.assertEqual(bare[1], ud.local(future.resets_at))
@@ -2164,32 +2194,35 @@ class OutputQuals(unittest.TestCase):
     def test_high_contrast_theme_keeps_shapes_apart(self):
         """Replicata: turn on a high-contrast theme, which replaces all colors by a few. Open the dashboard with a graph
         closed and another one open.
-        Expectata: a five-hour ring still shows how much is used, a triangle is still a triangle, and the switch that can
-        be clicked has an edge like the other pills.
-        Resultata if red: the ring is invisible, or both triangles are the same square, or the switch is loose text."""
+        Expectata: a five-hour bar still has an outline and shows how much is used, a triangle is still a triangle, and the
+        switch that can be clicked has an edge like the other pills.
+        Resultata if red: the thin bar is invisible, or both triangles are the same square, or the switch is loose text."""
         card = ud.Card("Claude METU", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW)
         page = ud.html_page([card], at=NOW).replace("</body>", """<output></output><script>
-          const [ring, mark, live] = [['.burst i'], ['summary', '::before'], ['button.switch']].map(
+          const [thin, used, mark, live] = [['.burst i'], ['.burst i', '::before'], ['summary', '::before'], ['button.switch']].map(
             ([s, part]) => getComputedStyle(document.querySelector(s), part));
           document.querySelector('output').textContent = JSON.stringify([
-            matchMedia('(forced-colors: active)').matches, ring.backgroundImage, mark.borderTopColor, mark.borderLeftColor,
-            live.borderTopStyle, live.borderTopWidth]);
+            matchMedia('(forced-colors: active)').matches,
+            [thin.borderTopStyle, thin.borderTopColor, thin.backgroundColor], [used.backgroundColor, used.width],
+            mark.borderTopColor, mark.borderLeftColor, live.borderTopStyle, live.borderTopWidth]);
         </script></body>""")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "page.html")
             path.write_text(page, encoding="utf-8")
             dom = chrome_dom(path.as_uri(), "--force-high-contrast")
-        forced, ring, side, point, style, width = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom)[1]))
+        forced, (outline, line, track), (fill, used), side, point, style, width = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom)[1]))
         self.assertTrue(forced)
-        self.assertIn("conic-gradient", ring)
+        self.assertEqual(outline, "solid")
+        self.assertNotIn(track, (line, fill))
+        self.assertGreater(float(used.removesuffix("px")), 3)
         self.assertNotEqual(side, point)
         self.assertEqual((style, width), ("solid", "1px"))
 
     def test_high_contrast_theme_colors_every_label(self):
         """Replicata: turn on a high-contrast theme. Open the dashboard with a quota in use, one that is used up, one that
         couldn't be read again, and one without a known reset.
-        Expectata: every label on a bar, and the outline that sets it off, has the theme's colors, namely those of text
-        and background, or the other way around where the bar is filled. That stays so while the mouse or the keyboard is on
+        Expectata: every label on a bar has the theme's colors, that of text beside the fill, and that of the background
+        on it. That stays so while the mouse or the keyboard is on
         the bar. The dash of an unknown reset is as gray as everything that is switched off.
         Resultata if red: some of the page's own colors are left, in the text of all places."""
         failed = ud.Card("Claude plan", [ud.Window("seven_day", 60, NOW + dt.timedelta(days=2), 7 * 86400)], NOW, error="HTTP 500")
@@ -2208,11 +2241,11 @@ class OutputQuals(unittest.TestCase):
             return [drawn(getComputedStyle(probe).color), name];
           }));
           const name = color => names.get(drawn(color)) ?? color;
-          const colors = row => [name(getComputedStyle(row.querySelector('.fill')).backgroundColor), ...['.pct', '.reset'].map(label =>
-            ['::before', '::after'].map(copy => {
-              const {color, webkitTextStrokeColor} = getComputedStyle(row.querySelector(label), copy);
-              return [name(color), name(webkitTextStrokeColor)];
-            }))];
+          // A label's letters show its background: the first color of the gradient on the fill, the second one beside it.
+          const colors = row => [name(getComputedStyle(row.querySelector('.fill')).backgroundColor), ...['.pct', '.reset'].map(label => {
+            const {color, backgroundClip, backgroundImage} = getComputedStyle(row.querySelector(label));
+            return [backgroundClip, color.endsWith(' 0)'), ...backgroundImage.match(/rgba?\\([^)]*\\)/g).map(name)];
+          })];
           const rows = [...document.querySelectorAll('.row')], before = rows.map(colors);
           document.querySelector('output').textContent = JSON.stringify([before, rows.map(row => {
             row.querySelector('.reset').focus();
@@ -2223,10 +2256,9 @@ class OutputQuals(unittest.TestCase):
             path = Path(tmp, "page.html")
             path.write_text(page, encoding="utf-8")
             dom = chrome_dom(path.as_uri(), "--force-high-contrast")
-        on_track, on = ["CanvasText", "Canvas"], lambda fill: ["Canvas", fill]
         for rows in json.loads(html.unescape(re.search("<output>(.*?)</output>", dom)[1])):
             self.assertCountEqual(rows, [
-                [fill, [on_track, on(fill)], [[clock, "Canvas"], on(fill)]]
+                [fill, ["text", True, "Canvas", "CanvasText"], ["text", True, "Canvas", clock]]
                 for fill, clock in (("CanvasText", "CanvasText"), ("GrayText", "CanvasText"), ("CanvasText", "CanvasText"),
                                     ("CanvasText", "GrayText"))])
 
@@ -2359,8 +2391,10 @@ class OutputQuals(unittest.TestCase):
         dom = browser_dom(page, NOW)
         ages = re.findall(r'<time [^>]*data-as-of="\d+"[^>]*>([^<]+)</time>', dom)
         self.assertEqual(len(ages), len(rows))
+        # Every number but the first takes the room of two digits.
+        span = r"(?:\d+[dhm](?:\u2009[\u2007\d]\d[hm])*\u2009[\u2007\d]\d|\d+)s"
         for age in ages:
-            self.assertRegex(age, r"^(?:\d+[dhm]\u2009)*\d+s$")
+            self.assertRegex(age, f"^{span}$")
         self.assertEqual(set(re.findall(r'<time class="([^"]*)" data-as-of=', dom)), {"age"})
 
         # Every single visible text node in <body> must belong exclusively to the approved set.
@@ -2376,7 +2410,8 @@ class OutputQuals(unittest.TestCase):
         accounts = ["Claude", "METU", "Codex", "METU Codex", "Gemini", "Antigravity Opus/GPT", "Copilot"]
         dates = [text for text in foot.texts if re.fullmatch(r"\d\d/\d\d/\d{4}( \d\d:\d\d)?", text)]
         self.assertEqual(len(dates), 3)
-        self.assertCountEqual(foot.texts, [*dates, *accounts, *["0.0%"] * (2 + len(accounts))])
+        nothing = "0.00"
+        self.assertCountEqual(foot.texts, [*dates, *accounts, ud.L["weeks"].format(nothing), *[nothing] * (1 + len(accounts))])
         for text in foot.texts:
             vt.texts.remove(text)
         reset_pills = re.findall(r'<(?:span|a) [^>]*class="benefits-badge reset-credit[^"]*"[^>]*>([^<]+)</(?:span|a)>', dom)
@@ -2390,9 +2425,9 @@ class OutputQuals(unittest.TestCase):
         self.assertEqual(extra_pills, ["$0"] * len(rows))
         for pill in extra_pills:
             vt.texts.remove(pill)
-        percentages = {NON_FABLE: "44.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
+        percentages = {NON_FABLE: "22.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
                        "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%",
-                       "METU non-Fable": "44.0%", "METU Fable": "72.0%", "METU Codex": "7%"}
+                       "METU non-Fable": "22.0%", "METU Fable": "72.0%", "METU Codex": "7%"}
         for label, pct in percentages.items():
             self.assertIn(f">{pct}<", rows[label])
             vt.texts.remove(pct)
@@ -2401,8 +2436,8 @@ class OutputQuals(unittest.TestCase):
         allowed_re = re.compile(
             rf"^(?:"
             rf"—"
-            rf"|(?:—|(?:\d+[dhms]\u2009)*\d+s){rs}"
-            rf"|−(?:\d+[dhms]\u2009)*\d+s{isuf}"
+            rf"|(?:—|{span}){rs}"
+            rf"|−{span}{isuf}"
             rf")$"
         )
         muted_reset = f'— {ud.L["reset_suffix"]}' if ud.L["reset_suffix"] else "—"
@@ -2713,7 +2748,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             rows = self.rows(page)
             self.assertEqual(next(iter(rows)), "Gemini")
             for label, pct, stamp in [("Gemini", "0.00%", later), ("Antigravity Opus/GPT", "32.00%", later),
-                                      (NON_FABLE, "2.0%", NOW), ("Claude Fable", "16.0%", NOW), ("Codex", "22%", NOW)]:
+                                      (NON_FABLE, "1.0%", NOW), ("Claude Fable", "16.0%", NOW), ("Codex", "22%", NOW)]:
                 self.assertIn(f'>{pct}<', rows[label])
                 self.assertIn(f'data-as-of="{int(stamp.timestamp() * 1000)}"', rows[label])
             clock.return_value = NOW + dt.timedelta(seconds=ud.POLL_S)
@@ -3010,20 +3045,21 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         countdowns and reading age sit at known offsets, including resets in the past and a slightly-ahead
         reading timestamp, with the reading fetched STALE_S ago.
         Expectata: after tick(), each <time> shows its exact duration: thin spaces (\\u2009) between units,
-        inner zeros kept after the leading unit, signed negative countdowns once a reset has passed,
+        inner zeros kept after the leading unit, a blank as wide as a digit (\\u2007) where one of these has a single digit,
+        signed negative countdowns once a reset has passed,
         non-negative reading age despite clock skew, and 23h across the switch to PDT.
         Every reading age is marked stale.
         Resultata if red: a countdown or age on screen is misformatted or off, or stale readings look current."""
         frozen = dt.datetime(2027, 3, 13, 12, tzinfo=PACIFIC).astimezone(UTC)
         countdowns = {  # seconds from the frozen clock to each reset: what its countdown shows
-            6 * 86400 + 7 * 3600 + 8 * 60 + 9: "6d\u20097h\u20098m\u20099s",
-            3605: "1h\u20090m\u20095s",
-            60: "1m\u20090s",
+            6 * 86400 + 7 * 3600 + 8 * 60 + 9: "6d\u2009\u20077h\u2009\u20078m\u2009\u20079s",
+            3605: "1h\u2009\u20070m\u2009\u20075s",
+            60: "1m\u2009\u20070s",
             10: "10s",
             0: "0s",
             -0.5: "−1s",
             -5: "−5s",
-            -3605: "−1h\u20090m\u20095s",
+            -3605: "−1h\u2009\u20070m\u2009\u20075s",
         }
         windows = [ud.Window(f"w{i}", 10, frozen + dt.timedelta(seconds=s), duration_s=30 * 86400)
                    for i, s in enumerate(countdowns)]
@@ -3040,9 +3076,9 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         def ms(t):
             return int(t.timestamp() * 1000)
         expected = {("data-resets-at", ms(frozen + dt.timedelta(seconds=s))): text for s, text in countdowns.items()}
-        expected["data-resets-at", ms(spring)] = "23h\u20090m\u20090s"
-        expected["data-resets-at", ms(frozen + dt.timedelta(hours=1))] = "1h\u20090m\u20090s"
-        expected["data-as-of", ms(reading)] = "1m\u20093s"
+        expected["data-resets-at", ms(spring)] = "23h\u2009\u20070m\u2009\u20070s"
+        expected["data-resets-at", ms(frozen + dt.timedelta(hours=1))] = "1h\u2009\u20070m\u2009\u20070s"
+        expected["data-as-of", ms(reading)] = "1m\u2009\u20073s"
         expected["data-as-of", ms(ahead)] = "0s"
         dom = browser_dom(page, frozen)
         shown = {}

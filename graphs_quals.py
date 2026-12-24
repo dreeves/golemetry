@@ -1,10 +1,14 @@
 """Storage and browser quals for the expandable usage graphs."""
+import contextlib
 import datetime as dt
 import html
 import json
+from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 import golemguts as guts
 from quals import browser_dom, clock_set_to
@@ -50,6 +54,29 @@ class GraphQuals(unittest.TestCase):
             history = guts.record_history(d, [a, b])
             self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[2], [15]])
 
+    def test_long_history_takes_no_more_than_its_share_of_work(self):
+        """Replicata: nobody has started this week of Codex and Claude METU yet. The dashboard has read both 500 times, then 2000
+        times. Draw the page each time, and count SQLite's steps.
+        Expectata: four times the readings take about four times the steps.
+        Resultata if red: the steps grow with the square of the history, so after some months each redraw takes minutes."""
+        def steps(readings):
+            cards = [guts.Card(service, [guts.Window(quota, 0, None, 168 * 3600) for quota in quotas], START)
+                     for service, quotas in (("OpenAI Codex", ["168h"]), ("Claude METU", ["seven_day", "Fable weekly"]))]
+            count, connect = [], sqlite3.connect
+            def counting(*args, **options):
+                db = connect(*args, **options)
+                db.set_progress_handler(lambda: count.append(1), 100)
+                return db
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(guts, "data_dir", lambda: d):
+                guts.record_history(d, cards)
+                with contextlib.closing(connect(Path(d, "history.sqlite"))) as db, db:
+                    db.executemany("INSERT INTO readings SELECT service, quota, 0, NULL, observed - 300 * ?, 0 FROM readings"
+                                   " WHERE observed = ?", [(i, START.timestamp()) for i in range(1, readings)])
+                with mock.patch.object(sqlite3, "connect", counting):
+                    self.assertIn("aria-valuemax=\"%d\"" % (readings - 1), guts.draw_dashboard(cards))
+            return len(count)
+        self.assertLess(steps(2000) / steps(500), 6)
+
     def test_reading_without_a_percentage(self):
         """Replicata: one of three polls gets a reset time but no percentage.
         Expectata: the graph connects the other two.
@@ -72,16 +99,37 @@ class GraphQuals(unittest.TestCase):
         self.assertEqual([[p for _, p in seq] for seq in history.values()], [[1, 2, 3, 4]])
 
     def test_split(self):
-        """Replicata: the same Claude login starts reporting a split budget midweek.
-        Expectata: each half starts with its own usage, excluding losses.
+        """Replicata: the same Claude login starts reporting a Fable limit midweek.
+        Expectata: each of the two graphs starts there, with its own models' use, excluding losses.
         Resultata if red: the weekly pool is graphed as non-Fable or losses as Fable use."""
         week = guts.Window("seven_day", 80, START + 168 * HOUR, 604800)
         a = guts.Card("Claude plan", [week], START + HOUR)
         with tempfile.TemporaryDirectory() as d:
             guts.record_history(d, [a])
             b = guts.Card(a.service, [week, guts.Window("Fable weekly", 40, week.resets_at, 604800)], START + 2 * HOUR)
-            history = guts.record_history(d, [guts.dashboard_card(b)])
-            self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[40], [120]])
+            history = guts.record_history(d, [b])
+            self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[40], [60]])
+
+    def test_history_from_before_the_bar_was_the_whole_week(self):
+        """Replicata: until Dec 24, 2026, the history also had the non-Fable bar's readings, in percent of half a week. Start
+        today's version on such a history, with Claude's week at 96% and Fable at 64%, last week and this week.
+        Expectata: the non-Fable graph shows both weeks in percent of a whole week: 64%, not 128%.
+        Resultata if red: the graph has a cliff on the day of the change, or starts over."""
+        def claude(at, total, fable):
+            reset = START + (168 if at < START + 168 * HOUR else 336) * HOUR
+            return guts.Card("Claude plan", [guts.Window("seven_day", total, reset, 604800), guts.Window("Fable weekly", fable, reset, 604800)], at)
+        cards = [claude(START + h * HOUR, 96, 64) for h in (100, 101, 268, 269)]
+        with tempfile.TemporaryDirectory() as d:
+            for card in cards:
+                guts.record_history(d, [card])
+            with contextlib.closing(sqlite3.connect(Path(d, "history.sqlite"))) as db, db:
+                db.execute("INSERT INTO readings SELECT service, quota, 1, deadline, observed, 2 * pct - 64 FROM readings WHERE quota = 'seven_day'")
+            history = guts.record_history(d, cards[-1:])
+            shown = guts.dashboard_card(cards[-1])
+            before = guts.previous_week(d, [shown])
+        key = guts.history_key(shown, next(w for w in shown.windows if w.fable_limit))
+        self.assertEqual([p for _, p in history[key]], [64, 64])
+        self.assertEqual([[p for _, p in line] for line in before[key]], [[64, 64]])
 
     def test_plot(self):
         """Replicata: expand a week across fall-back on a narrow screen, then inspect the first point.
@@ -112,6 +160,27 @@ class GraphQuals(unittest.TestCase):
                 self.assertAlmostEqual(coord, want, places=4)
         self.assertIn("125%", result[7])
         self.assertIn("24.5%", result[8])
+
+    def test_free_reset_ends_the_stroke(self):
+        """Replicata: 97% of a week are used when a free reset brings it back to 0%. After that, 5% are used. Open its graph.
+        Expectata: the bold line ends at the reset, at the height it had, and starts again at 0%. It passes through every
+        reading, but only a thin line goes down.
+        Resultata if red: a bold stroke runs down the whole graph, as if that had been usage."""
+        with tempfile.TemporaryDirectory() as d:
+            for t, p in ((42, 40), (63, 97), (84, 0), (126, 5)):
+                card = reading(t, p)
+                history = guts.record_history(d, [card])
+            markup = piece(card, history)
+        strokes, points, (bold, thin) = inspect(markup, """
+            document.querySelector("summary").click();
+            const bold = document.querySelector(".strokes"), thin = document.querySelector("polyline");
+            const read = text => text.trim().split(/[ ,]+/).map(Number);
+            return [bold.getAttribute("d").split("M").slice(1).map(read), read(thin.getAttribute("points")),
+                    [bold, thin].map(e => parseFloat(getComputedStyle(e).strokeWidth))];
+        """)
+        self.assertEqual(points, [25, 60, 37.5, 3, 50, 100, 75, 95])
+        self.assertEqual(strokes, [[25, 60, 37.5, 3, 50, 3], [50, 100, 75, 95]])
+        self.assertGreater(bold, 1.5 * thin)
 
     def test_scrub(self):
         """Replicata: readings cluster at the start of a period. Point 30% across it and move away.
@@ -190,7 +259,7 @@ class GraphQuals(unittest.TestCase):
 
     def test_scrub_outside_observed_range(self):
         """Replicata: scrub into the future (90%) and before first data (5%) on an overage chart (125% max).
-        Expectata: floating callout appears above plot, stays clamped horizontally,
+        Expectata: floating callout appears, stays clamped horizontally,
         shows muted '—' for usage and continuous red-line pace (with overage-adjusted red dot Y), keeps
         the accent dot visible, and resets on mouse pointerleave.
         Resultata if red: future/past scrubbing fails, invents a stale %, misplaces the red dot, or overflows."""
@@ -420,6 +489,55 @@ class GraphQuals(unittest.TestCase):
         for px in over:
             self.assertLessEqual(px, 1)
 
+    def test_readout_is_at_the_line_that_it_reads(self):
+        """Replicata: point at the left end of a graph with the mouse, at its right end, and at its middle. Then make the window narrower.
+        Expectata: the readout is centered on the line under the mouse, as far as the ends of the graph allow. If it's still open in
+        the narrower window, it is so there, too.
+        Resultata if red: the numbers stand beside a place that they are not about."""
+        card = reading(150, 80)
+        samples = {guts.history_key(card, card.windows[0]): [((START + h * HOUR).timestamp(), h / 2) for h in range(0, 151, 5)]}
+        seen, later = inspect(piece(card, samples), """
+            const main = document.querySelector("main"), plot = document.querySelector(".plot");
+            const open = () => plot.classList.contains("is-active");
+            const off = () => {
+              const [graph, line, readout] = [".plot", ".cursor", ".callout"].map(s => document.querySelector(s).getBoundingClientRect());
+              const centered = (line.left + line.right - readout.width) / 2;
+              return Math.abs(readout.left - Math.max(graph.left, Math.min(centered, graph.right - readout.width)));
+            };
+            main.style.width = "700px";
+            document.querySelector("summary").click();
+            const seen = [0.01, 0.99, 0.5].map(share => {
+              const {left, width} = plot.getBoundingClientRect();
+              plot.dispatchEvent(new PointerEvent("pointermove", {clientX: left + share * width, pointerType: "mouse", bubbles: true}));
+              return [open(), off()];
+            });
+            main.style.width = "400px";
+            window.dispatchEvent(new Event("resize"));
+            return [seen, open() && off()];
+        """)
+        for shown, off in seen:
+            self.assertTrue(shown)
+            self.assertLessEqual(off, 1)
+        self.assertLessEqual(later, 1)
+
+    def test_scrollbar_that_appears_needs_no_second_one(self):
+        """Replicata: read a graph in a window that shows the whole page. Then open another one, for which the page needs a scrollbar.
+        That takes 15 pixels off the graphs' width, and the browser sends no resize event.
+        Expectata: the first graph's readout, hidden by now, still ends where its graph does.
+        Resultata if red: it sticks out of the window, and the page can be scrolled sideways by a few pixels."""
+        card = reading(150, 80)
+        samples = {guts.history_key(card, card.windows[0]): [((START + h * HOUR).timestamp(), p) for h, p in [(42, 24), (150, 80)]]}
+        over = inspect(piece(card, samples), """
+            const main = document.querySelector("main"), plot = document.querySelector(".plot");
+            main.style.width = "700px";
+            document.querySelector("summary").click();
+            plot.focus();
+            plot.blur();
+            main.style.width = "685px";
+            return plot.querySelector(".callout").getBoundingClientRect().right - plot.getBoundingClientRect().right;
+        """)
+        self.assertLessEqual(over, 0.5)
+
     def test_prior_deadline_carries_over_for_unstarted_rolling_window(self):
         """Replicata: Antigravity Opus/GPT reaches 100% before its deadline, then resets to 0% with
         reset_time omitted while Gemini is still running, Claude Duet is untimed, and Codex resets early
@@ -465,7 +583,7 @@ class GraphQuals(unittest.TestCase):
         dom = browser_dom(page, after)
         dom_rows = OutputQuals.rows(dom)
         idle_tail = f' {guts.L["idle_suffix"]}' if guts.L["idle_suffix"] else ""
-        self.assertIn(f"−2h\u20090m\u20090s</time>{idle_tail}</span>", dom_rows["Antigravity Opus/GPT"])
+        self.assertIn(f"−2h\u2009\u20070m\u2009\u20070s</time>{idle_tail}</span>", dom_rows["Antigravity Opus/GPT"])
         self.assertIn(guts.L["idle_tip"], dom_rows["Antigravity Opus/GPT"])
         self.assertIn('class="now" style="left:100.0%"', dom_rows["Antigravity Opus/GPT"])
 
@@ -668,7 +786,7 @@ class PreviousWeekQuals(unittest.TestCase):
         from unittest import mock
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(guts, "data_dir", return_value=folder), \
                 mock.patch.object(guts, "active_services", return_value=set()), mock.patch.object(guts, "now", return_value=current.as_of):
-            guts.record_history(folder, map(guts.dashboard_card, prior))
+            guts.record_history(folder, prior)
             return guts.draw_dashboard([current])
 
     @staticmethod

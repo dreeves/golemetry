@@ -3,10 +3,12 @@ import contextlib
 import dataclasses
 import datetime as dt
 import html
+import itertools
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -30,7 +32,7 @@ def inspect_page(cards, checks):
     return json.loads(html.unescape(re.search(r'<output>(.*?)</output>', dom, re.S)[1]))
 
 
-def inspect_window(page, checks):
+def inspect_window(page, checks, *flags):
     """Like inspect_page, but `checks` can change the window's size and the time. The page is in a frame, `view` is that
     frame's window, and `at(width, height, seconds)` sets its size and the seconds that have passed since NOW."""
     script = """<iframe></iframe><output></output><script>
@@ -48,9 +50,32 @@ def inspect_window(page, checks):
     at(760, 800);
     document.querySelector('output').textContent = JSON.stringify((() => {""" + checks + """})());
     </script>"""
-    dom = browser_dom("<!doctype html><html><head><script></script></head><body></body></html>", NOW, script)
+    dom = browser_dom("<!doctype html><html><head><script></script></head><body></body></html>", NOW, script, *flags)
     return json.loads(html.unescape(re.search(r'<output>(.*?)</output>', dom, re.S)[1]))
 
+
+def inspect_themes(page, checks):
+    """What inspect_page's kind of `checks` returns for a page in light mode, and in dark mode."""
+    page = quals.freeze_clock(page, NOW).replace(
+        "</body>", "<output></output><script>document.querySelector('output').textContent = JSON.stringify((() => {" + checks
+        + "})());</script></body>")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, "page.html")
+        path.write_text(page, encoding="utf-8")
+        return [json.loads(html.unescape(re.search("<output>(.*?)</output>", quals.chrome_dom(path.as_uri(), *flags), re.S)[1]))
+                for flags in ([], ["--blink-settings=preferredColorScheme=0"])]
+
+
+# For the scripts of inspect_window: the left, top, right and bottom end of what an element paints, its shadows included.
+REACH = r"""
+          const reach = element => {
+            const {left, top, right, bottom} = element.getBoundingClientRect(), ends = [[left], [top], [right], [bottom]];
+            const shadows = view.getComputedStyle(element).boxShadow.matchAll(/(\S+)px (\S+)px \S+px (\S+)px/g);
+            for (const [x, y, spread] of Array.from(shadows, m => m.slice(1).map(Number)))
+              [left + x - spread, top + y - spread, right + x + spread, bottom + y + spread].forEach((end, i) => ends[i].push(end));
+            return ends.map((of, i) => Math[i < 2 ? 'min' : 'max'](...of));
+          };
+"""
 
 # For the scripts of inspect_page: the contrast between two colors, each a list of layers from the bottom up, and the
 # colors in a CSS value.
@@ -188,7 +213,7 @@ class DashboardQuals(unittest.TestCase):
         a scrolled page every tooltip is somewhere else than what it describes."""
         card = quals.OutputQuals.claude_card("Claude plan", 10, 16)
         shown, scrolled, before, after = inspect_page([card], """
-          document.body.style.paddingBottom = '3000px';
+          document.body.style.padding = '200px 0 3000px';
           const tip = document.querySelector('[role=tooltip]'), reset = document.querySelector('.reset');
           const gap = () => Math.round(reset.getBoundingClientRect().top - tip.getBoundingClientRect().bottom);
           scrollTo(0, 20);
@@ -250,11 +275,35 @@ class DashboardQuals(unittest.TestCase):
                 self.assertGreater(clocks, 4)
                 self.assertEqual(jumps, [])
 
+    def test_letters_of_a_countdown_stay_put(self):
+        """Replicata: watch a week, its five hours and the age of its reading while their seconds, and then the countdowns'
+        minutes, go from two digits to one.
+        Expectata: the letters after the numbers stay where they are.
+        Resultata if red: the whole text jumps sideways, twice a minute in each row."""
+        left = dt.timedelta(hours=3, minutes=11, seconds=5)
+        card = ud.Card("OpenAI Codex", [ud.Window("5h", 10, NOW + left, 5 * 3600, burst=True),
+                                        ud.Window("168h", 20, NOW + left + dt.timedelta(days=2), 7 * 86400)], NOW)
+        places = inspect_window(ud.html_page([card], at=NOW), """
+          const letters = time => [...time.textContent].flatMap((c, i) => {
+            const letter = doc.createRange();
+            letter.setStart(time.firstChild, i);
+            letter.setEnd(time.firstChild, i + 1);
+            return /[dhms]/.test(c) ? [c, Math.round(10 * letter.getBoundingClientRect().left)] : [];
+          });
+          return [65, 115, 175].map(seconds => {
+            at(1280, 800, seconds);
+            return Array.from(doc.querySelectorAll('.row time'), letters);
+          });
+        """)
+        first, *later = places
+        self.assertEqual([time[::2] for time in first], [["d", "h", "m", "s"], ["h", "m", "s"], ["m", "s"]])
+        self.assertEqual(later, [first, first])
+
     def test_five_hours_that_have_not_started_take_no_line_of_their_own(self):
-        """Replicata: open the dashboard 390 pixels wide while METU Codex's five hours haven't started, so that its ring has no
+        """Replicata: open the dashboard 390 pixels wide while METU Codex's five hours haven't started, so that their bar has no
         countdown. Then open it while METU Codex has no five-hour limit.
-        Expectata: each time the row is as tall as it is without its ring.
-        Resultata if red: the ring is on a line of its own, for the room that a countdown would need."""
+        Expectata: each time the row is as tall as it is without that bar.
+        Resultata if red: the small bar is on a line of its own."""
         week = quals.OutputQuals.codex_week("Codex METU", 38)
         idle = dataclasses.replace(week, windows=[ud.Window("5h", 0.0, None, 5 * 3600, burst=True), *week.windows])
         for card in (idle, week):
@@ -266,13 +315,13 @@ class DashboardQuals(unittest.TestCase):
                   return [height, row.offsetHeight];
                 """))
 
-    def test_row_without_a_five_hour_limit_has_a_fainter_ring(self):
+    def test_row_without_a_five_hour_limit_has_a_fainter_bar(self):
         """Replicata: open the dashboard with Codex, whose five hours are at 0%, with Copilot, which has no such limit, and with
-        METU Codex, which has no other limit. Click each ring.
-        Expectata: Copilot's ring is right below Codex's but thinner. Its tooltip has no percentage, and the click sets no
-        alarm. METU Codex's ring has the percentage of its bar.
+        METU Codex, which has no other limit. Click each five-hour bar.
+        Expectata: Copilot's small bar is right below Codex's but fainter. Its tooltip has no percentage, and the click sets no
+        alarm. METU Codex's small bar has the percentage of its large one.
         Resultata if red: something seems to be missing on Copilot's row. Or it looks as if it had five hours that nobody has
-        used. Or a ring says that it knows of no limit, on the very row of that limit."""
+        used. Or a small bar says that it knows of no limit, on the very row of that limit."""
         week = quals.OutputQuals.codex_week("OpenAI Codex", 35)
         short = ud.Window("5h", 0.0, None, 5 * 3600, burst=True)
         [empty, none, lone] = inspect_page([
@@ -281,14 +330,14 @@ class DashboardQuals(unittest.TestCase):
             ud.Card("Codex METU", [dataclasses.replace(short, used_pct=12, resets_at=NOW + dt.timedelta(hours=3))], NOW)], """
           return ['Codex', 'Copilot', 'METU Codex · 5h'].map(name => {
             const row = [...document.querySelectorAll('.row')].find(row => row.querySelector('.name').textContent === name);
-            const ring = row.querySelector('.burst'), {left, width} = ring.firstElementChild.getBoundingClientRect();
-            const hole = parseFloat(getComputedStyle(ring.firstElementChild).maskImage.match(/([0-9.]+)%/)[1]);
-            ring.click();
-            return {place: [left, width], hole, tip: ring.dataset.tip, alarm: ring.ariaPressed};
+            const small = row.querySelector('.burst'), {left, width} = small.getBoundingClientRect();
+            const ink = Number(getComputedStyle(small.querySelector('i')).opacity);
+            small.click();
+            return {place: [left, width], ink, tip: small.dataset.tip, alarm: small.ariaPressed};
           });
         """)
         self.assertEqual(empty["place"], none["place"])
-        self.assertGreater(none["hole"], empty["hole"])
+        self.assertTrue(0 < none["ink"] < empty["ink"], (none["ink"], empty["ink"]))
         self.assertIn("0%", empty["tip"])
         self.assertNotIn("%", none["tip"])
         self.assertIsNone(none["alarm"])
@@ -369,43 +418,48 @@ class DashboardQuals(unittest.TestCase):
             self.assertEqual(h.claude_runs(), [[exe, os.path.join(h.dir, ".claude-metu")]])
             self.assertNotIn("FAKE-METU", ud.html_page(cards, at=NOW))
 
-    def test_fable_quota_lost_to_other_models_is_hatched(self):
-        """Replicata: METU's week is 75.2% used with Fable at 40% of its half, so non-Fable stands at
-        110.4%, which is 10.4 points past the orange bracket, as on the dashboard on Dec 20. A Codex week
-        is on the page too.
-        Expectata: the last 10.4% of the Fable bar is hatched, flush with its right end, beside an orange fill
-        still 40% wide. No line of the hatching stands out from the empty bar as much as the fill does. The
-        non-Fable bar and the Codex bar have none.
-        Resultata if red: nothing on the Fable bar shows that part of it can no longer be used, which is
-        the loss the bracket warns about, or the loss outshouts the use beside it, which is hideous."""
+    def test_quota_that_the_others_have_used_is_hatched(self):
+        """Replicata: METU's week is 75.2% used with Fable at 40% of its limit, which is 20% of the week. So other models
+        have used 55.2%, which is 5.2 points past the orange bracket. A Codex week is on the page too.
+        Expectata: the last 10.4% of the Fable bar is hatched in the other models' color, flush with its right end, beside a
+        fill still 40% wide. The last 20% of the non-Fable bar is hatched in Fable's color, beside a fill 55.2% wide. No line
+        of the hatching stands out from the empty bar as much as the fill does. The Codex bar has none.
+        Resultata if red: nothing on a bar shows that part of it can no longer be used, or it outshouts the use beside it,
+        which is hideous."""
         claude = quals.OutputQuals.claude_card("Claude METU", 75.2, 40)
         codex = quals.OutputQuals.codex_week("OpenAI Codex", 50)
         values = inspect_page([claude, codex], CONTRAST + r"""
           return [...document.querySelectorAll('.row')].map(r => {
             const clip = r.querySelector('.clip'), lost = getComputedStyle(clip, '::before'), fill = r.querySelector('.fill');
             const bare = getComputedStyle(clip).backgroundColor, from = (...layers) => contrast([bare], [bare, ...layers]);
+            // The browser writes a mixed color's red, green and blue from 0 to 1.
+            const hue = c => c.match(/[\d.]+/g).slice(0, 3).map(n => Math.round(c.startsWith('color') ? 255 * n : n)).join();
+            const hues = css => [...new Set(colors(css).map(hue))];
             return [r.querySelector('.name').innerText.trim(), parseFloat(lost.width) / clip.clientWidth || 0,
                     Math.max(...colors(lost.backgroundImage).map(c => from(c))), from(getComputedStyle(fill).backgroundColor),
-                    lost.right, fill.offsetWidth / clip.clientWidth];
+                    lost.right, fill.offsetWidth / clip.clientWidth, hues(lost.backgroundImage), hues(getComputedStyle(fill).backgroundColor)];
           });
         """)
         rows = {name: rest for name, *rest in values}
         fable, other = (ud.BAR_META["Claude METU", name][0] for name in ("Fable weekly", "seven_day"))
-        lost, line, fill, right, filled = rows[fable]
-        self.assertAlmostEqual(lost, 0.104, places=2)
-        self.assertIsNotNone(line, "no hatching")
-        self.assertTrue(1.5 < line < fill, (line, fill))
-        self.assertEqual(right, "0px")
-        self.assertAlmostEqual(filled, 0.40, places=2)
-        self.assertEqual([rows[label][0] for label in (other, "Codex")], [0, 0])
+        for label, whose, part, use in ((fable, other, 0.104, 0.40), (other, fable, 0.2, 0.552)):
+            with self.subTest(label):
+                lost, line, fill, right, filled, hue, _ = rows[label]
+                self.assertAlmostEqual(lost, part, places=2)
+                self.assertIsNotNone(line, "no hatching")
+                self.assertTrue(1.5 < line < fill, (line, fill))
+                self.assertEqual(right, "0px")
+                self.assertAlmostEqual(filled, use, places=2)
+                self.assertEqual(hue, rows[whose][-1])
+        self.assertEqual(rows["Codex"][0], 0)
 
-    def test_non_fable_bar_runs_past_its_bracket(self):
-        """Replicata: halfway through the week, METU's non-Fable use stands at 110.4% and the personal plan's
-        at 60%.
-        Expectata: METU's pink fill runs past the orange bracket by the 10.4 points taken from Fable, and the
-        pace tick is halfway to the bracket. The personal plan's bracket stands at the end of its bar.
-        Resultata if red: a bar that is over looks the same as one that has just reached the bracket (asked
-        Dec 20 and 22)."""
+    def test_non_fable_bar_is_the_whole_week(self):
+        """Replicata: halfway through the week, METU's models other than Fable have used 55.2% of it and the personal plan's
+        30%. Fable has used 20% of each week.
+        Expectata: both bars stand for the whole week, with the orange bracket in the middle, where Fable's half begins to
+        be used up. METU's pink fill runs past it. The pace tick is halfway to the bracket.
+        Resultata if red: the bar doesn't show how much the other models can use if nobody cares about Fable, or where to
+        stop if somebody does (asked Dec 24)."""
         cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.claude_card("Claude plan", 50, 40)]
         values = inspect_page(cards, """
           return [...document.querySelectorAll('.row:has(.fable-limit)')].map(r => {
@@ -414,17 +468,17 @@ class DashboardQuals(unittest.TestCase):
             return [at((bracket.left + bracket.right) / 2), at(box('.fill').right), at((tick.left + tick.right) / 2)];
           });
         """)
-        for (bracket, filled, tick), used in zip(sorted(values), (110.4, 60), strict=True):
+        for (bracket, filled, tick), used in zip(sorted(values, key=lambda v: -v[1]), (0.552, 0.30), strict=True):
             with self.subTest(used=used):
-                self.assertAlmostEqual(filled / bracket, used / 100, places=2)
+                self.assertAlmostEqual(bracket, 0.5, places=2)
+                self.assertAlmostEqual(filled, used, places=2)
                 self.assertAlmostEqual(tick / bracket, 0.5, places=2)
-        self.assertAlmostEqual(max(values)[0], 1, places=2)
 
-    def test_graph_hatches_the_lost_top_of_a_fable_week(self):
-        """Replicata: METU's week is 75.2% used with Fable at 40% of its half, so 10.4% of the Fable bar is
-        hatched as lost. Open each row's graph.
-        Expectata: the top 10.4% of the Fable graph, from the 100% line down and across its whole width, has
-        the bar's hatching. The non-Fable graph has none.
+    def test_graph_hatches_the_lost_top(self):
+        """Replicata: METU's week is 75.2% used with Fable at 40% of its limit, so 10.4% of the Fable bar and 20% of the
+        non-Fable bar are hatched as lost. Open each row's graph.
+        Expectata: the top of either graph, from the 100% line down and across its whole width, has its bar's hatching, as
+        high as the bar's is wide.
         Resultata if red: the graph shows the whole range up to 100% as reachable while the bar above it
         shows the end as lost, as in the screenshot of Dec 20."""
         card = quals.OutputQuals.claude_card("Claude METU", 75.2, 40)
@@ -440,12 +494,13 @@ class DashboardQuals(unittest.TestCase):
         """)
         rows = {name: rest for name, *rest in values}
         fable, other = (ud.BAR_META["Claude METU", name][0] for name in ("Fable weekly", "seven_day"))
-        height, top, width, paint, bar_paint = rows[fable]
-        self.assertAlmostEqual(height, 0.104, places=2)
-        self.assertAlmostEqual(top, 0, delta=0.5)
-        self.assertAlmostEqual(width, 1, places=2)
-        self.assertEqual(paint, bar_paint)
-        self.assertEqual(rows[other][0], 0)
+        for label, lost in ((fable, 0.104), (other, 0.2)):
+            with self.subTest(label):
+                height, top, width, paint, bar_paint = rows[label]
+                self.assertAlmostEqual(height, lost, places=2)
+                self.assertAlmostEqual(top, 0, delta=0.5)
+                self.assertAlmostEqual(width, 1, places=2)
+                self.assertEqual(paint, bar_paint)
 
     def test_pace_aims_at_what_fable_can_still_use(self):
         """Replicata: halfway through METU's week, other models have taken 10.4% of Fable's half. Open the
@@ -468,11 +523,216 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(readout, "89.6%")
         self.assertAlmostEqual(tick, 0.448, places=2)
 
+    def test_pace_of_the_other_models_aims_at_the_bracket(self):
+        """Replicata: Fable has used 40% of its limit, and the other models nothing yet. Open the graph of those, and move to its
+        right edge.
+        Expectata: the red line ends where the orange one does, halfway up, and the readout says 50.0%.
+        Resultata if red: the page asks for a pace at which the other models use up a part of Fable's half, as if nobody wanted
+        to max Fable out."""
+        level, readout, bracket = inspect_page([quals.OutputQuals.claude_card("Claude METU", 20, 40)], """
+          const row = document.querySelector('.row:has(.fable-limit)');
+          row.querySelector('summary').click();
+          const plot = row.querySelector('.plot'), box = plot.getBoundingClientRect(), line = plot.querySelector('.limit').getBoundingClientRect();
+          plot.focus();
+          plot.dispatchEvent(new KeyboardEvent('keydown', {key: 'End'}));
+          return [Number(plot.querySelector('.target').getAttribute('y2')), plot.querySelector('.pace-key').textContent,
+                  100 * ((line.top + line.bottom) / 2 - box.top) / box.height];
+        """)
+        self.assertEqual((level, readout), (50, "50.0%"))
+        self.assertAlmostEqual(bracket, level, delta=0.5)
+
+    def test_graph_has_the_scale_of_its_bar(self):
+        """Replicata: Fable has used 40% of its limit and the other models 55.2% of METU's week, so 10.4% of the Fable bar are lost.
+        Copilot's quota is for a month. Codex's week is at 150%, which makes the quota two thirds of its bar. Open all graphs, in a
+        wide window and on a phone.
+        Expectata: a graph starts right below the ticks of its bar, at the bar's left end. It is as wide as the part of the bar that
+        the pace tick divides up, and both are divided into the same days: the bar by notches in the color of the page, the graph by
+        lines. So the latest reading is right below the tick, where the pale stretch from the fill to the tick ends, too.
+        Resultata if red: a bar and the graph below it show the same reading at two different places."""
+        cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 150),
+                 ud.Card("GitHub Copilot", ud.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW)]
+        rows = inspect_window(ud.html_page(cards, at=NOW), CONTRAST + """
+          doc.querySelectorAll('.trend').forEach(d => d.open = true);
+          const page = view.getComputedStyle(doc.body).backgroundColor;
+          return [1280, 390].flatMap(width => {
+            at(width, 1220);
+            return Array.from(doc.querySelectorAll('.row'), row => {
+              const box = s => row.querySelector(s).getBoundingClientRect(), middle = b => (b.left + b.right) / 2;
+              const [bar, scale, graph] = ['.row-meter', '.scale', 'figure'].map(box);
+              const days = ['.row-meter', 'figure'].map(s => Number(view.getComputedStyle(row.querySelector(s)).getPropertyValue('--days')));
+              const tick = middle(box('.now'));
+              const lines = [['.clip', '::after'], ['.plot']].map(([s, part]) => Math.max(
+                ...colors(view.getComputedStyle(row.querySelector(s), part).backgroundImage.split('repeating').at(-1))
+                  .map(c => contrast([page, 'red'], [page, 'red', c]))));
+              const notches = parseFloat(view.getComputedStyle(row.querySelector('.clip'), '::after').width);
+              return {days, lines, off: [graph.top - scale.bottom, graph.left - bar.left, graph.width - scale.width, notches + 1 - scale.width,
+                                  middle(box('.plot i')) - tick, box('.due').right - tick], share: scale.width / bar.width};
+            });
+          });
+        """)
+        self.assertEqual(sorted(tuple(row["days"]) for row in rows), [(7, 7)] * 6 + [(31, 31)] * 2)
+        self.assertEqual({round(row["share"], 2) for row in rows}, {1, 0.9, 0.5, 0.67})
+        for row in rows:
+            self.assertLessEqual(max(map(abs, row["off"])), 1, row)
+            self.assertGreater(min(row["lines"]), 1.1, row)
+
+    def test_dates_below_the_narrowest_graph_stay_apart(self):
+        """Replicata: the models other than Fable have used 95% of METU's week, so Fable can only get to 10% of its limit. Open both
+        graphs on a phone 320 pixels wide.
+        Expectata: there is room between the two dates below each graph.
+        Resultata if red: a graph is as narrow as what is left of its bar, with the two dates on top of each other."""
+        gaps = inspect_window(ud.html_page([quals.OutputQuals.claude_card("Claude METU", 97, 4)], at=NOW), """
+          at(320, 800);
+          return Array.from(doc.querySelectorAll('.row'), row => {
+            row.querySelector('.trend').open = true;
+            const [start, end] = Array.from(row.querySelectorAll('.dates span'), date => {
+              const text = doc.createRange();
+              text.selectNodeContents(date);
+              return text.getBoundingClientRect();
+            });
+            return end.left - start.right;
+          });
+        """)
+        self.assertEqual(len(gaps), 2)
+        self.assertGreaterEqual(min(gaps), 3)
+
+    def test_graph_has_a_line_at_every_quarter_of_the_quota(self):
+        """Replicata: open the graph of a week that is at 35%, that of one at 150%, and that of one whose
+        end isn't known.
+        Expectata: faint level lines at 25, 50, 75 and 100% of each quota. The graphs are at least 135 pixels high, as they were before
+        they got as wide as the bars. The last one has no lines for days.
+        Resultata if red: how high the usage was on another day, or in the week before, can only be guessed (seen Dec 24)."""
+        endless = ud.Card("GitHub Copilot", [ud.Window("month", 35, None, 30 * 86400)], NOW)
+        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 35), quals.OutputQuals.codex_week("Codex METU", 150), endless]
+        plots = inspect_page(cards, CONTRAST + """
+          const page = getComputedStyle(document.body).backgroundColor;
+          return Object.fromEntries(Array.from(document.querySelectorAll('.row'), row => {
+            const {backgroundImage, backgroundSize, backgroundPosition} = getComputedStyle(row.querySelector('.plot'));
+            const [size, place] = [backgroundSize, backgroundPosition].map(layers => parseFloat(layers.split(',')[0].split(' ')[1]));
+            row.querySelector('summary').click();
+            return [row.querySelector('.name').textContent, {
+              height: row.querySelector('.plot').getBoundingClientRect().height,
+              heights: [1, 2, 3, 4].map(i => place - i * size),
+              day: Math.max(...Array.from(backgroundImage.split('repeating')[1].matchAll(/([0-9.]+)%/g), m => Number(m[1]))),
+              strength: Math.max(...colors(backgroundImage.split('repeating')[0]).map(c => contrast([page], [page, c])))}];
+          }));
+        """)
+        self.assertEqual(len(plots), 3)
+        names = [ud.bar_meta(card, card.windows[0].name)[0] for card in cards]
+        for name, ceiling, days in zip(names, (100, 150, 100), (True, True, False), strict=True):
+            for height, share in zip(plots[name]["heights"], (25, 50, 75, 100), strict=True):
+                self.assertAlmostEqual(height, 100 - 100 * share / ceiling, places=2)
+            self.assertTrue(1.05 < plots[name]["strength"] < 1.5, plots[name])
+            self.assertGreaterEqual(plots[name]["height"], 135)
+            self.assertEqual(plots[name]["day"] <= 100, days)
+
+    def test_bracket_stands_out_from_a_fill_of_its_brightness(self):
+        """Replicata: non-Fable use has passed the orange bracket, so the bracket is on the pink fill. Look at it in light and in
+        dark mode.
+        Expectata: the bracket has an edge that contrasts with both.
+        Resultata if red: orange and pink are equally bright, so for many eyes there is no bracket."""
+        page = ud.html_page([quals.OutputQuals.claude_card("Claude METU", 90, 40)], at=NOW)
+        (light, on_light), (dark, on_dark) = inspect_themes(page, CONTRAST + """
+          const row = [...document.querySelectorAll('.row')].find(r => r.querySelector('.fable-limit'));
+          const bracket = getComputedStyle(row.querySelector('.fable-limit'), '::before'), [edge] = colors(bracket.filter);
+          return [getComputedStyle(document.body).backgroundColor,
+                  [bracket.borderRightColor, getComputedStyle(row.querySelector('.fill')).backgroundColor].map(c => contrast([edge], [c]))];
+        """)
+        self.assertNotEqual(light, dark)
+        self.assertGreaterEqual(min(on_light + on_dark), 3)
+
+    def test_used_up_five_hours_stand_out(self):
+        """Replicata: open the dashboard with Codex's five hours 99% used, and with METU Codex's used up, in light and in dark mode.
+        Expectata: METU Codex's thin bar has the color of its triangle, although the large one is gray, and its countdown stands
+        out more than Codex's. Both can be read.
+        Resultata if red: the row is gray, but nothing shows that it waits for its five hours, or the countdown to their end is
+        hard to read."""
+        cards = [ud.Card(service, [ud.Window("5h", used, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
+                                   ud.Window("168h", 40, NOW + dt.timedelta(days=3), 7 * 86400)], NOW, allowed=used < 100)
+                 for service, used in (("OpenAI Codex", 99), ("Codex METU", 100))]
+        for theme in inspect_themes(ud.html_page(cards, at=NOW), CONTRAST + """
+              return Object.fromEntries([...document.querySelectorAll('.row')].map(row => {
+                const style = (s, part) => getComputedStyle(row.querySelector(s), part), page = getComputedStyle(document.body).backgroundColor;
+                return [row.classList.contains('waiting'), {
+                  same: contrast([style('.burst i', '::before').backgroundColor], [style('summary', '::before').borderLeftColor]),
+                  gray: ['.burst i', '.row-meter'].map(s => style(s).filter), digits: contrast([style('.burst').color], [page])}];
+              }));
+            """):
+            ready, waits = theme["false"], theme["true"]
+            self.assertAlmostEqual(waits["same"], 1, places=2)
+            self.assertEqual(waits["gray"], ["none", "grayscale(1)"])
+            self.assertGreater(waits["digits"], 1.5 * ready["digits"])
+            self.assertGreaterEqual(ready["digits"], 4.5)
+
+    def test_rows_of_signed_in_accounts_stand_out(self):
+        """Replicata: Codex and Claude Code are signed in to METU, whose five hours are used up. The personal Codex account can be
+        used. Look at the rows in light and in dark mode.
+        Expectata: METU's rows are tinted from one edge of the window to the other, with a strip in the color of their bar at the
+        left one. All names contrast with what is behind them, and so do the other colors that text can have beside a bar. The
+        empty parts of both bars can be told from the row. What is behind the five-hour countdown looks like the row.
+        Resultata if red: the account in use can't be told from the others, or only by its name, or its row is hard to read."""
+        cards = [dataclasses.replace(card, windows=[*card.windows, ud.Window("5h", used, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)])
+                 for card, used in ((quals.OutputQuals.codex_week("OpenAI Codex", 40), 9), (quals.OutputQuals.codex_week("Codex METU", 40), 100),
+                                    (quals.OutputQuals.claude_card("Claude METU", 40, 20), 100))]
+        for theme in inspect_themes(ud.html_page(cards, at=NOW, active={"Codex METU", "Claude METU"}), CONTRAST + """
+              // Without the scrollbar that some computers show.
+              const page = getComputedStyle(document.body).backgroundColor, width = document.documentElement.clientWidth;
+              return [...document.querySelectorAll('.row')].map(row => {
+                const {borderImageSource, borderImageOutset} = getComputedStyle(row), {left, right} = row.getBoundingClientRect();
+                const [strip = page, tint = page] = [...new Set(colors(borderImageSource))], beyond = parseFloat(borderImageOutset.split(' ').at(-1));
+                const tracks = ['.clip', '.burst i'].map(bar => getComputedStyle(row.querySelector(bar)));
+                const texts = ['--text-muted', '--stale', '--err'].map(name => tracks[0].getPropertyValue(name));
+                const ground = getComputedStyle(row.querySelector('.burst'));
+                return {active: row.classList.contains('is-active'), edges: [left - beyond, width - right - beyond],
+                        strip: contrast([page, strip], [page]), tint: contrast([page, tint], [page]),
+                        ground: contrast(['red', ground.backgroundColor, ...new Set(colors(ground.backgroundImage))], [page, tint]),
+                        track: Math.min(...tracks.map(t => contrast([page, tint, t.backgroundColor, ...new Set(colors(t.backgroundImage))], [page, tint]))),
+                        text: Math.min(...[getComputedStyle(row.querySelector('.name')).color, ...texts].map(c => contrast([c], [page, tint])))};
+              });
+            """):
+            self.assertEqual(sorted(row["active"] for row in theme), [False, True, True, True])
+            for row in theme:
+                with self.subTest(row):
+                    self.assertGreaterEqual(row["text"], 4.5)
+                    self.assertGreaterEqual(row["track"], 1.18)
+                    self.assertAlmostEqual(row["ground"], 1, places=2)
+                    self.assertEqual((row["strip"] >= 3, row["tint"] >= 1.1, row["edges"] == [0, 0]), (row["active"],) * 3)
+
+    def test_failed_row_in_use_has_the_bars_of_a_failed_row(self):
+        """Replicata: Codex is signed in to METU. Neither of the two Codex accounts can be read any more. Look at the rows in light and
+        in dark mode.
+        Expectata: the empty parts of the bars are tinted red, the same in both rows.
+        Resultata if red: the bars of the account in use have the color of its row, and only a dashed line says that it failed."""
+        read = quals.OutputQuals.codex_week("Codex METU", 35)
+        cards = [dataclasses.replace(read, service=service, error="HTTP 500") for service in ud.CODEX_LOGINS]
+        for theme in inspect_themes(ud.html_page(cards, at=NOW, active={"Codex METU"}), CONTRAST + """
+              return Array.from(document.querySelectorAll('.row :is(.clip, .burst i)'), bar => {
+                const {backgroundColor, backgroundImage} = getComputedStyle(bar);
+                luminance([getComputedStyle(document.body).backgroundColor, backgroundColor, ...new Set(colors(backgroundImage))]);
+                return [...canvas.getImageData(0, 0, 1, 1).data];
+              });
+            """):
+            self.assertEqual((len(theme), len(set(map(tuple, theme)))), (4, 1), theme)
+            red, green, blue, _ = theme[0]
+            self.assertGreater(red, max(green, blue))
+
+    def test_signed_in_account_stands_out_in_a_high_contrast_theme(self):
+        """Replicata: Codex is signed in to METU. Turn on a high-contrast theme, which replaces all colors by a few.
+        Expectata: METU's name has another background than that of the personal account. The page's own tint is gone.
+        Resultata if red: the account in use can't be told from the other one, or its row is pale on a theme's black."""
+        cards = [quals.OutputQuals.codex_week(service, 40) for service in ("OpenAI Codex", "Codex METU")]
+        rows = inspect_window(ud.html_page(cards, at=NOW, active={"Codex METU"}), """
+          return [...doc.querySelectorAll('.row')].map(row =>
+            [view.getComputedStyle(row).borderImageSource, view.getComputedStyle(row.querySelector('.name')).backgroundColor]);
+        """, "--force-high-contrast")
+        tints, backgrounds = zip(*rows)
+        self.assertEqual((set(tints), len(set(backgrounds))), ({"none"}, 2))
+
     def test_graph_marks_the_bracket_level(self):
-        """Replicata: METU's week is 75.2% used with Fable at 40% of its half, so non-Fable stands at
-        110.4%, past the orange bracket at 100%. A Codex week is on the page too. Open each row's graph.
-        Expectata: the non-Fable graph draws a horizontal line in the bracket's color at its 100% level,
-        which is 100/110.4 of the way up, across its whole width. The Fable and Codex graphs draw none.
+        """Replicata: METU's week is 75.2% used with Fable at 40% of its limit, so non-Fable stands at 55.2%, past the orange
+        bracket at 50%. A Codex week is on the page too. Open each row's graph.
+        Expectata: the non-Fable graph draws a horizontal line in the bracket's color at 50%, halfway up, across its whole
+        width. The Fable and Codex graphs draw none.
         Resultata if red: the graph doesn't show where non-Fable use starts taking Fable's quota, which
         is what the bracket on the bar above it marks."""
         cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 50)]
@@ -490,114 +750,634 @@ class DashboardQuals(unittest.TestCase):
         fable, other = (ud.BAR_META["Claude METU", name][0] for name in ("Fable weekly", "seven_day"))
         thick, level, width, color, bracket_color = rows[other]
         self.assertGreater(thick, 0)
-        self.assertAlmostEqual(level, 1 - 100 / 110.4, places=2)
+        self.assertAlmostEqual(level, 0.5, places=2)
         self.assertAlmostEqual(width, 1, places=2)
         self.assertEqual(color, bracket_color)
         self.assertEqual([rows[label][0] for label in (fable, "Codex")], [0, 0])
 
     def test_labels_stay_put_and_legible_on_the_bar(self):
         """Replicata: view bars from empty to overfull at desktop and phone widths, including one spent by other
-        models, one blocked by its short limit, an idle one and an untimed one.
+        models, one blocked by its short limit, an idle one, an untimed one, and one that couldn't be read again.
         Expectata: the percentage always starts at the left end of the bar and the countdown always ends at
         the right end, and they don't touch. The part of a label that the fill has passed contrasts with the
-        fill, the rest contrasts with the track, also on the lines of the hatching for lost quota, and the two
-        parts meet exactly where the fill ends. Ticks and the bracket pass behind the labels, whose outline has the
-        color of what is behind them: of the fill, the track or the gaps in the hatching.
-        Resultata if red: a label wanders, or can't be read while the end of the fill is passing it."""
+        fill, the rest contrasts with the track, also where the bar shows what an even pace would have used and on the
+        lines of the hatching for lost quota, and the two parts meet exactly where the fill ends. Ticks and the bracket are
+        whole right beside a label. Behind it they leave out its digits and nothing else.
+        Resultata if red: a label wanders, or can't be read while the end of the fill is passing it, or a tick runs through its
+        digits, or is cut off where there are none."""
         def codex(used, days, **state):
             reset = None if days is None else NOW + dt.timedelta(days=days, hours=23)
             return ud.Card("OpenAI Codex", [ud.Window("168h", used, reset, 7 * 86400)], NOW,
                            account_name=f"{used} {days} {state}", **state)
         cards = [codex(used, 6) for used in (0, 1, 4, 50, 88, 95, 100)]
-        cards += [codex(94, 6, allowed=False), codex(94, -4), codex(94, None),
+        cards += [codex(94, 6, allowed=False), codex(94, -4), codex(94, None), codex(94, 0), codex(1, 1, error="HTTP 500"),
                   ud.Card("Claude Duet", [ud.Window("credit", 5, None, edit_value="25/500")], NOW),
                   quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.claude_card("Claude plan", 100, 4)]
         count, wrong = inspect_page(cards, CONTRAST + r"""
           const wrong = [], rows = document.querySelectorAll('.row');
+          // How far the characters of a label reach above and below their baseline.
+          canvas.font = `500 12px ${getComputedStyle(document.body).fontFamily}`;
+          const {actualBoundingBoxAscent: up, actualBoundingBoxDescent: down} = canvas.measureText('0123456789dhms%');
           for (const width of [550, 218]) for (const row of rows) {
             const complain = (...what) => wrong.push([row.querySelector('.name').innerText.trim(), width, ...what]);
             row.querySelector('.row-meter').style.width = width + 'px';
             const track = row.querySelector('.clip'), fill = row.querySelector('.fill');
             const bar = track.getBoundingClientRect(), edge = fill.getBoundingClientRect().right;
             const lost = getComputedStyle(track, '::before'), hatched = bar.right - parseFloat(lost.width);
+            const bare = getComputedStyle(track).backgroundColor, due = row.querySelector('.due');
+            // An element as wide as a calculated length measures it.
+            const size = (css, parent) => {
+              const probe = parent.appendChild(document.createElement('div'));
+              probe.style.cssText = `position:absolute;width:${css}`;
+              const {width} = probe.getBoundingClientRect();
+              probe.remove();
+              return width;
+            };
             const [pct, clock] = ['.pct', '.reset'].map(s => {
               const label = row.querySelector('.row-meter ' + s), box = label.getBoundingClientRect();
               const text = document.createRange();
               text.selectNodeContents(label);
-              // Where a copy starts and ends, once cut. An element as wide as the cut measures it.
-              const span = copy => {
-                const left = box.left + parseFloat(copy.left), width = parseFloat(copy.width);
-                const [, , right, , cutLeft] = copy.clipPath.match(/calc\(.*?\)|[-\w.%]+/g);
-                const [a, b] = [cutLeft, right].map(cut => {
-                  const probe = label.appendChild(document.createElement('div'));
-                  probe.style.cssText = `position:absolute;width:${cut.replaceAll('100%', width + 'px')}`;
-                  const size = Math.min(probe.getBoundingClientRect().width, width);
-                  probe.remove();
-                  return size;
-                });
-                return [left + a, Math.max(left + a, left + width - b)];
-              };
-              const words = text.getBoundingClientRect();
-              for (const mark of row.querySelectorAll('.now, .ghost, .fable-limit'))
-                if (Number(getComputedStyle(label).zIndex) <= Number(getComputedStyle(mark).zIndex)) complain(s, 'under', mark.className);
-              for (const [pseudo, behind] of [['::before', track], ['::after', fill]]) {
-                const copy = getComputedStyle(label, pseudo), [from, to] = span(copy);
-                const start = box.left + parseFloat(copy.left), within = x => Math.max(start, Math.min(x, start + parseFloat(copy.width)));
-                const due = pseudo === '::before' ? [within(edge), within(Infinity)] : [start, within(edge)];
-                if (!copy.content.startsWith(JSON.stringify(label.innerText))) complain(s, pseudo, copy.content);
-                if (Math.abs(start + parseFloat(copy.paddingLeft) - words.left) > .6) complain(s, pseudo, 'off by', start + 6 - words.left);
-                // Every color that the copy lies on. The gaps in the hatching are the one closest to the track.
-                const bare = getComputedStyle(behind).backgroundColor, on = [[bare]];
-                if (pseudo === '::before' && to > Math.max(from, hatched))
-                  on.unshift(...colors(lost.backgroundImage).map(c => [bare, c]).sort((a, b) => contrast([bare], a) - contrast([bare], b)));
-                if (Math.min(...on.map(under => contrast([copy.color], under))) < 4.5) complain(s, pseudo, 'contrast');
-                if (contrast([copy.webkitTextStrokeColor], on[0]) > 1.01 || !parseFloat(copy.webkitTextStrokeWidth)
-                    || copy.paintOrder !== 'stroke') complain(s, pseudo, 'outline', copy.webkitTextStrokeColor);
-                if (to - from > .6 || due[1] - due[0] > .6)
-                  if (Math.max(Math.abs(from - due[0]), Math.abs(to - due[1])) > .6) complain(s, pseudo, 'cut', from, to, due);
-              }
+              const words = text.getBoundingClientRect(), style = getComputedStyle(label);
+              if (style.color !== 'rgba(0, 0, 0, 0)' || style.webkitBackgroundClip !== 'text') complain(s, 'has another color');
+              const [, on, stop, off] = style.backgroundImage.match(/^linear-gradient\(90deg, (\w+\([^)]*\)) (.+), (\w+\([^)]*\)) 0px\)$/);
+              const turn = box.left + Math.min(size(stop, label), box.width), end = Math.max(box.left, Math.min(edge, box.right));
+              if (Math.abs(turn - end) > .6) complain(s, 'turns at', turn, end);
+              if (words.left < turn && contrast([on], [getComputedStyle(fill).backgroundColor]) < 4.5) complain(s, 'contrast on the fill');
+              const under = [[bare], ...(due ? [[bare, getComputedStyle(due).backgroundColor]] : []),
+                             ...(words.right > hatched ? colors(lost.backgroundImage).map(c => [bare, c]) : [])];
+              if (words.right > turn && Math.min(...under.map(layers => contrast([off], layers))) < 4.5) complain(s, 'contrast beside the fill');
               return words;
             });
             for (const gap of [pct.left - bar.left, bar.right - clock.right]) if (gap < 3 || gap > 9) complain('gap', gap);
             if (clock.left - pct.right < 6) complain('touching');
+            row.scrollIntoView({block: 'center'});
+            const {top} = track.getBoundingClientRect(), probe = row.querySelector('.reset').appendChild(document.createElement('span'));
+            probe.style.display = 'inline-block';
+            const baseline = probe.getBoundingClientRect().bottom - top, [first, last] = [baseline - up, baseline + down];
+            probe.remove();
+            if (first < 6 || last > 18) complain('the characters are at', first, last);
+            for (const mark of row.querySelectorAll('.now, .ghost, .fable-limit')) {
+              // A mark like this one, moved along the bar.
+              const moved = mark.parentElement.appendChild(document.createElement('div')), ends = getComputedStyle(mark);
+              for (const [x, whole] of [[pct.left, false], [pct.right, false], [pct.right + 8, true],
+                                        [clock.left - 8, true], [clock.left, false], [clock.right, false]]) {
+                moved.style.cssText = `position:absolute;inset:${ends.top} auto ${ends.bottom} ${x - bar.left - 1}px;width:2px;pointer-events:auto`;
+                const shows = [-2, 1, first - 3, first - 1, 12, last + 1, last + 3, 23, 26]
+                  .map(y => document.elementsFromPoint(x, top + y).includes(moved));
+                if (shows.join() !== [true, true, true, whole, whole, whole, true, true, true].join()) complain('a mark at', x, whole, shows);
+              }
+              moved.remove();
+            }
           }
           return [rows.length, wrong];
         """)
-        self.assertEqual([count, wrong], [15, []])
+        self.assertEqual([count, wrong], [17, []])
+
+    def test_page_uses_the_window(self):
+        """Replicata: open the dashboard with ten bars in a window 1280 × 1220 pixels in size, open two graphs, and make the
+        window narrower and wider.
+        Expectata: everything fits without scrolling, the graph of waste at the foot too. Each closed row takes at most 44 pixels,
+        with its name, its signs and its bar beside each other. All bars start and end at the same places, and take more than half
+        of the window. The five hours are above the right end of the bar, a thin bar that ends where the large one does. The signs
+        that sort by either countdown are above the ends of these countdowns. That's still so when the window is 960 pixels wide,
+        half of a common screen. On a phone the large bar is as wide as the row, each kind of sign has a column of its own, and a row
+        takes at most 72 pixels, so that every name is on one line. Nothing sticks out sideways at any width, and on anything wider than a
+        phone the labels on a large bar leave more than half of it free for the ticks.
+        Resultata if red: the page wastes the window, so the graphs push each other out of sight, or the ticks are behind the
+        labels."""
+        week = quals.OutputQuals.codex_week
+        cards = [ud.Card("Claude plan", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW), ud.Card("Claude METU", ud.parse_claude(quals.METU_FIXTURE)[0], NOW),
+                 ud.Card("Antigravity", ud.parse_antigravity(AGY_FIXTURE)[0], NOW), week("OpenAI Codex", 35), week("Codex METU", 38),
+                 ud.Card("GitHub Copilot", ud.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW), ud.Card("Claude Duet", [ud.Window("credit", 43.9, None)], NOW)]
+        today = int(NOW.timestamp() // 86400)
+        waste = {c.service: {w.name: {today - 5: 0.1, today: 0.2} for w in c.windows if not w.burst} for c in cards[:-1]}
+        wide, middle, narrow, height, spill, crowded = inspect_window(ud.html_page(cards, at=NOW, waste=waste), """
+          const box = e => e.getBoundingClientRect(), all = s => [...doc.querySelectorAll('.row ' + s)].map(box);
+          const edges = boxes => [...new Set(boxes.map(b => [b.left, b.right].map(Math.round).join()))];
+          const facts = width => {
+            at(width, 1220);
+            const bars = all('.row-meter'), bursts = all('.burst i'), heads = all('.row-head');
+            return {rows: [...doc.querySelectorAll('.row')].map(row => box(row).height), share: bars[0].width / width,
+                    edges: [edges(bars), edges(bursts)],
+                    signs: ['.reset-credit', '.row-head .switch'].map(s => new Set(all(s).map(b => Math.round(b.left))).size),
+                    sorts: [['reset', bars], ['burst', all('.burst time')]].map(([key, [{right}]]) =>
+                      right - box(doc.querySelector(`[data-sort=${key}] svg`)).right),
+                    line: bars.every((b, i) => heads[i].right <= b.left),
+                    above: bars.every((b, i) => bursts[i].bottom <= b.top && Math.abs(bursts[i].right - b.right) < 1)};
+          };
+          const wide = facts(1280), middle = facts(960), narrow = facts(390), spill = [], crowded = [];
+          for (let width = 320; width <= 1720; width += 10) {
+            at(width, 1220);
+            if (doc.documentElement.scrollWidth > width) spill.push(width);
+            const [bar, ...labels] = ['.row-meter', '.pct', '.reset'].map(s => Math.max(...all(s).map(b => b.width)));
+            if (width > 450 && labels[0] + labels[1] >= bar / 2) crowded.push([width, labels, bar]);
+          }
+          at(1280, 1220);
+          for (const i of [0, 8]) doc.querySelectorAll('.row details.trend')[i].open = true;
+          return [wide, middle, narrow, doc.documentElement.scrollHeight, spill, crowded];
+        """)
+        self.assertEqual((len(wide["rows"]), wide["line"], middle["line"]), (10, True, True))
+        self.assertEqual([size["above"] for size in (wide, middle, narrow)], [True] * 3)
+        self.assertLessEqual(max(wide["rows"] + middle["rows"]), 44)
+        self.assertLessEqual(max(narrow["rows"]), 72)
+        self.assertEqual(wide["signs"] + narrow["signs"], [1, 1, 1, 1])
+        for gap in wide["sorts"] + middle["sorts"] + narrow["sorts"]:
+            self.assertTrue(0 <= gap <= 12, gap)
+        self.assertGreater(wide["share"], 0.5)
+        self.assertGreater(narrow["share"], 0.75)
+        self.assertEqual([len(e) for e in (*wide["edges"], *narrow["edges"])], [1, 1, 1, 1])
+        self.assertLessEqual(height, 1220)
+        self.assertEqual((spill, crowded), ([], []))
+
+    def test_names_break_only_between_words(self):
+        """Replicata: open the dashboard on phones of all widths, with a bar of every kind and some extra usage.
+        Expectata: a name can take several lines, but each of its words is in one piece.
+        Resultata if red: "Antigravity" ends with a single letter on a line of its own."""
+        cards = [ud.Card("Claude plan", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW, benefits=ud.Benefits(extra="$27.75", cap=" / $100")),
+                 ud.Card("Claude METU", ud.parse_claude(quals.METU_FIXTURE)[0], NOW), quals.OutputQuals.codex_week("OpenAI Codex", 35),
+                 ud.Card("Antigravity", ud.parse_antigravity(AGY_FIXTURE)[0], NOW),
+                 ud.Card("GitHub Copilot", ud.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW)]
+        words, broken = inspect_window(ud.html_page(cards, at=NOW), r"""
+          const broken = [];
+          let words = 0;
+          for (let width = 320; width <= 430; width++) {
+            at(width, 1220);
+            for (const name of doc.querySelectorAll('.row .name')) {
+              const texts = doc.createTreeWalker(name, NodeFilter.SHOW_TEXT);
+              while (texts.nextNode()) for (const {0: word, index} of texts.currentNode.data.matchAll(/\S+/g)) {
+                const piece = doc.createRange();
+                piece.setStart(texts.currentNode, index);
+                piece.setEnd(texts.currentNode, index + word.length);
+                if (new Set(Array.from(piece.getClientRects(), box => box.top)).size > 1) broken.push([width, word]);
+                words++;
+              }
+            }
+          }
+          return [words, broken];
+        """)
+        self.assertGreater(words, 1000)
+        self.assertEqual(broken, [])
+
+    def test_tab_goes_from_left_to_right(self):
+        """Replicata: open the dashboard in a wide window and press Tab again and again.
+        Expectata: it goes along the signs above the rows, and then along each row, from one right end to the next.
+        Resultata if red: the frame around the control that has the focus jumps back and forth."""
+        card = ud.Card("Claude plan", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW - dt.timedelta(minutes=1))
+        lines = inspect_window(ud.html_page([card], at=NOW), """
+          at(1280, 800);
+          doc.querySelectorAll('button').forEach(b => b.disabled = false);
+          return Array.from(doc.querySelectorAll('.sort, .row'), line => Array.from(
+            line.querySelectorAll('button, [tabindex="0"]')).filter(stop => stop.checkVisibility())
+            .map(stop => Math.round(stop.getBoundingClientRect().right)));
+        """)
+        self.assertGreaterEqual(min(map(len, lines)), 4)
+        for line in lines:
+            self.assertEqual(line, sorted(line))
+
+    def test_five_hours_of_a_signed_out_account_are_gray(self):
+        """Replicata: Claude has used some of its five hours. Then its login runs out.
+        Expectata: the small bar is as gray and as faint as the name in its row.
+        Resultata if red: a bar in full color, with a running countdown, looks like quota that can be used now."""
+        read = ud.Card("Claude plan", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW)
+        out = ud.merged(read, ud.Card("Claude plan", [], NOW, error="401", sign_in="claude auth login"))
+        for row in inspect_page([out], """
+          return Array.from(document.querySelectorAll('.row'), row => ['.row-head', '.burst i', '.burst time'].map(s => {
+            const {filter, opacity} = getComputedStyle(row.querySelector(s));
+            return [filter, Number(opacity)];
+          }));
+        """):
+            self.assertEqual(row, [row[0]] * 3)
+            self.assertEqual(row[1][0], "grayscale(1)")
+            self.assertLess(row[1][1], 1)
+
+    def test_only_the_bar_of_a_failed_row_has_a_dashed_frame(self):
+        """Replicata: both Codex weeks are 97% used. The personal account can't be read any more, METU can. Open the dashboard,
+        first as usual, and then with a high-contrast theme on, which replaces all colors by a few.
+        Expectata: Codex's bar has a dashed frame, both times, which neither the fill nor the five hours cover. METU Codex's never
+        has.
+        Resultata if red: an old reading looks like one that was just made."""
+        read = quals.OutputQuals.codex_week("Codex METU", 97)
+        page = ud.html_page([dataclasses.replace(read, service="OpenAI Codex", error="HTTP 500"), read], at=NOW)
+        for flags in ([], ["--force-high-contrast"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(inspect_window(page, """
+                  return [1280, 390].map(width => {
+                    at(width, 800);
+                    return Object.fromEntries(Array.from(doc.querySelectorAll('.row'), row => {
+                      // A fill is inside its bar's border, but over the outline if that has a negative offset.
+                      const bar = row.querySelector('.clip'), {borderTopStyle, outlineStyle, outlineOffset, outlineWidth} = view.getComputedStyle(bar);
+                      const [offset, line] = [outlineOffset, outlineWidth].map(parseFloat);
+                      const room = bar.getBoundingClientRect().top - row.querySelector('.burst').getBoundingClientRect().bottom;
+                      return [row.querySelector('.name').innerText.trim(),
+                              borderTopStyle === 'dashed' || outlineStyle === 'dashed' && offset >= 0 && offset + line <= room];
+                    }));
+                  });
+                """, *flags), [{"Codex": True, "METU Codex": False}] * 2)
+
+    def test_hatching_has_the_color_of_a_high_contrast_theme(self):
+        """Replicata: METU's week is 75.2% used, with Fable at 40% of its limit. Look at its two bars, first as usual, and then
+        with a high-contrast theme on, which replaces all colors by a few.
+        Expectata: as usual, each bar's hatching has the other one's color. With the theme, both have the theme's.
+        Resultata if red: on a theme's black, the hatching of one bar is dark orange and hard to see."""
+        page = ud.html_page([quals.OutputQuals.claude_card("Claude METU", 75.2, 40)], at=NOW)
+        usual, themed = ({*inspect_window(page, """
+          return Array.from(doc.querySelectorAll('.row .clip'), track => view.getComputedStyle(track, '::before').backgroundImage);
+        """, *flags)} for flags in ([], ["--force-high-contrast"]))
+        self.assertEqual((len(usual), len(themed)), (2, 1))
+        self.assertTrue(usual.isdisjoint(themed))
+
+    def test_high_contrast_theme_fades_no_words(self):
+        """Replicata: Claude's week is used up. METU's login has ended. Codex has no five-hour limit. Turn a high-contrast theme on.
+        Expectata: all words and numbers in the rows are at full strength.
+        Resultata if red: the name of the account that waits for a login is hard to read for someone who needs such a theme."""
+        windows = [ud.Window("five_hour", 41, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
+                   ud.Window("seven_day", 100, NOW + dt.timedelta(hours=36), 7 * 86400)]
+        cards = [ud.Card("Claude plan", windows, NOW), quals.OutputQuals.codex_week("OpenAI Codex", 35),
+                 ud.Card("Claude METU", windows, NOW, error="401", sign_in="claude auth login")]
+        full, faded = inspect_window(ud.html_page(cards, at=NOW), """
+          at(1280, 800);
+          const words = Array.from(doc.querySelectorAll('.row *')).filter(
+            e => e.checkVisibility() && Array.from(e.childNodes).some(n => n.nodeType === 3 && n.data.trim()));
+          const strength = e => e ? view.getComputedStyle(e).opacity * strength(e.parentElement) : 1;
+          return [true, false].map(full => words.filter(e => (strength(e) === 1) === full).map(e => e.outerHTML));
+        """, "--force-high-contrast")
+        self.assertGreater(len(full), 12)
+        self.assertEqual(faded, [])
+
+    def test_tick_of_a_fresh_reading_has_clean_edges(self):
+        """Replicata: open the dashboard in a window 1280 pixels wide. Look at a bar five minutes after its reading.
+        Expectata: the translucent tick, a third of a pixel further on, doesn't stick out beside the solid one.
+        Resultata if red: some ticks have a pale seam on their right side, and others don't."""
+        solid, translucent = inspect_window(ud.html_page([quals.OutputQuals.codex_week("OpenAI Codex", 90)], at=NOW), REACH + """
+          at(1280, 800, 300);
+          return ['.now', '.ghost'].map(s => reach(doc.querySelector(s)));
+        """)
+        self.assertNotEqual(sum(solid[::2]) / 2, sum(translucent[::2]) / 2)
+        self.assertLessEqual(solid[0], translucent[0])
+        self.assertLessEqual(translucent[2], solid[2])
+
+    def test_both_ticks_show_while_a_reading_is_fresh(self):
+        """Replicata: open the dashboard right after a reading, when both ticks are at the same place. Then point at the ends of
+        the ticks, above and below the bar.
+        Expectata: the translucent tick sticks out beyond the solid one at both ends, where its tooltip opens.
+        Resultata if red: the time that it is now can't be told from that of the reading until one tick has left the other."""
+        solid, translucent, hit = inspect_window(ud.html_page([quals.OutputQuals.codex_week("OpenAI Codex", 90)], at=NOW), REACH + """
+          at(1280, 800);
+          const [solid, ghost] = ['.now', '.ghost'].map(s => doc.querySelector(s)), [left, top, right, bottom] = reach(ghost);
+          return [reach(solid), reach(ghost), [top + 1, bottom - 1].map(y => doc.elementFromPoint((left + right) / 2, y) === ghost)];
+        """)
+        self.assertAlmostEqual(sum(solid[::2]) / 2, sum(translucent[::2]) / 2, places=1)
+        self.assertGreaterEqual(min(solid[1] - translucent[1], translucent[3] - solid[3]), 1.5)
+        self.assertEqual(hit, [True, True])
+
+    def test_used_up_week_is_what_its_row_waits_for(self):
+        """Replicata: Claude's week is used up, with a day and a half to go. Its five hours are at 41%, with an hour to go. METU's are
+        used up as well as its week. Look at both rows in light and in dark mode.
+        Expectata: their thin bars are as gray as the large ones, and the countdowns beside these look the same on both rows. The one
+        to the end of the week is easier to read.
+        Resultata if red: the only color and the clearest digits on a row say that the account is back in an hour."""
+        cards = [ud.Card(service, [ud.Window("five_hour", used, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
+                                   ud.Window("seven_day", 100, NOW + dt.timedelta(hours=36), 7 * 86400)], NOW)
+                 for service, used in (("Claude plan", 41), ("Claude METU", 100))]
+        for theme in inspect_themes(ud.html_page(cards, at=NOW), CONTRAST + """
+              const page = getComputedStyle(document.body).backgroundColor;
+              return [...document.querySelectorAll('.row')].map(row => {
+                const style = s => getComputedStyle(row.querySelector(s)), small = style('.burst time');
+                const long = colors(style('.reset').backgroundImage)[0];
+                // What is fainter is seen as if through a veil of the page's color.
+                const veil = `color-mix(in srgb, ${page} ${100 - 100 * small.opacity}%, transparent)`;
+                return {gray: ['.burst i', '.row-meter'].map(s => style(s).filter), digits: [small.color, small.fontWeight],
+                        small: contrast([page, small.color, veil], [page]),
+                        large: contrast([long], [style('.fill').backgroundColor])};
+              });
+            """):
+            self.assertEqual(len(theme), 2)
+            self.assertEqual(*(row["digits"] for row in theme))
+            for row in theme:
+                self.assertEqual(row["gray"], ["grayscale(1)"] * 2)
+                self.assertGreater(row["large"], row["small"])
+
+    def test_used_up_bar_is_no_empty_one(self):
+        """Replicata: Codex's week is used up. METU Codex's is halfway through, and 10% of it is used. Look at both bars in light and
+        in dark mode.
+        Expectata: the gray of the full bar is easy to tell from that of an empty one, and from the pale stretch between METU's fill
+        and its tick.
+        Resultata if red: in dark mode 100% looks like 0%, and in either mode like what waits to be used."""
+        week = quals.OutputQuals.codex_week
+        half = ud.Card("Codex METU", [ud.Window("168h", 10, NOW + dt.timedelta(hours=84), 7 * 86400)], NOW)
+        for empty, pale in inspect_themes(ud.html_page([half, week("OpenAI Codex", 100)], at=NOW), CONTRAST + """
+              const color = s => getComputedStyle(document.querySelector(s)).backgroundColor;
+              const full = [color('.is-exhausted .fill')], track = [color('.row:not(.is-exhausted) .clip')];
+              return [contrast(full, track), contrast(full, [...track, color('.row:not(.is-exhausted) .due')])];
+            """):
+            self.assertGreaterEqual(empty, 1.9)
+            self.assertGreaterEqual(pale, 1.2)
+
+    def test_reason_for_a_failure_is_beside_its_own_bar(self):
+        """Replicata: two accounts could not be read. Open the first one's row, in a wide window and on a phone.
+        Expectata: the reason is closer to the bar above it than to the next row.
+        Resultata if red: it looks like the next account's."""
+        cards = [ud.Card(service, [], NOW, error="HTTP 500") for service in ("OpenAI Codex", "Codex METU")]
+        for above, below in inspect_window(ud.html_page(cards, at=NOW), """
+          const box = e => e.getBoundingClientRect(), [row, next] = doc.querySelectorAll('.row');
+          row.querySelector('.trend').open = true;
+          return [1280, 390].map(width => {
+            at(width, 800);
+            const reason = box(row.querySelector('.diagnostic'));
+            return [reason.top - box(row.querySelector('.row-meter')).bottom, box(next.querySelector('.name')).top - reason.bottom];
+          });
+        """):
+            self.assertGreaterEqual(above, 4)
+            self.assertLess(above, below)
+
+    def test_a_row_has_one_baseline(self):
+        """Replicata: open the dashboard in a wide window and on a phone.
+        Expectata: in the wide window the letters and digits of a row's name, its signs and its large bar stand on one line, and the
+        five hours are above it. On the phone the large bar is below the rest, and what is on it has a line of its own.
+        Resultata if red: a row looks crooked."""
+        card = ud.Card("Claude plan", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW)
+        wide, phone = inspect_window(ud.html_page([card], at=NOW), """
+          // An empty box beside a text has its lower edge on the text's baseline.
+          function baseline(selector) {
+            const texts = doc.createTreeWalker(doc.querySelector(selector), NodeFilter.SHOW_TEXT);
+            while (!texts.nextNode().data.trim());
+            const line = doc.createElement('span'), box = doc.createElement('span'), text = texts.currentNode;
+            box.style.display = 'inline-block';
+            text.replaceWith(line);
+            line.append(text, box);
+            return box.getBoundingClientRect().bottom;
+          }
+          return [1280, 390].map(width => {
+            at(width, 800);
+            return ['.burst', '.name', '.reset-credit', '.extra-usage', '.pct', '.reset'].map(baseline);
+          });
+        """)
+        for line in (wide[1:], phone[1:4], phone[4:]):
+            self.assertLess(max(line) - min(line), 0.5, line)
+        self.assertLess(wide[0], wide[1] - 12)
+        self.assertLess(phone[0], phone[4] - 12)
+
+    def test_marks_end_before_the_next_bar(self):
+        """Replicata: open the dashboard on phones of three sizes, with two Claude accounts. The ticks of one are below its five
+        hours.
+        Expectata: the ticks and the bracket stick out of their bar. The end of a tick is behind the five hours where it reaches
+        them, that of the bracket never, and no mark reaches the next row's five hours.
+        Resultata if red: a mark looks like a notch in another bar, or runs through a countdown, or the bracket has lost an arm."""
+        cards = [ud.Card(service, ud.parse_claude(fixture)[0], NOW - dt.timedelta(minutes=1))
+                 for service, fixture in (("Claude plan", CLAUDE_FIXTURE), ("Claude METU", quals.METU_FIXTURE))]
+        rows = inspect_window(ud.html_page(cards, at=NOW), """
+          const box = e => e.getBoundingClientRect();
+          // The bracket can be hit beside its line, too.
+          const drawn = e => ({...box(e).toJSON(), right: box(e).right - (parseFloat(view.getComputedStyle(e, '::before').right) || 0)});
+          return [360, 390, 430].flatMap(width => {
+            at(width, 1220);
+            return Array.from(doc.querySelectorAll('.row'), row => {
+              row.scrollIntoView({block: 'center'});
+              const five = row.querySelector('.burst'), [bar, above] = [row.querySelector('.row-meter'), five].map(box);
+              const next = row.nextElementSibling ? box(row.nextElementSibling.querySelector('.burst')).top : Infinity;
+              return ['.now', '.ghost', '.fable-limit'].flatMap(kind => Array.from(row.querySelectorAll(kind), drawn).map(mark => ({
+                kind, beside: mark.right <= above.left || above.right <= mark.left,
+                behind: five.contains(doc.elementFromPoint((mark.left + mark.right) / 2, mark.top + 1)),
+                ends: [mark.top < bar.top, bar.bottom < mark.bottom, mark.bottom <= next]
+              })));
+            });
+          });
+        """)
+        marks = [mark for row in rows for mark in row]
+        self.assertEqual({(mark["kind"], mark["beside"]) for mark in marks},
+                         {(".now", True), (".now", False), (".ghost", True), (".ghost", False), (".fable-limit", True)})
+        for mark in marks:
+            self.assertEqual((mark["behind"], mark["ends"]), (not mark["beside"], [True] * 3), mark)
+
+    def test_five_hours_leave_room_for_the_signs(self):
+        """Replicata: on phones of two sizes, press the lower edge of each sign on a row: the free resets, the extra usage, the switch.
+        Expectata: each press lands on its sign.
+        Resultata if red: a finger on the switch sets the alarm of the five hours, which are right below it."""
+        card = ud.Card("Claude plan", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW, benefits=ud.Benefits(resets=2, extra="$1,234.56"))
+        presses = inspect_window(ud.html_page([card], at=NOW), """
+          return [390, 344].flatMap(width => {
+            at(width, 800);
+            return Array.from(doc.querySelectorAll('.row-head .benefits-badge'), sign => {
+              const content = doc.createRange();
+              content.selectNodeContents(sign);
+              const {left, right, bottom} = content.getBoundingClientRect();
+              return [sign.className, sign.contains(doc.elementFromPoint((left + right) / 2, bottom - 1))];
+            });
+          });
+        """)
+        self.assertEqual(len({kind for kind, _ in presses}), 3)
+        self.assertEqual([kind for kind, hit in presses if not hit], [])
+
+    def test_readout_covers_no_bar(self):
+        """Replicata: open the graph of the first row and move the mouse along it. Do that again in a window that ends right below
+        the graph. Then slide a finger along it on a touch screen, and again once the graph's upper edge is at the window's.
+        Expectata: the readout for the mouse is on none of the bars. That for the finger is above the graph, where no hand
+        hides it. Neither is ever cut off by the window.
+        Resultata if red: the readout hides the numbers that it belongs to, or can't be read itself."""
+        week = quals.OutputQuals.codex_week
+        page = ud.html_page([week("OpenAI Codex", 35), week("Codex METU", 38)], at=NOW)
+        checks = """
+          const box = e => e.getBoundingClientRect(), row = doc.querySelector('.row'), plot = row.querySelector('.plot');
+          const read = share => {
+            const {left, width} = box(plot);
+            plot.dispatchEvent(new view.PointerEvent('pointermove', {pointerType: 'mouse', clientX: left + share * width}));
+            return box(plot.querySelector('.callout'));
+          };
+          const reads = () => [0, .3, .6, 1].map(read);
+          const overlap = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+          const visible = () => reads().every(({top, bottom}) => 0 <= top && bottom <= view.innerHeight);
+          row.querySelector('.trend').open = true;
+          at(1280, 800);
+          const bars = [...doc.querySelectorAll('.row-meter, .burst')].map(box);
+          const free = reads().every(r => !bars.some(bar => overlap(r, bar))), above = reads().every(r => r.bottom <= box(plot).top);
+          const fits = [visible()];
+          at(1280, box(plot).bottom + 5);
+          fits.push(visible());
+          view.scrollTo(0, box(plot).top);
+          return [free, above, [...fits, visible(), view.scrollY > 0]];
+        """
+        # Chrome's name for a screen whose main pointer can't hover.
+        (mouse_free, _, mouse_fits), (_, finger_above, finger_fits) = (
+            inspect_window(page, checks, *flags) for flags in ([], ["--blink-settings=primaryHoverType=1"]))
+        self.assertTrue(mouse_free)
+        self.assertTrue(finger_above)
+        self.assertEqual((mouse_fits, finger_fits), ([True] * 4, [True] * 4))
+
+    def test_week_before_is_easier_to_see_than_the_days(self):
+        """Replicata: open the graph of Codex, whose last week is known too, in light mode and in dark mode.
+        Expectata: in both, the line of the week before stands out more than the lines between the days.
+        Resultata if red: a line that says something fades behind the paper that it's drawn on."""
+        card = quals.OutputQuals.codex_week("OpenAI Codex", 35)
+        start = ud.window_start(card.windows[0]).timestamp()
+        before = {ud.history_key(card, card.windows[0]): [[(start, 0), (start + 6 * 86400, 80)]]}
+        for week, days in inspect_themes(ud.html_page([card], at=NOW, previous=before), CONTRAST + """
+          const style = s => getComputedStyle(document.querySelector(s)), paper = getComputedStyle(document.body).backgroundColor;
+          const {stroke, opacity} = style('.previous'), line = colors(style('.plot').backgroundImage).at(-1);
+          return [stroke.replace('rgb(', 'rgba(').replace(')', `, ${opacity})`), line].map(color => contrast([paper], [paper, color]));
+        """):
+            self.assertGreater(days, 1.05)
+            self.assertGreater(week, days)
 
     def test_rows_footer_and_duet_field_have_room(self):
-        """Replicata: open the dashboard with a Codex row and a Duet row, and start editing Duet's amount.
-        Expectata: a gap between each label and its bar, a line with space on both sides between the rows and the foot of
-        the page, and a field wide enough for an amount such as 219.50/500.
+        """Replicata: open the dashboard with a Codex row and a Duet row, in a wide window and on a phone, and start editing Duet's
+        amount.
+        Expectata: a gap between each label and its bar, which is beside it in the wide window and below it on the phone, a line
+        with space on both sides between the rows and the foot of the page, and a field wide enough for an amount such as
+        219.50/500.
         Resultata if red: labels sit on their bars, the foot runs into the last row, or the amount being typed is cut off."""
         cards = [quals.OutputQuals.codex_week("OpenAI Codex", 35),
                  ud.Card("Claude Duet", [ud.Window("credit", 43.9, None, edit_value="219.50/500")], NOW)]
-        gap, line, color, background, above, below, text, field = inspect_page(cards, """
-          const box = e => e.getBoundingClientRect(), rows = [...document.querySelectorAll('.row')];
-          const footer = document.querySelector('footer'), button = document.querySelector('.duet-btn');
+        for gap, line, color, background, above, below, text, field in inspect_window(ud.html_page(cards, at=NOW), """
+          const box = e => e.getBoundingClientRect(), rows = [...doc.querySelectorAll('.row')];
+          const footer = doc.querySelector('footer'), button = doc.querySelector('.duet-btn');
           button.disabled = false;
           button.click();
-          const input = document.querySelector('.duet-input');
-          return [Math.min(...rows.map(r => box(r.querySelector('.row-meter')).top - box(r.querySelector('.row-head')).bottom)),
-                  parseFloat(getComputedStyle(footer).borderTopWidth), getComputedStyle(footer).borderTopColor,
-                  getComputedStyle(document.body).backgroundColor,
-                  box(footer).top - box(rows.at(-1)).bottom, box(footer.firstElementChild).top - box(footer).top,
-                  input.scrollWidth, input.clientWidth];
-        """)
-        self.assertGreaterEqual(gap, 4)
-        self.assertGreaterEqual(line, 1)
-        self.assertNotIn(color, (background, "rgba(0, 0, 0, 0)"))
-        self.assertGreaterEqual(min(above, below), 12)
-        self.assertLessEqual(text, field)
+          const input = doc.querySelector('.duet-input');
+          return [[1280, 'left', 'right'], [390, 'top', 'bottom']].map(([width, start, end]) => {
+            at(width, 800);
+            return [Math.min(...rows.map(r => box(r.querySelector('.row-meter'))[start] - box(r.querySelector('.row-head'))[end])),
+                    parseFloat(view.getComputedStyle(footer).borderTopWidth), view.getComputedStyle(footer).borderTopColor,
+                    view.getComputedStyle(doc.body).backgroundColor,
+                    box(footer).top - box(rows.at(-1)).bottom, box(footer.firstElementChild).top - box(footer).top,
+                    input.scrollWidth, input.clientWidth];
+          });
+        """):
+            self.assertGreaterEqual(gap, 4)
+            self.assertGreaterEqual(line, 1)
+            self.assertNotIn(color, (background, "rgba(0, 0, 0, 0)"))
+            self.assertGreaterEqual(min(above, below), 12)
+            self.assertLessEqual(text, field)
 
     def test_used_up_bar_is_faded(self):
         """Replicata: open the dashboard with Codex at 99% of its week, and again at 100%.
-        Expectata: at 100% the bar's color is closer to that of an empty one.
+        Expectata: at 100% the bar's color is closer to that of an empty one. It's gray, too.
         Resultata if red: a quota that is used up looks like one that still has something left."""
-        usable, used_up = (inspect_page([quals.OutputQuals.codex_week("OpenAI Codex", used)], CONTRAST + """
-          return contrast(...['.fill', '.clip'].map(s => [getComputedStyle(document.querySelector(s)).backgroundColor]));
+        (usable, colored), (used_up, gray) = (inspect_page([quals.OutputQuals.codex_week("OpenAI Codex", used)], CONTRAST + """
+          return [contrast(...['.fill', '.clip'].map(s => [getComputedStyle(document.querySelector(s)).backgroundColor])),
+                  getComputedStyle(document.querySelector('.row-meter')).filter];
         """) for used in (99, 100))
         self.assertLess(used_up, usable)
+        self.assertEqual((colored, gray), ("none", "grayscale(1)"))
+
+    def test_buttons_stay_legible_under_the_mouse(self):
+        """Replicata: METU's login has run out, and the personal account can be switched to. Move the mouse over the button that
+        signs METU in again and over the one that switches. Do it again after both have failed.
+        Expectata: both icons always contrast with what is behind them. The mouse changes the buttons, and so does the failure.
+        Resultata if red: the icon that says what the button does vanishes just before the click. Or a button that failed looks as if
+        nobody had clicked it (seen Dec 24)."""
+        cards = [ud.Card("Claude METU", [], NOW, error="401", sign_in="claude auth login"), quals.OutputQuals.codex_week("OpenAI Codex", 35)]
+        page = ud.html_page(cards, at=NOW, active={"Codex METU"}).replace(":hover", ".hovered")
+        dom = browser_dom(page, NOW, "<output></output><script>" + CONTRAST + """
+          const look = button => {
+            const {color, backgroundColor} = getComputedStyle(button), page = getComputedStyle(document.body).backgroundColor;
+            return [contrast([page, backgroundColor, color], [page, backgroundColor]), backgroundColor, color];
+          };
+          document.querySelector('output').textContent = JSON.stringify([...document.querySelectorAll('[data-switch]')].map(button => {
+            button.disabled = false;
+            return [false, true].flatMap(failed => [false, true].map(hovered => {
+              button.classList.toggle('is-switch-error', failed);
+              button.classList.toggle('hovered', hovered);
+              return look(button);
+            }));
+          }));
+        </script>""")
+        buttons = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom)[1]))
+        self.assertGreaterEqual(len(buttons), 2)
+        for looks in buttons:
+            contrasts, backgrounds, colors = zip(*looks, strict=True)
+            self.assertGreaterEqual(min(contrasts), 3)
+            for i in 0, 2:
+                self.assertNotEqual(backgrounds[i], backgrounds[i + 1])
+            self.assertEqual(len(set(zip(backgrounds, colors))), 4)
+
+    def test_triangle_and_refresh_icon_are_easy_to_hit(self):
+        """Replicata: in a wide window and on a phone so narrow that one name takes two lines, press the triangle and the refresh icon
+        of each row, too high or too low.
+        Expectata: both react in the whole height of the row, and the icon still does while it is pressed. Only on the phone, where the
+        bar is below the name, the triangle ends where a bar below a name of one line begins.
+        Resultata if red: a click that is a few pixels off does nothing, or one on the bar opens the graph."""
+        cards = [quals.OutputQuals.codex_week(name, 35) for name in ud.CODEX_LOGINS] + [ud.Card("Antigravity", ud.parse_antigravity(AGY_FIXTURE)[0], NOW)]
+        wide, narrow = inspect_window(ud.html_page(cards, at=NOW).replace(":active", ".pressed"), """
+          return [1280, 280].map(width => {
+            at(width, 800);
+            return Array.from(doc.querySelectorAll('.row'), row => {
+              const {top, bottom} = row.getBoundingClientRect(), rows = Array.from({length: Math.round(bottom - top)}, (_, i) => top + i);
+              return {height: rows.length, bar: row.querySelector('.row-meter').getBoundingClientRect().top - top,
+                      hit: ['.trend > summary', '.refresh-btn'].map(s => {
+                const target = row.querySelector(s), {left, right} = target.getBoundingClientRect();
+                target.disabled = false;
+                target.style.transition = 'none';
+                target.classList.add('pressed');
+                return rows.filter(y => target.contains(doc.elementFromPoint((left + right) / 2, y))).length;
+              })};
+            });
+          });
+        """)
+        self.assertEqual((len(wide), len(narrow)), (4, 4))
+        for row in wide + narrow:
+            self.assertEqual(row["hit"][1], row["height"])
+        for row in wide:
+            self.assertEqual(row["hit"][0], row["height"])
+        first = min(row["bar"] for row in narrow)
+        self.assertLess(first, max(row["bar"] for row in narrow))
+        for row in narrow:
+            self.assertEqual(row["hit"][0], first)
+
+    def test_pressed_button_stays_under_the_mouse(self):
+        """Replicata: press a row's refresh icon at its very edge. Do the same with the switch between accounts.
+        Expectata: both are as large as before while they are pressed.
+        Resultata if red: the button shrinks away from the mouse before the release, so the click does nothing."""
+        page = ud.html_page([quals.OutputQuals.codex_week("OpenAI Codex", 35)], at=NOW).replace(":active", ".pressed")
+        for before, pressed in inspect_window(page, """
+          return ['.refresh-btn', '.row-head .switch'].map(s => {
+            const button = doc.querySelector(s);
+            button.disabled = false;
+            button.style.transition = 'none';
+            const before = button.getBoundingClientRect();
+            button.classList.add('pressed');
+            return [before, button.getBoundingClientRect()];
+          });
+        """):
+            self.assertGreater(before["width"], 0)
+            self.assertEqual(before, pressed)
+
+    def test_focus_ring_is_never_cut_off(self):
+        """Replicata: go through the whole page with the Tab key, in a wide window and on a phone.
+        Expectata: the ring around the current control is always completely inside the window.
+        Resultata if red: the ring of a control at the edge of the window lacks a side."""
+        cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 35),
+                 ud.Card("Claude Duet", [ud.Window("credit", 43.9, None, edit_value="219.50/500")], NOW)]
+        count, cut = inspect_window(ud.html_page(cards, at=NOW, active={"OpenAI Codex"}), """
+          doc.querySelectorAll('details').forEach(d => d.open = true);
+          doc.querySelectorAll('button').forEach(b => b.disabled = false);
+          const stops = [...doc.querySelectorAll('a, button, input, summary, [tabindex="0"]')].filter(e => e.getClientRects().length);
+          return [stops.length, [1280, 390].flatMap(width => {
+            at(width, 1220);
+            return stops.flatMap(e => {
+              e.focus({focusVisible: true});
+              const {outlineStyle, outlineWidth, outlineOffset} = view.getComputedStyle(e), {left, right} = e.getBoundingClientRect();
+              const out = parseFloat(outlineWidth) + parseFloat(outlineOffset);
+              return outlineStyle === 'none' || left < out || right + out > width ? [[width, e.outerHTML.slice(0, 80), outlineStyle, left, right, out]] : [];
+            });
+          })];
+        """)
+        self.assertGreater(count, 20)
+        self.assertEqual(cut, [])
+
+    def test_age_of_a_fresh_reading_stays_in_the_background(self):
+        """Replicata: open the dashboard. Look at it a minute after a reading and, without another one, after 20 minutes.
+        Expectata: at first the age of the reading and its refresh icon are fainter than all other gray text. In the end the age
+        stands out, in another color.
+        Resultata if red: the least important thing on the page is loud on every row, or nothing shows that a reading is old."""
+        (icon, age, gray), (_, old, orange) = inspect_window(ud.html_page([quals.OutputQuals.codex_week("OpenAI Codex", 35)], at=NOW), """
+          return [60, 1200].map(seconds => {
+            at(1280, 800, seconds);
+            const [icon, age] = ['.refresh-btn svg', '.age'].map(s => view.getComputedStyle(doc.querySelector(s)));
+            return [Number(icon.opacity), Number(age.opacity), age.color];
+          });
+        """)
+        self.assertLess(max(icon, age), old)
+        self.assertNotEqual(gray, orange)
 
     def test_forced_colors_and_dark_mode_reach_the_page(self):
         """Replicata: open a page with a failed Duet row in Chrome with a high-contrast theme on, then in dark mode.
@@ -905,6 +1685,124 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(["no route" in row for row in rows], [False, False, True, True, False])
         self.assertEqual([" is-loading" in row for row in rows], [False, True, False, False, False])
 
+    def test_click_too_many(self):
+        """Replicata: a poll reads Codex. Click its refresh icon again and again, until the provider says that this is too often.
+        It refuses the next poll too, and answers the one after that.
+        Expectata: the row keeps its reading and tells of no error. Its icon turns and can't be clicked until a read works.
+        Resultata if red: the row is red and shows the provider's JSON, for something that mends itself within minutes, or
+        further clicks go on asking, which mends nothing (seen Dec 24)."""
+        refused = dataclasses.replace(self.DOWN, error="Throttled: HTTP 429", throttled=True)
+        click = ud.refresh_path("OpenAI Codex")
+        rows = self.codex_after(("/poll", self.READ), (click, self.READ), (click, refused), ("/poll", refused), ("/poll", self.READ))
+        self.assertEqual([re.search(r'data-refresh="[^>]* disabled', row) is not None for row in rows], [False, False, True, True, False])
+        self.assertEqual([" is-loading" in row for row in rows], [False, False, True, True, False])
+        for row in rows:
+            self.assertIn(">35%<", row)
+            self.assertNotIn("is-error", row)
+            self.assertNotIn("429", row)
+
+    def test_refusals_that_go_on(self):
+        """Replicata: the provider refuses the first poll of an account that was never read, answers the next one, and then
+        refuses for an hour and a half. It answers once more. Then a click fails for another reason, and the provider refuses
+        the poll after that.
+        Expectata: a refusal never makes the row red and never shows as an error, whatever came before it. The row waits: its
+        icon turns and can't be clicked. There is an age as soon as there is a reading.
+        Resultata if red: whoever starts the dashboard a few times in a row has a red row with the provider's JSON, or a `—` that
+        looks like a reading made a few seconds ago."""
+        refused = dataclasses.replace(self.DOWN, error="Throttled: HTTP 429", throttled=True)
+        steps = [("/poll", card) for card in (refused, self.READ, *[refused] * 18, self.READ)]
+        rows = self.codex_after(*steps, (ud.refresh_path("OpenAI Codex"), self.DOWN), ("/poll", refused))
+        looks = [("is-error" in row, "429" in row, " is-loading" in row, re.search(r'data-refresh="[^>]* disabled', row) is not None)
+                 for row in rows]
+        waits, fine, failed = (False, False, True, True), (False,) * 4, (True, False, False, False)
+        self.assertEqual(looks, [waits, fine, *[waits] * 18, fine, failed, waits])
+        self.assertEqual(['class="age' in row for row in rows], [False] + [True] * 22)
+
+    def test_refresh_without_an_answer_says_why(self):
+        """Replicata: open the page and move the mouse over a refresh icon. Then the dashboard's server breaks. Click the icon,
+        move the mouse away and back.
+        Expectata: at first there's no tooltip. After the click, and whenever the mouse is there, the tooltip has the reason.
+        The button's name for screen readers stays the same.
+        Resultata if red: the icon is red, and only the browser's console knows why."""
+        page = ud.html_page([self.READ], at=NOW).replace("</script>", """
+          const button = document.querySelector("[data-refresh]"), tip = document.getElementById("tip"), seen = [];
+          const look = () => seen.push([tip.checkVisibility(), tip.textContent, button.ariaLabel, button.parentElement.className]);
+          const mouse = type => button.dispatchEvent(new PointerEvent(type, {pointerType: "mouse"}));
+          mouse("pointerenter");
+          look();
+          button.click();
+          setTimeout(() => {
+            look();
+            mouse("pointerleave");
+            look();
+            mouse("pointerenter");
+            look();
+            document.body.dataset.seen = JSON.stringify(seen);
+          }, 500);
+        </script>""")
+        posts, dom = quals.browser_session(page, NOW, 1)
+        self.assertEqual(posts, [ud.refresh_path("OpenAI Codex")])
+        looks = json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1]))
+        self.assertEqual([visible for visible, *_ in looks], [False, True, False, True])
+        self.assertIn("500", looks[1][1])
+        self.assertEqual(looks[3][1], looks[1][1])
+        self.assertEqual({name for _, _, name, _ in looks}, {ud.L["refresh"].format(label="Codex")})
+        self.assertIn("is-refresh-error", looks[3][3])
+
+    def test_reason_for_a_failed_poll_is_beside_the_icon(self):
+        """Replicata: rest the mouse on the refresh icon of a row that is fine. The dashboard's program ends, so the next poll fails.
+        Expectata: a tooltip with the reason opens above or below the icon, inside the window.
+        Resultata if red: the reason covers the icon and runs out of the window, and the page can be scrolled sideways."""
+        page = ud.html_page([self.READ], at=NOW).replace("</script>", """
+          window.fetch = async () => { throw new TypeError("there is no server at this address any more"); };
+          const button = document.querySelector("[data-refresh]"), tip = document.getElementById("tip"), now = Date.now();
+          button.dispatchEvent(new PointerEvent("pointerenter", {pointerType: "mouse"}));
+          Date.now = () => now + %d;
+          document.dispatchEvent(new Event("visibilitychange"));
+          setTimeout(() => {
+            const [text, icon] = [tip, button].map(el => el.getBoundingClientRect()), {clientWidth, scrollWidth} = document.documentElement;
+            document.body.dataset.seen = JSON.stringify([tip.textContent.includes("no server"), text.bottom <= icon.top || text.top >= icon.bottom,
+              text.left >= 0 && text.right <= clientWidth, scrollWidth <= clientWidth]);
+          }, 1500);
+        </script>""" % (1000 * ud.POLL_S))
+        _, dom = quals.browser_session(page, NOW, 2)
+        self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [True] * 4)
+
+    def test_refresh_icon_says_why_a_reading_is_old(self):
+        """Replicata: Codex can't be read any more, METU Codex can. Move the mouse over their refresh icons. Then click Codex's while
+        the dashboard's server is broken, and do it again.
+        Expectata: at first Codex's icon has a tooltip with the reason why it can't be read, and METU Codex's has none. In the end the
+        reason in Codex's is why the click failed.
+        Resultata if red: whether to wait or to do something can only be read below the row's graph."""
+        page = ud.html_page([self.DOWN, dataclasses.replace(self.READ, service="Codex METU")], at=NOW).replace("</script>", """
+          const seen = [], look = () => seen.push(Array.from(document.querySelectorAll("[data-refresh]"), b => b.dataset.tip));
+          look();
+          document.querySelector(".is-error [data-refresh]").click();
+          setTimeout(() => {
+            look();
+            document.body.dataset.seen = JSON.stringify(seen);
+          }, 500);
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 1)
+        before, after = (sorted(tips) for tips in json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])))
+        self.assertEqual(before, ["", self.DOWN.error])
+        self.assertEqual(after[0], "")
+        self.assertIn("500", after[1])
+
+    def test_button_of_a_provider_that_refuses_stays_off(self):
+        """Replicata: open the page while Anthropic refuses to be asked again so soon, and Codex doesn't.
+        Expectata: Claude's refresh button can't be clicked, Codex's can.
+        Resultata if red: the page's script turns every button on, and each click makes the wait no shorter."""
+        read = quals.OutputQuals.claude_card("Claude plan", 30, 10)
+        refused = ud.merged(ud.merged(read, read), ud.Card("Claude plan", [], NOW, error="Throttled: HTTP 429", throttled=True))
+        page = ud.html_page([refused, quals.OutputQuals.codex_week("OpenAI Codex", 35)], at=NOW).replace("</script>", """
+          document.body.dataset.seen = JSON.stringify(Object.fromEntries([...document.querySelectorAll(".row")].map(
+            row => [row.querySelector(".name").textContent, row.querySelector("[data-refresh]").disabled])));
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 1)
+        self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])),
+                         {"Claude Fable": True, "Claude non-Fable": True, "Codex": False})
+
     def test_login_that_runs_out_between_polls(self):
         """Replicata: a poll reads Codex. At the next one its login has run out.
         Expectata: the row has the command that signs in again.
@@ -934,7 +1832,7 @@ class DashboardQuals(unittest.TestCase):
         """Replicata: Claude's week is 9% used, with Fable at 16%, and an Antigravity week ends in a day. Draw the
         dashboard then, and a day and an hour after that reset, when a new Antigravity week is running, and an hour
         after that one ends, when nobody has started another and Antigravity gives no reset time.
-        Expectata: the non-Fable graph shows the 2% on its bar, and Antigravity's row counts from the later reset.
+        Expectata: the non-Fable graph shows the 1% on its bar, and Antigravity's row counts from the later reset.
         Resultata if red: the graph shows the whole week's 9%, or the row loses its countdown or counts from an
         older reset."""
         hour = dt.timedelta(hours=1)
@@ -946,7 +1844,7 @@ class DashboardQuals(unittest.TestCase):
                     ud.Window("Gemini Models weekly", used, reset, duration_s=604800, group="Gemini Models")], at)])
         rows = quals.OutputQuals.rows(page)
         shown = json.loads(html.unescape(re.search(r'data-values="([^"]*)"', rows[quals.NON_FABLE])[1]))
-        self.assertEqual([pct for _, pct in shown], ["2.0%"])
+        self.assertEqual([pct for _, pct in shown], ["1.0%"])
         self.assertIn(f'data-resets-at="{int(second.timestamp() * 1000)}"', rows["Gemini"])
 
     def test_unused_half_counts_from_the_same_moment(self):
@@ -988,7 +1886,7 @@ class DashboardQuals(unittest.TestCase):
                 quals.OutputQuals.send_bytes(handler, b"POST /refresh/OpenAI%20Codex HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")
                 page = quals.OutputQuals.send_bytes(handler, b"GET / HTTP/1.0\r\n\r\n")[2].decode()
                 seen.append([(ud.epoch(int(ms) / 1000) - NOW) / hour for ms in re.findall(r'data-resets-at="([0-9]+)"', page)])
-        self.assertEqual(seen, [[2, 80], [2, 80], [7, 80]])
+        self.assertEqual(seen, [[80, 2], [80, 2], [80, 7]])
 
     def test_readings_outlive_a_save_that_changes_their_fields(self):
         """Replicata: the server is running and has read Codex. Save a source whose cards, windows, benefits and token counts
@@ -1091,6 +1989,72 @@ class DashboardQuals(unittest.TestCase):
         _, dom = quals.browser_session(page, NOW, 1)
         self.assertIn('data-edit="47/"', dom)
         self.assertIn("is-duet-error", re.search(r"<input [^>]*>", dom)[0])
+
+    def test_refused_duet_amount_says_why(self):
+        """Replicata: click the Duet percentage, type "47/" and press Enter. The server refuses that. Move the mouse across a name.
+        Click into the entry. Select its text with the mouse, and let go beside it. Press Escape. Do it again with "600/0" and with
+        nothing.
+        Expectata: a tooltip has the server's reason, which names what is wrong, until the entry closes. The mouse over the entry
+        is that for text.
+        Resultata if red: a red border is all there is, or the tooltip has the source of a web page (seen Dec 24)."""
+        plain = ud.html_page
+
+        def typing(amount):
+            def page(*args, **kwargs):
+                return quals.freeze_clock(plain(*args, **kwargs).replace("</script>", """
+                  const tip = document.getElementById("tip"), seen = [], look = () => seen.push(tip.checkVisibility() && tip.textContent);
+                  document.querySelector(".duet-btn").click();
+                  const input = document.querySelector(".duet-input"), press = key => input.dispatchEvent(new KeyboardEvent("keydown", {key}));
+                  input.value = %s;
+                  look();
+                  press("Enter");
+                  setTimeout(() => {
+                    look();
+                    for (const type of ["pointerenter", "pointerleave"])
+                      document.querySelector(".name").dispatchEvent(new PointerEvent(type, {pointerType: "mouse"}));
+                    look();
+                    // A click goes to what the places of its press and of its release have in common.
+                    for (const clicked of [input, input.parentElement]) {
+                      clicked.click();
+                      look();
+                    }
+                    seen.push(getComputedStyle(input).cursor);
+                    press("Escape");
+                    look();
+                    document.body.dataset.seen = JSON.stringify([...seen, document.contains(input)]);
+                  }, 500);
+                </script>""" % json.dumps(amount)), NOW)
+            return page
+        for amount, wrong in (("47/", "47/"), ("600/0", "600"), ("", "0")):
+            with self.subTest(amount), Home().env(), mock.patch.object(ud, "now", return_value=NOW), \
+                    mock.patch.object(ud, "readers", return_value={"Claude Duet": ud.duet_card}), mock.patch.object(ud, "html_page", typing(amount)):
+                with quals.serving(golemetry.make_handler([ud.duet_card()], NOW)) as url:
+                    dom = quals.chrome_dom(url, "--virtual-time-budget=2000")
+                before, reason, *still, cursor, closed, left = json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1]))
+                self.assertEqual((before, still, cursor, closed, left), (False, [reason] * 3, "text", False, False))
+                self.assertIn(wrong, reason)
+                self.assertNotIn("<", reason)
+
+    def test_failed_refresh_leaves_the_reason_for_a_refused_amount(self):
+        """Replicata: click Codex's refresh icon. While the answer takes its time, enter a Duet amount that is refused. Then the
+        refresh fails, too.
+        Expectata: the tooltip goes on saying what is wrong with the amount.
+        Resultata if red: it suddenly talks about Codex, and the entry is still open without a reason."""
+        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 35),
+                 ud.Card("Claude Duet", [ud.Window("credit", 43.9, None, edit_value="219.50/500")], NOW)]
+        page = ud.html_page(cards, at=NOW).replace("</script>", """
+          const tip = document.getElementById("tip"), seen = [];
+          window.fetch = path => new Promise(done => setTimeout(() => done(new Response(path, {status: 500})), path === "/duet" ? 50 : 500));
+          document.querySelector(".row:not(:has(.duet-btn)) [data-refresh]").click();
+          document.querySelector(".duet-btn").click();
+          document.querySelector(".duet-input").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter"}));
+          for (const ms of [300, 1000]) setTimeout(() => {
+            seen.push([document.querySelectorAll(".is-refresh-error").length, tip.checkVisibility() && tip.textContent]);
+            document.body.dataset.seen = JSON.stringify(seen);
+          }, ms);
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 2)
+        self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [[0, "/duet"], [1, "/duet"]])
 
     def test_second_enter_sends_nothing(self):
         """Replicata: click the Duet percentage and press Enter twice, quickly.
@@ -1232,20 +2196,74 @@ class ControlQuals(unittest.TestCase):
         """)
         self.assertEqual(values, [["true", "true"], ["true", "false"], True, True, True, True, ["false", "false"]])
 
+    def test_ringing_alarm_covers_no_row(self):
+        """Replicata: set an alarm on a countdown and wait until it goes off, in a wide window and on a phone.
+        Expectata: the notice is above the first row.
+        Resultata if red: it hides the numbers that somebody looks for when an alarm goes off."""
+        gaps = inspect_window(ud.html_page(self.cards(), at=NOW), """
+          doc.querySelector('.reset').click();
+          return [1280, 390].map(width => {
+            at(width, 800, 30 * 86400);
+            const [notice, row] = ['.alarms button', '.row'].map(s => doc.querySelector(s).getBoundingClientRect());
+            return [notice.height > 0, row.top - notice.bottom];
+          });
+        """)
+        for rings, gap in gaps:
+            self.assertTrue(rings)
+            self.assertGreaterEqual(gap, 0)
+
+    def test_bell_has_the_color_of_the_digits(self):
+        """Replicata: set an alarm on the countdown of a week that is 98% used and on that of one that is 4% used. Do it again with
+        a high-contrast theme.
+        Expectata: each bell has the color that a digit has in its place: that of text on the fill, or beside it.
+        Resultata if red: a black bell beside white digits, or none that anyone can see."""
+        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 98), quals.OutputQuals.codex_week("Codex METU", 4)]
+        for theme in ([], ["--force-high-contrast"]):
+            with self.subTest(theme):
+                labels = inspect_window(ud.html_page(cards, at=NOW), """
+                  return Array.from(doc.querySelectorAll('.reset'), label => {
+                    label.click();
+                    const digits = view.getComputedStyle(label), bell = view.getComputedStyle(label, '::before');
+                    return [label.ariaPressed, digits.backgroundImage === bell.backgroundImage, bell.backgroundClip,
+                            Math.abs(parseFloat(bell.width) - label.offsetWidth) < 1, bell.maskImage !== 'none'];
+                  });
+                """, *theme)
+                self.assertEqual(labels, [["true", True, "border-box", True, True]] * 2)
+
+    def test_bell_is_beside_the_digits(self):
+        """Replicata: set the alarms of both countdowns on a row, in a wide window and on a phone.
+        Expectata: each bell is whole and to the left of its countdown's digits.
+        Resultata if red: a bell covers a digit, or only a part of it can be seen."""
+        card = ud.Card("Claude plan", ud.parse_claude(CLAUDE_FIXTURE)[0], NOW)
+        bells = inspect_window(ud.html_page([card], at=NOW), """
+          const clocks = ['.burst', '.reset'].map(s => doc.querySelector(s));
+          clocks.forEach(clock => clock.click());
+          return [1280, 390].flatMap(width => {
+            at(width, 800);
+            return clocks.map(clock => {
+              const box = clock.getBoundingClientRect(), digits = clock.querySelector('time').getBoundingClientRect();
+              const {maskPosition, maskSize} = view.getComputedStyle(clock, '::before'), size = parseFloat(maskSize);
+              const [x, y] = maskPosition.split(' ').map((at, i) => parseFloat(at) * (at.endsWith('%') ? ([box.width, box.height][i] - size) / 100 : 1));
+              return [clock.ariaPressed, 0 <= x, x + size <= digits.left - box.left, 0 <= y, y + size <= box.height];
+            });
+          });
+        """)
+        self.assertEqual(bells, [["true", True, True, True, True]] * 4)
+
     def test_alarm_outlasts_a_missing_percentage(self):
         """Replicata: Antigravity gives the end of its five hours, but no percentage. Set an alarm for that moment. The next
         reading has the percentage, too.
-        Expectata: the bell is still on the ring.
+        Expectata: the bell is still on.
         Resultata if red: the bell is gone, but the alarm goes off, and no click can cancel it."""
         def page(pct, state):
             short = ud.Window("Gemini Models 5h", pct, NOW + dt.timedelta(hours=3), 5 * 3600, burst=True, group="Gemini Models")
             week = ud.Window("Gemini Models weekly", 20, NOW + dt.timedelta(hours=60), 7 * 86400, group="Gemini Models")
             return ud.html_page([ud.Card("Antigravity", [short, week], NOW)], at=NOW).replace(
                 "<script>", f"<script>history.replaceState({state}, '');")
-        read = "<output></output><script>const ring = document.querySelector('.burst'); %s; " \
-               "document.querySelector('output').textContent = JSON.stringify([ring.ariaPressed, history.state]);</script>"
+        read = "<output></output><script>const thin = document.querySelector('.burst'); %s; " \
+               "document.querySelector('output').textContent = JSON.stringify([thin.ariaPressed, history.state]);</script>"
         shown = lambda dom: json.loads(html.unescape(re.search(r"<output>(.*?)</output>", dom)[1]))
-        first, state = shown(browser_dom(page(None, "null"), NOW, read % "ring.click()"))
+        first, state = shown(browser_dom(page(None, "null"), NOW, read % "thin.click()"))
         then, _ = shown(browser_dom(page(30, json.dumps(state)), NOW, read % ""))
         self.assertEqual((first, then), ("true", "true"))
 
@@ -1284,9 +2302,11 @@ class ControlQuals(unittest.TestCase):
             self.assertEqual([second[0], second[2]], [True, "false"])
 
     def test_finished_drag_leaves_nothing_behind(self):
-        """Replicata: drag a row by its name onto the next row and let go. Click a name with a hand that shakes by one
-        pixel. Click it again. (Firefox sends a click at the end of a drag, too. Chrome doesn't.)
-        Expectata: no tooltip after the drag. The first click shows the name's tooltip and the second hides it. The name
+        """Replicata: drag a row by its name onto the next row and let go. Drag the row that is first now only to the near half of
+        the next one, then down and back into its own row, and then sideways off its name. Click a name with a hand that shakes by
+        one pixel. Click it again like that. Click it twice with a calm hand. (Firefox ends every drag with a click, Chrome those
+        that leave the row where it is.)
+        Expectata: no tooltip after the drags. Each first click shows the name's tooltip and each second one hides it. The name
         that is dragged gets the pointer's movements wherever the pointer goes.
         Resultata if red: after every drag a tooltip covers part of a neighboring row until the next click, or
         clicks on a name do nothing, or a row stops following the pointer once that has left its name."""
@@ -1296,23 +2316,26 @@ class ControlQuals(unittest.TestCase):
           Element.prototype.setPointerCapture = function(id) { held.push([this, id]); };
           async function press(path) {
             const grip = rows()[0].querySelector('.name'), top = grip.getBoundingClientRect().top;
-            const point = (type, clientY) => grip.dispatchEvent(new PointerEvent(type, {bubbles: true, pointerId: 7, clientY}));
+            const point = (type, clientY, clientX = 0) => grip.dispatchEvent(new PointerEvent(type, {bubbles: true, pointerId: 7, clientX, clientY}));
             held = [];
             point('pointerdown', top);
             grip.focus();
-            for (const y of path(top)) point('pointermove', y);
+            for (const to of path(top)) point('pointermove', ...to);
             point('pointerup', top);
             grip.click();
             await new Promise(done => setTimeout(done));
             seen.push([tip.hidden, held.length === 1 && held[0][0] === grip && held[0][1] === 7]);
           }
-          await press(() => [rows()[1].getBoundingClientRect().bottom - 1]);
-          await press(top => [top + 1]);
-          await press(() => []);
+          const [own, next] = [0, 1].map(i => () => rows()[i].getBoundingClientRect());
+          await press(() => [[next().bottom - 1]]);
+          await press(() => [[next().top + 1]]);
+          await press(() => [[next().bottom - 1], [own().bottom - 1]]);
+          await press(top => [[top + 1, rows()[0].querySelector('.name').getBoundingClientRect().right + 1]]);
+          for (const hand of [top => [[top + 1]], top => [[top + 1]], () => [], () => []]) await press(hand);
           document.querySelector('output').textContent = JSON.stringify(seen);
         </script></body>""")
         _, dom = quals.browser_session(page, NOW, 1)
-        self.assertEqual(json.loads(re.search("<output>(.*?)</output>", dom)[1]), [[True, True], [False, True], [True, True]])
+        self.assertEqual(json.loads(re.search("<output>(.*?)</output>", dom)[1]), [[True, True]] * 4 + [[False, True], [True, True]] * 2)
 
     def test_reload_during_a_drag_waits_for_its_end(self):
         """Replicata: grab the first of two rows. While it is held, a refresh finishes, or, on the public page, the five
@@ -1403,6 +2426,28 @@ class ControlQuals(unittest.TestCase):
         self.assertEqual(places, [0, 2, 2, 2, 1, 0, 0, 0, 1])
         self.assertTrue(focused)
 
+    def test_drop_where_the_row_already_is_changes_nothing(self):
+        """Replicata: the rows are sorted by urgency. Drag the second of three to the near half of the row above it, to the near half
+        of the one below it, and to both halves of its own place, and let go each time. Then drag it to the far half of the row above.
+        Expectata: a line shows where the row would go, and there is none at the first four places. The rows are sorted by urgency
+        until the last drop.
+        Resultata if red: a drag that was given up fixes the order, and the most urgent row is no longer at the top."""
+        looks = inspect_page(self.cards(), """
+          const rows = () => [...document.querySelectorAll('.row')], mine = rows()[1], grip = mine.querySelector('.name');
+          const ends = row => (({top, bottom}) => [top + 1, bottom - 1])(row.getBoundingClientRect());
+          Element.prototype.setPointerCapture = () => {};
+          const point = (type, clientY) => grip.dispatchEvent(new PointerEvent(type, {clientY, button: 0}));
+          const [[far, near], own, [below]] = rows().map(ends);
+          return [near, below, ...own, far].map(clientY => {
+            point('pointerdown', own[0]);
+            point('pointermove', clientY);
+            const lines = document.querySelectorAll('.drop-before, .drop-after').length;
+            point('pointerup', clientY);
+            return [lines, rows().indexOf(mine), document.querySelector('[data-sort=urgency]').ariaPressed];
+          });
+        """)
+        self.assertEqual(looks, [*[[0, 1, "true"]] * 4, [1, 0, "false"]])
+
     def test_row_without_a_place_in_the_chosen_order_comes_last(self):
         """Replicata: sort by the countdown of the five-hour limits. One row has no such limit. Then drag the rows into another
         order, and add an account in the settings.
@@ -1453,7 +2498,7 @@ class ControlQuals(unittest.TestCase):
 
 
 class PreferenceQuals(unittest.TestCase):
-    """The settings say whether Fable is worth saving quota for: prefer_fable."""
+    """The settings say whether to keep Fable's use apart from the other Claude models': prefer_fable."""
 
     @staticmethod
     @contextlib.contextmanager
@@ -1465,7 +2510,7 @@ class PreferenceQuals(unittest.TestCase):
             ud.configure_accounts(**quals.ACCOUNTS, prefer_fable=True)
 
     def test_no_separate_fable_bar_unless_fable_is_preferred(self):
-        """Replicata: set prefer_fable to false. METU's week is 75.2% used, with Fable at 40% of its half, and
+        """Replicata: set prefer_fable to false. METU's week is 75.2% used, with Fable at 40% of its limit, and
         the other Claude login can't be read.
         Expectata: one bar per Claude account, named for the account alone. METU's is at 75.2%, with no bracket.
         Resultata if red: the page still steers by a Fable quota that nobody is saving."""
@@ -1499,24 +2544,31 @@ class PreferenceQuals(unittest.TestCase):
 
 
 class WasteQuals(unittest.TestCase):
-    """The foot of the page shows how much quota has gone to waste. 100% is one whole bar."""
+    """The foot of the page shows how much quota has gone to waste, in weeks of quota: 1 is a whole weekly bar."""
     HOUR = dt.timedelta(hours=1)
     WEEK = 168 * HOUR
 
-    def foot(self, *steps, prefer_fable=False):
+    def foot(self, *steps, prefer_fable=False, between=lambda db: None):
         """The total and each account's part of it on the page, after one reading for each of `steps`: the hours since
-        NOW, and the cards read then."""
+        NOW, and the cards read then. `between` can change the history before the last one."""
         ud.configure_accounts(**quals.ACCOUNTS, prefer_fable=prefer_fable)
         self.addCleanup(ud.configure_accounts, **quals.ACCOUNTS, prefer_fable=True)
         with Home().env(), mock.patch.object(ud, "now") as clock:
-            for hours, cards in steps:
+            for i, (hours, cards) in enumerate(steps, 1):
                 clock.return_value = NOW + hours * self.HOUR
+                if i == len(steps):
+                    with contextlib.closing(sqlite3.connect(Path(ud.data_dir(), "history.sqlite"))) as db, db:
+                        between(db)
                 self.page = ud.draw_dashboard([dataclasses.replace(card, as_of=clock.return_value) for card in cards])
         self.assertIn('<section class="trend waste"', self.page)
         foot = self.page.split('<section class="trend waste"')[1].split("</section>")[0]
         text = lambda markup: html.unescape(re.sub("<[^>]+>", "", markup)).strip()
         parts = [text(item).rsplit(" ", 1) for item in re.findall(r"<li.*?</li>", foot, re.S)]
-        return text(re.search(r'class="waste-total".*?</div>', "<div " + foot, re.S)[0].split(">", 1)[1]), dict(parts)
+        # A number and its unit.
+        total = text(re.search(r'class="waste-total".*?</div>', "<div " + foot, re.S)[0].split(">", 1)[1])
+        number = total.split()[0]
+        self.assertEqual(total, ud.L["weeks"].format(number))
+        return number, dict(parts)
 
     @classmethod
     def codex(cls, used, reset):
@@ -1526,40 +2578,40 @@ class WasteQuals(unittest.TestCase):
 
     def test_what_is_left_at_a_reset_is_wasted(self):
         """Replicata: Codex's week ends at 70%, the next one at 100%, and the one after that at 95%.
-        Expectata: 35% of a bar went to waste. Redrawing the page doesn't change that.
+        Expectata: 0.35 weeks of quota went to waste. Redrawing the page doesn't change that.
         Resultata if red: the graph shows something else than what the bars had left when they started over."""
         weeks = [(1, [self.codex(70, 2)]), (3, [self.codex(0, 170)]), (169, [self.codex(100, 170)]),
                  (171, [self.codex(4, 338)]), (337, [self.codex(95, 338)]), (339, [self.codex(0, 506)])]
-        self.assertEqual(self.foot(*weeks, weeks[-1], weeks[-1]), ("35.0%", {"Codex": "35.0%"}))
+        self.assertEqual(self.foot(*weeks, weeks[-1], weeks[-1]), ("0.35", {"Codex": "0.35"}))
 
     def test_reading_without_its_reset_wastes_nothing(self):
         """Replicata: Codex has used 20% five days into its week. One reply lacks the reset time, the next one has it again.
         The week ends at 20%.
-        Expectata: 80% of a bar went to waste, all of it when the week ended.
+        Expectata: 0.8 weeks of quota went to waste, all of it when the week ended.
         Resultata if red: a gap in one reply counts as days of quota lost, for good."""
         steps = [(120, [self.codex(20, 168)]), (121, [self.codex(20, None)]), (122, [self.codex(20, 168)]), (169, [self.codex(0, 336)])]
-        self.assertEqual([self.foot(*steps[:n])[0] for n in (3, 4)], ["0.0%", "80.0%"])
+        self.assertEqual([self.foot(*steps[:n])[0] for n in (3, 4)], ["0.00", "0.80"])
 
     def test_quota_that_nobody_starts_is_wasted(self):
         """Replicata: Codex's week ends at 100%. Nobody uses Codex for the next 42 hours, so its next week doesn't
         start. Then somebody does. Later the same happens again, and that time the week still hasn't started.
-        Expectata: a quarter of a bar went to waste the first time. The second time it grows by the hour.
+        Expectata: a quarter of a week's quota went to waste the first time. The second time it grows by the hour.
         Resultata if red: the most complete waste of all isn't counted."""
         used_up = [(1, [self.codex(100, 2)]), (3, [self.codex(0, None)]), (43.9, [self.codex(0, None)]), (44, [self.codex(1, 212)])]
-        self.assertEqual(self.foot(*used_up), ("25.0%", {"Codex": "25.0%"}))
+        self.assertEqual(self.foot(*used_up), ("0.25", {"Codex": "0.25"}))
         again = [*used_up, (211, [self.codex(100, 212)]), (213, [self.codex(0, None)]), (212 + 84, [self.codex(0, None)])]
-        self.assertEqual(self.foot(*again), ("75.0%", {"Codex": "75.0%"}))
+        self.assertEqual(self.foot(*again), ("0.75", {"Codex": "0.75"}))
 
     def test_early_reset_wastes_no_more_than_the_time_that_passed(self):
         """Replicata: OpenAI resets everybody's Codex halfway through a week. One account had used 60% of its week, the
         other 20%.
         Expectata: the first wasted nothing, because half a week has passed and it used more than half a week's quota.
-        The second wasted 30%.
+        The second wasted 0.3 weeks of quota.
         Resultata if red: a gift of a new week counts as a loss of the old one."""
         def both(first, second, reset):
             return [self.codex(first, reset), dataclasses.replace(self.codex(second, reset), service="Codex METU")]
         total, parts = self.foot((0, both(0, 0, 168)), (83, both(60, 20, 168)), (84, both(0, 0, 252)))
-        self.assertEqual((total, parts), ("30.0%", {"Codex": "0.0%", "METU Codex": "30.0%"}))
+        self.assertEqual((total, parts), ("0.30", {"Codex": "0.00", "METU Codex": "0.30"}))
 
     def test_only_quota_that_expires_is_counted(self):
         """Replicata: Claude's five hours are over three times with little used, while its week goes on. Codex's reset
@@ -1575,12 +2627,35 @@ class WasteQuals(unittest.TestCase):
             return [dataclasses.replace(claude, windows=[burst, *claude.windows]), codex,
                     ud.Card("Claude Duet", [ud.Window("credit", 11, None)], NOW)]
         self.assertEqual(self.foot(*((hours, cards(hours)) for hours in range(0, 17, 2))),
-                         ("0.0%", {"Claude": "0.0%", "Codex": "0.0%"}))
+                         ("0.00", {"Claude": "0.00", "Codex": "0.00"}))
+
+    def test_month_counts_as_its_weeks(self):
+        """Replicata: January ends with 30% of Copilot's quota used, and February with none of it.
+        Expectata: 7.1 weeks of quota went to waste: 70% of 31 days, and 28 days.
+        Resultata if red: a month that expires counts no more than a week, or as much as the month after it."""
+        february, march, april = (dt.datetime(2027, month, 1, tzinfo=NOW.tzinfo) for month in (2, 3, 4))
+        def step(at, hours, used, ends):
+            window = ud.Window("premium_interactions", used, ends, ud.month_duration_s(ends))
+            return (at - NOW) / self.HOUR + hours, [ud.Card("GitHub Copilot", [window], NOW)]
+        months = [step(february, -1, 30, february), step(february, 1, 0, march), step(march, -1, 0, march), step(march, 1, 0, april)]
+        self.assertEqual(self.foot(*months), ("7.10", {"Copilot": "7.10"}))
+
+    def test_waste_from_before_it_was_counted_in_weeks(self):
+        """Replicata: Codex's week ended at 70% on Dec 23, 2026, when the history kept the waste of each day in percent of a
+        bar. Start today's version on that history two days later.
+        Expectata: 0.3 weeks of quota went to waste.
+        Resultata if red: the total starts over, or 30% counts as 30 weeks."""
+        def as_it_was(db):
+            db.execute("CREATE TABLE waste (service TEXT, quota TEXT, day INTEGER, pct REAL, PRIMARY KEY (service, quota, day)) WITHOUT ROWID")
+            db.execute("INSERT INTO waste SELECT service, quota, day, 100 * weeks FROM wasted")
+            db.execute("DROP TABLE wasted")
+        steps = [(1, [self.codex(70, 2)]), (3, [self.codex(0, 170)]), (51, [self.codex(40, 170)])]
+        self.assertEqual(self.foot(*steps, between=as_it_was), ("0.30", {"Codex": "0.30"}))
 
     def test_waste_outlasts_a_failed_reading_and_a_change_of_preference(self):
-        """Replicata: METU's week ends at 80%, with Fable at 100% of its half. Then restart the dashboard while METU
+        """Replicata: METU's week ends at 80%, with Fable at 100% of its limit. Then restart the dashboard while METU
         can't be read. Then set prefer_fable to true.
-        Expectata: 20% of METU's week went to waste, each time.
+        Expectata: 0.2 weeks of METU's quota went to waste, each time.
         Resultata if red: the total drops when a login runs out, or depends on how the bars are divided."""
         def metu(total, fable, hours):
             card = quals.OutputQuals.claude_card("Claude METU", total, fable)
@@ -1591,14 +2666,15 @@ class WasteQuals(unittest.TestCase):
         failed = (4, [ud.Card("Claude METU", [], NOW, error="HTTP 401")])
         for steps, preference in ((weeks, False), ([*weeks, failed], False), (weeks, True), ([*weeks, failed], True)):
             with self.subTest(failed=len(steps) > 2, prefer_fable=preference):
-                self.assertEqual(self.foot(*steps, prefer_fable=preference), ("20.0%", {"METU": "20.0%"}))
+                self.assertEqual(self.foot(*steps, prefer_fable=preference), ("0.20", {"METU": "0.20"}))
 
     def test_graph_shows_the_total_and_whose_it_is(self):
         """Replicata: over four weeks METU leaves 40% each time and Codex 10%. Open the page on a phone and slide a finger
         along the graph at the foot.
         Expectata: the graph rises from nothing to the total, by the label on its axis, and fills a good part of its height.
         The finger reads the date, with its year, and the total then. Each account's part has the color of that account's
-        bar and is as large as the list says. The largest comes first. Nothing sticks out.
+        bar and is as large as the list says. The largest comes first in the list and is on top in the graph. No part covers
+        another. Nothing sticks out of the foot except for half of the dot at the end of the line.
         Resultata if red: the graph can't be read, or blames the wrong account."""
         def cards(week, used):
             claude = quals.OutputQuals.claude_card("Claude METU", used * 60, 0)
@@ -1607,7 +2683,7 @@ class WasteQuals(unittest.TestCase):
             return [claude, self.codex(used * 90, week * 168)]
         steps = [step for week in range(1, 6) for step in ((week * 168 - 167, cards(week, 0)), (week * 168 - 1, cards(week, 1)))][:9]
         total, parts = self.foot(*steps)
-        self.assertEqual((total, [*parts.items()]), ("200.0%", [("METU", "160.0%"), ("Codex", "40.0%")]))
+        self.assertEqual((total, [*parts.items()]), ("2.00", [("METU", "1.60"), ("Codex", "0.40")]))
         at = NOW + steps[-1][0] * self.HOUR
         dom = browser_dom(self.page, at, """<output></output><script>
           document.body.style.width = '390px';
@@ -1618,28 +2694,92 @@ class WasteQuals(unittest.TestCase):
             return [...plot.querySelectorAll('.callout-time, .usage-key')].map(e => e.textContent);
           };
           const reads = [0, .5, 1].map(read);
-          const heights = [...foot.querySelectorAll('.area')].map(a => {
-            const ys = Array.from(a.getAttribute('d').matchAll(/([0-9.]+),([0-9.]+)/g)).filter(m => Number(m[1]) > 99.99).map(m => Number(m[2]));
-            return Math.max(...ys) - Math.min(...ys);
-          });
+          // At the right end each part reaches from its own top down to that of the next one, and the last one to the bottom.
+          const tops = [...foot.querySelectorAll('.area')].map(a => Math.min(
+            ...Array.from(a.getAttribute('d').matchAll(/([0-9.]+),([0-9.]+)/g)).filter(m => Number(m[1]) > 99.99).map(m => Number(m[2]))));
+          const heights = tops.map((top, i) => [(tops[i + 1] ?? 100) - top, top]);
+          plot.scrollIntoView();
+          const seen = heights.map(([height, top]) => [...foot.querySelectorAll('.area')].indexOf(document.elementsFromPoint(
+            box.right - 3, plot.getBoundingClientRect().top + (top + height / 2) / 100 * box.height).find(e => e.matches('.area'))));
           // Where the line ends, in percent of the graph's height, and what that stands for by the label on the axis.
           const line = foot.querySelector('polyline').points, height = 100 - line.getItem(line.numberOfItems - 1).y;
           const labeled = 100 - parseFloat(plot.style.getPropertyValue('--top'));
           const axis = [height, height / labeled * parseFloat(plot.dataset.level.replaceAll(',', ''))];
-          document.querySelector('output').textContent = JSON.stringify([axis, reads, heights,
+          document.querySelector('output').textContent = JSON.stringify([axis, reads, heights, seen,
             ['.area', 'li'].map(part => [...foot.querySelectorAll(part)].map(e => color(e, '--accent'))),
             ['METU', 'Codex'].map(name => color([...document.querySelectorAll('.row')].find(r => r.querySelector('.name').textContent === name), '--accent')),
-            foot.scrollWidth <= foot.clientWidth]);
+            foot.scrollWidth <= foot.clientWidth + foot.querySelector('.plot i').offsetWidth / 2]);
         </script>""")
-        (height, end), reads, heights, areas, rows, fits = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom, re.S)[1]))
-        self.assertAlmostEqual(end, 200, places=3)
+        (height, end), reads, heights, seen, areas, rows, fits = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom, re.S)[1]))
+        self.assertAlmostEqual(end, 2, places=3)
         self.assertGreater(height, 40)
-        self.assertEqual((reads[0][1], reads[-1][1]), ("0.0%", "200.0%"))
+        self.assertEqual((reads[0][1], reads[-1][1]), ("0.00", "2.00"))
         self.assertIn(str(at.year), reads[-1][0])
-        self.assertTrue(0 < float(reads[1][1].rstrip("%")) < 200, reads)
-        self.assertAlmostEqual(heights[0] / heights[1], 4, places=3)
+        self.assertTrue(0 < float(reads[1][1]) < 2, reads)
+        (metu, top), (codex, below) = heights
+        self.assertAlmostEqual(metu / codex, 4, places=3)
+        self.assertLess(top, below)
+        self.assertEqual(seen, [0, 1])
         self.assertEqual(areas, [rows, rows])
         self.assertTrue(fits)
+
+    def test_each_loss_is_a_step(self):
+        """Replicata: Codex's week ends with 35% left, and a day later METU Codex's with 20% left. Open the page right after that
+        and slide a finger along the graph at the foot.
+        Expectata: the line and the colored parts under it stay level except for one step per loss. The finger reads the levels one
+        after the other, with a single one for each time.
+        Resultata if red: two sudden losses look like quota that leaked away over two days, or one moment has two totals."""
+        def cards(first, second):
+            return [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex METU")]
+        steps = [(1, cards((65, 2), (80, 26))), (3, cards((0, 170), (80, 26))), (27, cards((0, 170), (0, 194)))]
+        self.assertEqual(self.foot(*steps)[0], "0.55")
+        lines, reads = json.loads(html.unescape(re.search("<output>(.*?)</output>", browser_dom(self.page, NOW + 27 * self.HOUR, """<output></output><script>
+          const plot = document.querySelector('.waste .plot'), box = plot.getBoundingClientRect();
+          const drawn = [...plot.querySelectorAll('svg > *')].filter(line => getComputedStyle(line).stroke !== 'none');
+          const outlines = drawn.map(line => (line.getAttribute('d') ?? line.getAttribute('points')).match(/[0-9.]+/g).map(Number));
+          const lines = outlines.map(d => d.flatMap((n, i) => i % 2 ? [[d[i - 1], n]] : []));
+          const reads = Array.from({length: 41}, (_, i) => {
+            plot.dispatchEvent(new PointerEvent('pointerdown', {pointerType: 'touch', clientX: box.left + i / 40 * box.width, bubbles: true}));
+            return ['.callout-time', '.usage-key'].map(s => plot.querySelector(s).textContent);
+          });
+          document.querySelector('output').textContent = JSON.stringify([lines, reads]);
+        </script>"""), re.S)[1]))
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            for (x, y), (next_x, next_y) in itertools.pairwise(line):
+                self.assertTrue(x == next_x or y == next_y, line)
+        times, levels = zip(*dict.fromkeys(map(tuple, reads)))
+        self.assertEqual(len(times), len({*times}))
+        self.assertEqual([level for level, _ in itertools.groupby(levels)], ["0.00", "0.35", "0.55"])
+
+    def test_scale_of_the_graph_is_beside_it(self):
+        """Replicata: open the page after 40% of a week went to waste, in a wide window and on phones of all widths. Do it again
+        before the dashboard has any accounts.
+        Expectata: the two figures of the graph's scale are inside the window, left of the graph and right of the total and the list
+        beside it. There is room between the two dates below it.
+        Resultata if red: a figure can't be read on the total or on the colored parts of the graph, or two dates look like one."""
+        self.foot((1, [self.codex(60, 2)]), (3, [self.codex(0, 170)]))
+        filled = self.page
+        self.foot((1, []))
+        for page in (filled, self.page):
+            for figures, graph, room, dates in inspect_window(page, """
+              return [1280, 901, 390, 375, 374, 360, 359, 350, 344, 343, 320].map(width => {
+                at(width, 1220);
+                const plot = doc.querySelector('.waste .plot'), box = plot.getBoundingClientRect();
+                const beside = ['.waste-total', '.waste ul'].map(s => doc.querySelector(s).getBoundingClientRect().right).filter(x => x < box.left);
+                const figures = ['::before', '::after'].map(name => {
+                  const {right, width} = view.getComputedStyle(plot, name), end = box.right - parseFloat(right);
+                  return [end - parseFloat(width), end];
+                });
+                const dates = Array.from(doc.querySelectorAll('.waste .dates span'), date => date.getBoundingClientRect());
+                return [figures, box.left, Math.max(0, ...beside), dates[1].left - dates[0].right];
+              });
+            """):
+                for left, right in figures:
+                    self.assertLess(left, right)
+                    self.assertLessEqual(right, graph)
+                    self.assertGreaterEqual(left, room)
+                self.assertGreaterEqual(dates, 4)
 
 
 class AccountQuals(unittest.TestCase):

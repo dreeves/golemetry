@@ -666,7 +666,7 @@ except FileExistsError:
     def test_only_a_switch_that_does_something_stands_out(self):
         """Replicata: Claude Code is signed in to METU. Look at the switches on the personal row, on METU's and on
         Copilot's, which has one account.
-        Expectata: the personal row's, the one to click, is filled with that row's color. The other two are as gray as
+        Expectata: the personal row's, the one to click, has that row's color and bolder arrows. The other two are as gray as
         the row's other pills with nothing to report.
         Resultata if red: the most prominent switch is one that does nothing when clicked (as on Dec 21)."""
         page = ud.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.claude_card("Claude METU", 30, 10),
@@ -677,13 +677,14 @@ except FileExistsError:
           const look = el => (({backgroundColor, color, opacity}) => [backgroundColor, color, opacity])(getComputedStyle(el));
           document.body.dataset.seen = JSON.stringify([...document.querySelectorAll(".row")].map(row => [
             row.querySelector(".name").textContent, look(row.querySelector(".switch")), look(row.querySelector(".extra-usage")),
-            getComputedStyle(row.querySelector(".dot")).backgroundColor]));
+            getComputedStyle(row.querySelector("summary")).color, parseFloat(getComputedStyle(row.querySelector(".switch svg")).strokeWidth)]));
         </script>"""), NOW, 1)
         rows = {label: looks for label, *looks in json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1]))}
-        live, gray, dot = rows["Claude Fable"]
-        self.assertEqual((live[0], live[2]), (dot, "1"))
+        live, gray, dot, stroke = rows["Claude Fable"]
+        self.assertEqual(live[1:], [dot, "1"])
         for label in ("METU Fable", "METU non-Fable", "Copilot"):
             self.assertEqual(rows[label][0], gray, label)
+            self.assertGreater(stroke, rows[label][3], label)
 
     def test_page_opened_as_a_file_has_no_live_switch(self):
         """Replicata: save the page and open it as a file, where there is no server to post to.
