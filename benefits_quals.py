@@ -7,7 +7,7 @@ from unittest import mock
 
 from dashboard_quals import inspect_page
 from quals import NOW, epoch, CODEX_FIXTURE, CLAUDE_FIXTURE, COPILOT_FIXTURE, Home, codex_reply
-import guts as ud
+import guts
 
 
 class BenefitsQuals(unittest.TestCase):
@@ -17,13 +17,13 @@ class BenefitsQuals(unittest.TestCase):
         h = Home(codex=False)
         h.fake_codex({".codex-personal": codex_reply("OpenAI Codex", data)})
         with h.env():
-            return ud.codex_card("OpenAI Codex")
+            return guts.codex_card("OpenAI Codex")
 
     @staticmethod
     def claude(extra):
-        with mock.patch.object(ud, "claude_token", return_value="FAKE"), \
-                mock.patch.object(ud, "fetch_json", return_value=dict(CLAUDE_FIXTURE, extra_usage=extra)):
-            return ud.dashboard_card(ud.claude_card("Claude plan"))
+        with mock.patch.object(guts, "claude_token", return_value="FAKE"), \
+                mock.patch.object(guts, "fetch_json", return_value=dict(CLAUDE_FIXTURE, extra_usage=extra)):
+            return guts.dashboard_card(guts.claude_card("Claude plan"))
 
     @staticmethod
     def resets(*hours):
@@ -35,14 +35,14 @@ class BenefitsQuals(unittest.TestCase):
         """Replicata: 56% left for 100 hours, plus a reset expiring in 24 hours.
         Expectata: use 56 points over the next day. Spending the reset can restart the whole week.
         Resultata if red: the extra incentive is lost or a whole extra week gets counted twice."""
-        other = ud.Card("Codex METU", [ud.Window("168h", 50, NOW + dt.timedelta(hours=50), 604800)], NOW)
+        other = guts.Card("Codex METU", [guts.Window("168h", 50, NOW + dt.timedelta(hours=50), 604800)], NOW)
         card = self.codex(self.resets(24))
-        ranked, unranked = ud.priority_rows([card, other], NOW)
+        ranked, unranked = guts.priority_rows([card, other], NOW)
         self.assertEqual([r.card.service for r in ranked], ["OpenAI Codex", "Codex METU"])
         self.assertAlmostEqual(ranked[0].urgency, (.56 * 168 / 24) / (24 / 24))
         self.assertFalse(unranked)
         self.assertEqual(ranked[0].window.resets_at.timestamp(), epoch(100))
-        badges = ud.benefits_html(card, NOW)
+        badges = guts.benefits_html(card, NOW)
         self.assertIn(str(epoch(24) * 1000), badges)
         self.assertIn("↺ 1", badges)
         self.assertNotIn("secret", badges)
@@ -52,12 +52,12 @@ class BenefitsQuals(unittest.TestCase):
         Expectata: the second deadline requires a whole intervening refill within 60 hours.
         Resultata if red: sorting changes when response order changes, or distant resets inflate urgency."""
         card = self.codex(self.resets(60, 48, 110, 115))
-        ranked, _ = ud.priority_rows([card], NOW)
+        ranked, _ = guts.priority_rows([card], NOW)
         self.assertAlmostEqual(ranked[0].urgency, (1.56 * 168 / 60) / (60 / 24))
-        self.assertEqual(ud.live_benefits(card, NOW).resets, 4)
+        self.assertEqual(guts.live_benefits(card, NOW).resets, 4)
         later = NOW + dt.timedelta(hours=48)
-        self.assertEqual(ud.live_benefits(card, later).resets, 3)
-        self.assertNotIn(str(epoch(48) * 1000), ud.benefits_html(card, later))
+        self.assertEqual(guts.live_benefits(card, later).resets, 3)
+        self.assertNotIn(str(epoch(48) * 1000), guts.benefits_html(card, later))
 
     def test_partial_or_missing_inventory(self):
         """Replicata: counted resets with no details, capped details, no expiry, a past expiry or no summary.
@@ -68,10 +68,10 @@ class BenefitsQuals(unittest.TestCase):
                                (self.resets(-1, 0, 101), 1), (self.resets(), 0), (None, None)]:
             with self.subTest(summary=summary):
                 card = self.codex(summary)
-                ranked, _ = ud.priority_rows([card], NOW)
+                ranked, _ = guts.priority_rows([card], NOW)
                 self.assertAlmostEqual(ranked[0].urgency, (.56 * 168 / 100) / (100 / 24))
-                badges = ud.benefits_html(card, NOW)
-                self.assertEqual(ud.live_benefits(card, NOW).resets, count)
+                badges = guts.benefits_html(card, NOW)
+                self.assertEqual(guts.live_benefits(card, NOW).resets, count)
                 [pill] = re.findall(r'<[^>]*class="benefits-badge reset-credit[^"]*"[^>]*>[^<]*<', badges)
                 self.assertIn(f">↺ {'—' if count is None else count}<", pill)
                 self.assertEqual("is-muted" in pill, not count)
@@ -91,7 +91,7 @@ class BenefitsQuals(unittest.TestCase):
           });
         """)
         self.assertEqual(seen, [[hours, cue] for hours, cue in cues])
-        claude_badges = ud.benefits_html(self.claude(dict(is_enabled=False)), NOW)
+        claude_badges = guts.benefits_html(self.claude(dict(is_enabled=False)), NOW)
         [pill] = re.findall(r'<a [^>]*class="benefits-badge reset-credit[^"]*"[^>]*>[^<]*</a>', claude_badges)
         self.assertIn('href="https://claude.ai/settings/usage"', pill)
         self.assertIn("is-muted", pill)
@@ -117,7 +117,7 @@ class BenefitsQuals(unittest.TestCase):
                              currency=code, decimal_places=places)
                 card = self.claude(extra)
                 self.assertEqual(len(card.windows), 3)
-                badges = ud.benefits_html(card, NOW)
+                badges = guts.benefits_html(card, NOW)
                 [pill] = re.findall(r'<a [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*</a>', badges)
                 self.assertIn(f">{label}<", pill)
                 self.assertNotIn("is-muted", pill)
@@ -126,19 +126,19 @@ class BenefitsQuals(unittest.TestCase):
                 self.assertIn('href="https://claude.ai/settings/usage"', pill)
                 if code == "USD":
                     self.assertNotIn("USD", pill)
-                self.assertEqual(len(ud.priority_rows([card], NOW)[0]), 2)
+                self.assertEqual(len(guts.priority_rows([card], NOW)[0]), 2)
 
     def test_uncapped_extra_and_unreported_currency(self):
         """Replicata: reported spend without a cap or a unit, then a disabled account.
         Expectata: raw units remain visible without inventing $, and disabled accounts show grayed-out $0.
         Resultata if red: a made-up dollar amount appears, or disabled accounts suppress the pill."""
         card = self.claude(dict(is_enabled=True, used_credits=500, monthly_limit=None, utilization=None))
-        badges = ud.benefits_html(card, NOW)
+        badges = guts.benefits_html(card, NOW)
         [pill] = re.findall(r'<a [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*</a>', badges)
         self.assertIn("500", pill)
         self.assertNotIn("USD", pill)
         self.assertNotIn("$", pill)
-        disabled = ud.benefits_html(self.claude(dict(is_enabled=False)), NOW)
+        disabled = guts.benefits_html(self.claude(dict(is_enabled=False)), NOW)
         [zero] = re.findall(r'<a [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*</a>', disabled)
         self.assertIn(">$0<", zero)
         self.assertIn("is-muted", zero)
@@ -158,7 +158,7 @@ class BenefitsQuals(unittest.TestCase):
             ("Antigravity", None),
         ]:
             with self.subTest(service=service):
-                badges = ud.benefits_html(ud.Card(service, [], NOW), NOW)
+                badges = guts.benefits_html(guts.Card(service, [], NOW), NOW)
                 [pill] = re.findall(r'<[^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*<', badges)
                 self.assertIn(">$0<", pill)
                 self.assertIn("is-muted", pill)
@@ -184,7 +184,7 @@ class BenefitsQuals(unittest.TestCase):
              "$0", True),
         ]:
             with self.subTest(label=label):
-                badges = ud.benefits_html(card, NOW)
+                badges = guts.benefits_html(card, NOW)
                 [pill] = re.findall(r'<a [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*</a>', badges)
                 self.assertIn(f">{want_text}<", pill)
                 self.assertEqual("is-muted" in pill, want_muted)
@@ -192,10 +192,10 @@ class BenefitsQuals(unittest.TestCase):
                     self.assertNotIn("$0", pill)
         premium = dict(COPILOT_FIXTURE["quota_snapshots"]["premium_interactions"],
                        overage_count=0, overage_permitted=True)
-        with mock.patch.object(ud, "copilot_usage", return_value={**COPILOT_FIXTURE, "quota_snapshots": {"premium_interactions": premium}}):
-            cop = ud.copilot_card()
+        with mock.patch.object(guts, "copilot_usage", return_value={**COPILOT_FIXTURE, "quota_snapshots": {"premium_interactions": premium}}):
+            cop = guts.copilot_card()
         [pill] = re.findall(r'<a [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*</a>',
-                            ud.benefits_html(cop, NOW))
+                            guts.benefits_html(cop, NOW))
         self.assertIn(">$0<", pill)
         self.assertIn("is-muted", pill)
         self.assertTrue(self.codex(None, individualLimit={"unit": "usd", "limit": "100", "used": None}).error)
@@ -205,13 +205,13 @@ class BenefitsQuals(unittest.TestCase):
         it names no unit.
         Expectata: the credits used, with the cap in the tooltip. Without a cap, none used is the grayed-out $0.
         Resultata if red: credits look like dollars, or a zero without a cap looks like spending."""
-        credits = ud.L["credits"]
+        credits = guts.L["credits"]
         for used, limit, text, budget, muted in (("120.5", "500", f"{credits} 120.5", "500", False),
                                                  ("0", "500", f"{credits} 0", "500", False),
                                                  ("7", "unlimited", f"{credits} 7", "∞", False),
                                                  ("0", "unlimited", "$0", "∞", True)):
             with self.subTest(used=used, limit=limit):
-                badges = ud.benefits_html(self.codex(None, individualLimit={"used": used, "limit": limit}), NOW)
+                badges = guts.benefits_html(self.codex(None, individualLimit={"used": used, "limit": limit}), NOW)
                 [(cls, tip, shown)] = re.findall(r'class="benefits-badge extra-usage([^"]*)".*? data-tip="([^"]*)"[^>]*>([^<]*)<', badges)
                 self.assertEqual((shown, "is-muted" in cls), (text, muted))
                 self.assertIn(budget, tip)
@@ -223,21 +223,21 @@ class BenefitsQuals(unittest.TestCase):
         Resultata if red: a paid balance inflates spend or breaks ordinary weekly usage."""
         card = self.codex(None, credits={"hasCredits": True, "unlimited": False, "balance": "78.55"},
                           individualLimit={"unit": "usd", "limit": "100", "used": "8.50", "resetsAt": epoch(7)})
-        badges = ud.benefits_html(card, NOW)
+        badges = guts.benefits_html(card, NOW)
         [pill] = re.findall(r'<a [^>]*class="benefits-badge extra-usage[^"]*"[^>]*>[^<]*</a>', badges)
         self.assertIn(">$8.50<", pill)
         self.assertIn("$100", pill)
         self.assertIn('href="https://chatgpt.com/codex/settings/usage"', pill)
         self.assertNotIn("USD", pill)
         self.assertNotIn("78.55", badges)
-        self.assertEqual(ud.priority_rows([card], NOW)[0][0].window.used_pct, 44)
+        self.assertEqual(guts.priority_rows([card], NOW)[0][0].window.used_pct, 44)
 
     def test_undisclosed_credit_balance(self):
         """Replicata: an account has extra credits but the app-server omits the balance.
         Expectata: the weekly usage still displays. Resultata if red: an optional field blanks the row."""
         card = self.codex(None, credits={"hasCredits": True, "unlimited": False, "balance": None})
         self.assertIsNone(card.error)
-        self.assertEqual(ud.priority_rows([card], NOW)[0][0].window.used_pct, 44)
+        self.assertEqual(guts.priority_rows([card], NOW)[0][0].window.used_pct, 44)
 
     def test_spending_never_becomes_a_recurring_window(self):
         """Replicata: the extra-usage item includes a cap date alongside utilization.
@@ -245,23 +245,23 @@ class BenefitsQuals(unittest.TestCase):
         card = self.claude(dict(is_enabled=True, used_credits=500, monthly_limit=10000, utilization=5,
                                resets_at=(NOW + dt.timedelta(days=8)).isoformat()))
         self.assertEqual(len(card.windows), 3)
-        self.assertIn("500", ud.benefits_html(card, NOW))
+        self.assertIn("500", guts.benefits_html(card, NOW))
 
     def test_uncapped_spend_still_needs_valid_currency_precision(self):
         """Replicata: an uncapped extra-usage item includes a fractional precision.
         Expectata: reject the field while parsing. Resultata if red: uncapped spend can be mis-scaled."""
         with self.assertRaises(AssertionError):
-            ud.parse_claude({"extra_usage": dict(is_enabled=True, used_credits=500, monthly_limit=None,
-                                                  utilization=None, decimal_places=.5)})
+            guts.parse_claude({"extra_usage": dict(is_enabled=True, used_credits=500, monthly_limit=None,
+                                                    utilization=None, decimal_places=.5)})
 
     def test_copilot_overage_is_separate(self):
         """Replicata: Copilot includes paid overage and ordinary credits used in one snapshot.
         Expectata: only the overage appears as extra usage. Resultata if red: all credits appear as spend."""
         premium = dict(COPILOT_FIXTURE["quota_snapshots"]["premium_interactions"],
                        overage_count=4.75, overage_permitted=True, credits_used=328)
-        with mock.patch.object(ud, "copilot_usage", return_value={**COPILOT_FIXTURE, "quota_snapshots": {"premium_interactions": premium}}):
-            card = ud.copilot_card()
-        badges = ud.benefits_html(card, NOW)
+        with mock.patch.object(guts, "copilot_usage", return_value={**COPILOT_FIXTURE, "quota_snapshots": {"premium_interactions": premium}}):
+            card = guts.copilot_card()
+        badges = guts.benefits_html(card, NOW)
         self.assertIn("4.75", badges)
         self.assertNotIn("328", badges)
 

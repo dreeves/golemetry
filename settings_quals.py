@@ -15,7 +15,7 @@ from unittest import mock
 
 import quals
 import golemetry
-import guts as ud
+import guts
 
 HOME = {"config_dir": ".claude-home", "org": "org-home", "short": "Home"}
 WORK = {"home": ".codex-work", "account": "acct-work", "short": "Work"}
@@ -94,7 +94,7 @@ def started(extra="", before="", after=""):
     shared = SimpleNamespace(told=[], hours=0, clock=quals.NOW, room=True, asked=threading.Event(), answer=threading.Event())
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(quals, "shared", shared, create=True):
         path = Path(tmp, "guts.py")
-        path.write_text(Path(ud.SOURCE).read_text(encoding="utf-8") + READERS + extra + f"""
+        path.write_text(Path(guts.SOURCE).read_text(encoding="utf-8") + READERS + extra + f"""
 plain_page = html_page
 def html_page(*args, **kwargs):
     page = plain_page(*args, **kwargs).replace("</script></body>", {f"{{{after}}}"!r} + "</script></body>")
@@ -192,7 +192,7 @@ class SettingsQuals(unittest.TestCase):
         self.assertEqual((was_open, later), (False, 0))
         self.assertEqual((dict(claude), dict(codex), prefer_fable), (home, WORK, True))
         self.assertEqual({k: v for k, v in other if v}, {"GitHub Copilot": True})
-        self.assertEqual({k for k, _ in other}, ud.SINGLE_SERVICES)
+        self.assertEqual({k for k, _ in other}, guts.SINGLE_SERVICES)
 
     def test_browser_hands_its_settings_to_a_server_that_has_none(self):
         """Replicata: set up an account with an accent in its name, then restart the dashboard. It opens its page in the same
@@ -237,14 +237,14 @@ class SettingsQuals(unittest.TestCase):
             over = shared.clock + dt.timedelta(seconds=seconds)
             if len(seen) == 1 and seen[0] + minute <= over:
                 shared.clock = seen[0] + minute
-                self.assertEqual(request(local.RequestHandlerClass, f"POST {ud.refresh_path('acct-work')}")[0], 204)
+                self.assertEqual(request(local.RequestHandlerClass, f"POST {guts.refresh_path('acct-work')}")[0], 204)
                 look()
             shared.clock = over
             if over > quals.NOW + 13 * minute:
                 done.set()
                 raise SystemExit
-        self.addCleanup(ud.configure_accounts, **quals.ACCOUNTS, prefer_fable=True)
-        ud.configure_accounts(claude={}, codex={}, other=[], prefer_fable=False)  # What a start has.
+        self.addCleanup(guts.configure_accounts, **quals.ACCOUNTS, prefer_fable=True)
+        guts.configure_accounts(claude={}, codex={}, other=[], prefer_fable=False)  # What a start has.
         with started(extra="""
 def now():
     return shared.clock
@@ -253,7 +253,7 @@ plain_draw = draw_dashboard
 def draw_dashboard(cards, **kwargs):
     assert shared.room or not any(card.windows for card in cards), "disk full"
     return plain_draw(cards, **kwargs)
-""") as (_, path, shared), mock.patch.object(ud, "SOURCE", str(path)), mock.patch("webbrowser.open", side_effect=browser), \
+""") as (_, path, shared), mock.patch.object(guts, "SOURCE", str(path)), mock.patch("webbrowser.open", side_effect=browser), \
                 mock.patch.object(golemetry, "make_server", return_value=local), \
                 mock.patch.object(golemetry, "time", mock.Mock(sleep=pause), create=True), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as terminal:
@@ -414,8 +414,8 @@ def draw_dashboard(cards, **kwargs):
     def test_polls_go_on_while_an_edit_waits(self):
         """Replicata: open the section, tick a box, and do something else for five minutes.
         Expectata: the page asks for a new poll. Resultata if red: the graphs get a gap."""
-        card = ud.Card("Claude Duet", [], quals.NOW, error="x")
-        page = ud.html_page([card], at=quals.NOW).replace("</script></body>", f"{{{FORM}" + """
+        card = guts.Card("Claude Duet", [], quals.NOW, error="x")
+        page = guts.html_page([card], at=quals.NOW).replace("</script></body>", f"{{{FORM}" + """
           form.closest("details").open = true;
           form.elements.prefer_fable.click();
           const later = Date.now() + 300000;
@@ -441,7 +441,7 @@ def draw_dashboard(cards, **kwargs):
           }
         """) as (handler, _, shared):
             dom, (said, entry, kept) = browse(handler)
-        self.assertIn(ud.L["bad_folder"].format(folder=".codex"), said)
+        self.assertIn(guts.L["bad_folder"].format(folder=".codex"), said)
         self.assertEqual((entry, kept), (".codex", json.loads(settings(codex=[WORK]))))
         self.assertEqual(list(quals.OutputQuals.rows(dom)), ["Work"])
 
@@ -466,7 +466,7 @@ def draw_dashboard(cards, **kwargs):
     def test_saved_page_has_no_live_button(self):
         """Replicata: save the page and open it as a file, where there is no server to send settings to.
         Expectata: the button of the form is grayed out. Resultata if red: a click on it fails."""
-        self.assertRegex(quals.browser_dom(ud.html_page([], at=quals.NOW), quals.NOW), r'<button class="save"[^>]* disabled')
+        self.assertRegex(quals.browser_dom(guts.html_page([], at=quals.NOW), quals.NOW), r'<button class="save"[^>]* disabled')
 
     def test_wrong_settings_change_nothing(self):
         """Replicata: while the page shows two accounts, send settings with another answer about Fable and one thing wrong: a
@@ -505,7 +505,7 @@ def draw_dashboard(cards, **kwargs):
                     self.assertIn(reason, said)
                     self.assertEqual(request(handler, "GET /"), before)
                     for service in "org-home", "acct-work":
-                        self.assertEqual(request(handler, f"POST {ud.refresh_path(service)}")[0], 204)
+                        self.assertEqual(request(handler, f"POST {guts.refresh_path(service)}")[0], 204)
                     found = rows(handler)
                     self.assertEqual(set(found), {"Home", "Work"})
                     self.assertNotIn("data-error", "".join(found.values()))
@@ -567,7 +567,7 @@ def draw_dashboard(cards, **kwargs):
             request(handler, "POST /settings", settings(claude=[HOME], codex=[WORK]))
             request(handler, "POST /poll")
             shared.hours = 1
-            request(handler, f"POST {ud.refresh_path('acct-work')}")
+            request(handler, f"POST {guts.refresh_path('acct-work')}")
             older = quals.OutputQuals.fetched_ms(request(handler, "GET /")[1])
             request(handler, "POST /settings", settings(codex=[WORK]))
             page = request(handler, "GET /")[1]
@@ -660,7 +660,7 @@ def claude_card(service):
             shared.room = True
             self.assertEqual(status, 500)
             self.assertIn("disk full", said)
-            self.assertEqual(request(handler, f"POST {ud.refresh_path('acct-work')}")[0], 204)
+            self.assertEqual(request(handler, f"POST {guts.refresh_path('acct-work')}")[0], 204)
             self.assertEqual(list(rows(handler)), ["Work"])
 
     def test_poll_that_cant_be_drawn_is_tried_again(self):
@@ -680,7 +680,7 @@ def claude_card(service):
         """Replicata: save guts.py. While the server loads it, change the settings.
         Expectata: the page comes from the saved code and goes by the new settings.
         Resultata if red: the old code is back until the next save, and nothing says so."""
-        base = ud.http.server.BaseHTTPRequestHandler
+        base = guts.http.server.BaseHTTPRequestHandler
         parse = base.parse_request
         with started() as (handler, path, shared):
             def save_during_request(connection):

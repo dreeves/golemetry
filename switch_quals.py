@@ -25,19 +25,19 @@ from unittest import mock
 import quals
 from quals import CODEX_FIXTURE, EXPIRED, FRESH, NOW, Home, codex_reply, fake_fetch
 import golemetry
-import guts as ud
+import guts
 
 
 def claude_content(service, token, expires_ms=FRESH, ends_ms=FRESH, **extra):
     """What Claude Code stores for a login of `service`'s organization, beside anything in `extra`. `ends_ms` is when the
     login itself runs out, about four weeks after its sign-in."""
     return {"claudeAiOauth": {"accessToken": token, "refreshToken": "R-" + token, "expiresAt": expires_ms,
-                              "refreshTokenExpiresAt": ends_ms, "organizationUuid": ud.CLAUDE_LOGINS[service].org}, **extra}
+                              "refreshTokenExpiresAt": ends_ms, "organizationUuid": guts.CLAUDE_LOGINS[service].org}, **extra}
 
 
 def codex_content(service, token):
     """What Codex stores for a login of `service`'s account."""
-    return {"tokens": {"account_id": ud.CODEX_LOGINS[service].account, "refresh_token": token}, "last_refresh": "x"}
+    return {"tokens": {"account_id": guts.CODEX_LOGINS[service].account, "refresh_token": token}, "last_refresh": "x"}
 
 
 def claude_login(h, folder, *args, **kwargs):
@@ -111,7 +111,7 @@ def post(handler, path):
 
 def click(handler, service):
     """Click the switch on `service`'s row."""
-    return post(handler, ud.switch_path(service))
+    return post(handler, guts.switch_path(service))
 
 
 def switch(service):
@@ -122,8 +122,8 @@ def switch(service):
 
 def cards():
     """One reading of each Claude and Codex account."""
-    return [quals.OutputQuals.claude_card(s, 30, 10) for s in ud.CLAUDE_LOGINS] + [
-        quals.OutputQuals.codex_week(s, 5) for s in ud.CODEX_LOGINS]
+    return [quals.OutputQuals.claude_card(s, 30, 10) for s in guts.CLAUDE_LOGINS] + [
+        quals.OutputQuals.codex_week(s, 5) for s in guts.CODEX_LOGINS]
 
 
 def highlighted(handler):
@@ -193,7 +193,7 @@ class Keychain:
 
     @contextlib.contextmanager
     def env(self, h):
-        with h.env(), mock.patch("platform.system", return_value="Darwin"), mock.patch.object(ud.subprocess, "run", self.run):
+        with h.env(), mock.patch("platform.system", return_value="Darwin"), mock.patch.object(guts.subprocess, "run", self.run):
             yield
 
 
@@ -262,9 +262,9 @@ class SwitchQuals(unittest.TestCase):
         h = Home()
         chain = Keychain(h.dir)
         chain.refused.add("Claude Code-credentials")
-        with chain.env(h), mock.patch.object(ud, "now", return_value=NOW), contextlib.redirect_stderr(io.StringIO()) as said:
-            page = ud.draw_dashboard(cards())
-        self.assertEqual(quals.OutputQuals.rows(page).keys(), quals.OutputQuals.rows(ud.html_page(cards(), NOW)).keys())
+        with chain.env(h), mock.patch.object(guts, "now", return_value=NOW), contextlib.redirect_stderr(io.StringIO()) as said:
+            page = guts.draw_dashboard(cards())
+        self.assertEqual(quals.OutputQuals.rows(page).keys(), quals.OutputQuals.rows(guts.html_page(cards(), NOW)).keys())
         self.assertFalse({label for label in marked(page) if "Fable" in label})
         self.assertIn("security find-generic-password: 36", said.getvalue())
 
@@ -365,14 +365,14 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         h = Home()
         claude_login(h, ".claude", "Claude METU", "METU-1")
         claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
-        write, tokens = ud.JsonFile.write, lambda: [(stored(h, f) or {}).get("claudeAiOauth", {}).get("accessToken")
-                                                    for f in (".claude", ".claude-metu-parked", ".claude-personal-parked")]
+        write, tokens = guts.JsonFile.write, lambda: [(stored(h, f) or {}).get("claudeAiOauth", {}).get("accessToken")
+                                                      for f in (".claude", ".claude-metu-parked", ".claude-personal-parked")]
 
         def write_and_refresh(file, content):
             write(file, content)
             if "metu-parked" in file.path:
                 claude_login(h, ".claude", "Claude METU", "METU-2")
-        with h.env(), mock.patch.object(ud.JsonFile, "write", write_and_refresh):
+        with h.env(), mock.patch.object(guts.JsonFile, "write", write_and_refresh):
             with self.assertRaises(AssertionError):
                 switch("Claude plan")
             refused = tokens()
@@ -390,9 +390,9 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         h = Home()
         metu = claude_login(h, ".claude", "Claude METU", "ACTIVE-METU", mcpOAuth={"server": "kept"})
         personal = claude_login(h, ".claude-personal-parked", "Claude plan", "PARKED-PERSONAL")
-        config = json.dumps({"numStartups": 7, "oauthAccount": {"organizationUuid": ud.CLAUDE_LOGINS["Claude METU"].org}})
+        config = json.dumps({"numStartups": 7, "oauthAccount": {"organizationUuid": guts.CLAUDE_LOGINS["Claude METU"].org}})
         Path(h.dir, ".claude.json").write_text(config)
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW):
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW):
             handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             self.assertEqual(click(handler, "Claude plan"), (204, ""))
@@ -415,7 +415,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         h.fake_codex({".codex-personal-parked": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
         metu = codex_login(h, ".codex", "Codex METU", "ACTIVE-METU")
         personal = codex_login(h, ".codex-personal-parked", "OpenAI Codex", "PARKED-PERSONAL")
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW):
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW):
             handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             self.assertEqual(click(handler, "OpenAI Codex"), (204, ""))
@@ -441,7 +441,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         codex_metu = codex_login(h, ".codex", "Codex METU", "METU")
         new, codex_new = claude_content("Claude plan", "NEW"), codex_content("OpenAI Codex", "NEW")
         logs = [sign_in_program(h, "claude", new), sign_in_program(h, "codex", codex_new)]
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW):
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW):
             handler = golemetry.make_handler(cards(), NOW)
             for service in ("Claude plan", "OpenAI Codex"):
                 self.assertEqual(click(handler, service), (204, ""))
@@ -452,8 +452,8 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
             modes = [stat.S_IMODE(os.stat(Path(h.dir, f + "-personal-parked")).st_mode) for f in (".claude", ".codex")]
         self.assertEqual(modes, [0o700] * 2)
         self.assertEqual((claude_seen, codex_seen), ([".claude-personal-parked", metu], [".codex-personal-parked", codex_metu]))
-        self.assertIn(ud.CLAUDE_LOGINS["Claude plan"].org, " ".join(claude_args))
-        self.assertIn(ud.CODEX_LOGINS["OpenAI Codex"].account, " ".join(codex_args))
+        self.assertIn(guts.CLAUDE_LOGINS["Claude plan"].org, " ".join(claude_args))
+        self.assertIn(guts.CODEX_LOGINS["OpenAI Codex"].account, " ".join(codex_args))
         self.assertEqual(found, [{**new, "mcpOAuth": {"server": "kept"}}, {"claudeAiOauth": metu["claudeAiOauth"]}, None])
         self.assertEqual(codex_found, [codex_new, codex_metu, None])
         self.assertEqual(marked, {"Claude Fable", "Claude non-Fable", "Codex"})
@@ -513,7 +513,7 @@ try:
 except FileExistsError:
     pass""")
         outcomes = []
-        with h.env(), mock.patch.object(ud, "SIGN_IN_TIMEOUT_S", 5):
+        with h.env(), mock.patch.object(guts, "SIGN_IN_TIMEOUT_S", 5):
             handler = golemetry.make_handler()
             abandoned = threading.Thread(target=lambda: outcomes.append(click(handler, "Claude plan")))
             abandoned.start()
@@ -646,9 +646,9 @@ except FileExistsError:
         week = quals.OutputQuals.codex_week
         cards = [quals.OutputQuals.claude_card(s, 30, 10) for s in ("Claude plan", "Claude METU")]
         cards += [week("OpenAI Codex", 5), week("Codex METU", 6),
-                  ud.Card("GitHub Copilot", [ud.Window("premium_interactions", 1.0, None)], NOW)]
+                  guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1.0, None)], NOW)]
         active = {"Claude METU", "OpenAI Codex"}
-        page = ud.html_page(cards, at=NOW, active=active)
+        page = guts.html_page(cards, at=NOW, active=active)
         routes = {}
         for service in (c.service for c in cards):
             rows = quals.OutputQuals.service_rows(page, service) if service != "GitHub Copilot" else {
@@ -660,7 +660,7 @@ except FileExistsError:
         self.assertEqual(routes, {"Claude plan": {"/switch/Claude%20plan"}, "Claude METU": set(),
                                   "OpenAI Codex": set(), "Codex METU": {"/switch/Codex%20METU"},
                                   "GitHub Copilot": set()})
-        public = ud.html_page(cards, at=NOW, active=active, public_url="https://example.com/")
+        public = guts.html_page(cards, at=NOW, active=active, public_url="https://example.com/")
         self.assertNotIn("/switch/", public)
 
     def test_only_a_switch_that_does_something_stands_out(self):
@@ -669,9 +669,9 @@ except FileExistsError:
         Expectata: the personal row's, the one to click, has that row's color and bolder arrows. The other two are as gray as
         the row's other pills with nothing to report.
         Resultata if red: the most prominent switch is one that does nothing when clicked (as on Dec 21)."""
-        page = ud.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.claude_card("Claude METU", 30, 10),
-                             ud.Card("GitHub Copilot", [ud.Window("premium_interactions", 1.0, None)], NOW)],
-                            at=NOW, active={"Claude METU"})
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.claude_card("Claude METU", 30, 10),
+                               guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1.0, None)], NOW)],
+                              at=NOW, active={"Claude METU"})
         # Served, not opened as a file, where no switch can be clicked.
         _, dom = quals.browser_session(page.replace("</script>", """
           const look = el => (({backgroundColor, color, opacity}) => [backgroundColor, color, opacity])(getComputedStyle(el));
@@ -689,7 +689,7 @@ except FileExistsError:
     def test_page_opened_as_a_file_has_no_live_switch(self):
         """Replicata: save the page and open it as a file, where there is no server to post to.
         Expectata: its switches can't be clicked. Resultata if red: a click pulses, fails and turns the switch red."""
-        page = ud.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10)], at=NOW)
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10)], at=NOW)
         self.assertEqual([len(re.findall(r'<button [^>]*data-switch=[^>]*' + state, quals.browser_dom(page, NOW))) for state in ("", "disabled")],
                          [2, 2])
 
@@ -704,7 +704,7 @@ except FileExistsError:
         claude_login(h, ".claude", "Claude METU", "METU")
         claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
         token = lambda: stored(h, ".claude")["claudeAiOauth"]["accessToken"]
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW):
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW):
             handler = golemetry.make_handler(cards(), NOW)
             bare = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\n\r\n")[0], token(), highlighted(handler)
             ok = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")[0], token(), highlighted(handler)
@@ -767,7 +767,7 @@ with open(path, "w") as f:
         h = Home()
         claude_login(h, ".claude", "Claude METU", "METU")
         personal = claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
-        plain = ud.html_page
+        plain = guts.html_page
 
         def clicking(*args, **kwargs):
             """The page, whose switch is clicked as soon as it is first opened."""
@@ -778,7 +778,7 @@ with open(path, "w") as f:
               }
             </script>"""), NOW)
 
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "html_page", clicking):
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW), mock.patch.object(guts, "html_page", clicking):
             handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             with quals.serving(handler) as url:
@@ -798,7 +798,7 @@ with open(path, "w") as f:
         other["claudeAiOauth"]["organizationUuid"] = "some-other-organization"
         Path(h.dir, ".claude", ".credentials.json").write_text(json.dumps(other))
         card = quals.OutputQuals.claude_card("Claude plan", 30, 10)
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW), \
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW), \
                 contextlib.redirect_stderr(io.StringIO()) as terminal:
             handler = golemetry.make_handler([card], NOW)
             code, _, reply = quals.OutputQuals().send(
@@ -806,7 +806,7 @@ with open(path, "w") as f:
         self.assertEqual(code, 500)
         self.assertIn("some-other-organization", terminal.getvalue())
         self.assertIn("some-other-organization", reply)
-        page = ud.html_page([card], at=NOW).replace("</script>", f"""
+        page = guts.html_page([card], at=NOW).replace("</script>", f"""
           window.fetch = async () => new Response({json.dumps(reply)}, {{status: 500}});
           const [button] = document.querySelectorAll("[data-switch]");
           button.click();
@@ -823,8 +823,8 @@ with open(path, "w") as f:
         Expectata: until the server answers, the switches of both rows are out of action. After the reload both are
         marked, their tooltips give the reason, and both can be clicked again.
         Resultata if red: the reload wipes the reason, and the click looks like it did nothing."""
-        page = ud.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.codex_week("OpenAI Codex", 5)],
-                            at=NOW).replace("</script>", """
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.codex_week("OpenAI Codex", 5)],
+                              at=NOW).replace("</script>", """
           const switches = [...document.querySelectorAll("[data-switch^='/switch/Claude']")];
           if (!history.state?.started) {
             history.replaceState({started: true}, "");
@@ -849,8 +849,8 @@ with open(path, "w") as f:
         Expectata: the page reloads at once, which moves the highlight.
         Resultata if red: the login is switched and the page still marks the other account until the last answer is in.
         The click looks like it did nothing."""
-        page = ud.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10)], at=NOW,
-                            fetched={"Claude plan": NOW - dt.timedelta(seconds=ud.POLL_S)}).replace("<script>", """<script>
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10)], at=NOW,
+                              fetched={"Claude plan": NOW - dt.timedelta(seconds=guts.POLL_S)}).replace("<script>", """<script>
           const posts = [];
           window.fetch = async path => {
             posts.push(path);
@@ -867,7 +867,7 @@ with open(path, "w") as f:
         _, dom = quals.browser_session(page, NOW, 1)
         self.assertIn("data-seen", dom)
         self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])),
-                         ["/poll", ud.switch_path("Claude plan")])
+                         ["/poll", guts.switch_path("Claude plan")])
 
     def test_two_switches_show_together(self):
         """Replicata: click the switch on Claude's row and then the one on Codex's. The server is done with the first while it
@@ -875,8 +875,8 @@ with open(path, "w") as f:
         Expectata: the first button stays out of action until the second switch is done too. Then the page reloads.
         Resultata if red: the first switch looks like it did nothing, and a second click on it is refused. Or the page forgets
         the second one, and that one looks like it did nothing, for up to five minutes."""
-        page = ud.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.codex_week("OpenAI Codex", 5)],
-                            at=NOW).replace("</script>", """
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.codex_week("OpenAI Codex", 5)],
+                              at=NOW).replace("</script>", """
           const pair = ["Claude", "Codex"].map(tool => document.querySelector(`[data-switch*=${tool}]`));
           if (!history.state?.started) {
             history.replaceState({started: true}, "");
@@ -897,8 +897,8 @@ with open(path, "w") as f:
         to the personal account in Claude Code itself, so that its row has no live switch any more. Then switch to METU.
         Expectata: the personal row's switch is an ordinary one.
         Resultata if red: it is red again, with a reason that no longer holds."""
-        both = [quals.OutputQuals.claude_card(s, 30, 10) for s in ud.CLAUDE_LOGINS]
-        steps = [ud.html_page(both, at=NOW, active=active) for active in ((), {"Claude plan"}, {"Claude METU"})]
+        both = [quals.OutputQuals.claude_card(s, 30, 10) for s in guts.CLAUDE_LOGINS]
+        steps = [guts.html_page(both, at=NOW, active=active) for active in ((), {"Claude plan"}, {"Claude METU"})]
         script = """
           const step = history.state?.step ?? 0;
           history.replaceState({...history.state, step: step + 1}, "");
@@ -926,15 +926,15 @@ with open(path, "w") as f:
         with quals.once_focused(quals.freeze_clock(steps[0].replace("</script>", script), NOW)) as first, quals.serving(Handler) as url:
             pages = [first, *(quals.freeze_clock(step.replace("</script>", script), NOW) for step in steps[1:])]
             dom = quals.chrome_dom(url, "--virtual-time-budget=2000")
-        self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [False, ud.L["switch_to"]])
+        self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [False, guts.L["switch_to"]])
 
     def lapsed(self):
         """A home in which the dashboard's own METU logins, for Claude and for Codex, have run out, while Claude Code and Codex
         have personal ones. Also what reads the log of each tool's browser sign-ins, which work."""
         h = Home(codex=False, metu=False)
-        h.write_login(ud.CLAUDE_LOGINS["Claude METU"].config_dir, "OLD", "Claude METU", EXPIRED, EXPIRED)
-        codex_refusing(h, RAN_OUT, "Codex METU", ud.CODEX_LOGINS["Codex METU"].home)
-        codex_login(h, ud.CODEX_LOGINS["Codex METU"].home, "Codex METU", "OLD")
+        h.write_login(guts.CLAUDE_LOGINS["Claude METU"].config_dir, "OLD", "Claude METU", EXPIRED, EXPIRED)
+        codex_refusing(h, RAN_OUT, "Codex METU", guts.CODEX_LOGINS["Codex METU"].home)
+        codex_login(h, guts.CODEX_LOGINS["Codex METU"].home, "Codex METU", "OLD")
         claude_login(h, ".claude", "Claude plan", "IN-USE")
         codex_login(h, ".codex", "OpenAI Codex", "IN-USE")
         return h, [sign_in_program(h, "claude", claude_content("Claude METU", "FAKE-METU")),
@@ -953,11 +953,11 @@ with open(path, "w") as f:
         h, logs = self.lapsed()
         lapsed = ("Claude METU", "Codex METU")
         labels = {"METU Fable", "METU non-Fable", "METU Codex"}
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "fetch_json", fake_fetch):
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW), mock.patch.object(guts, "fetch_json", fake_fetch):
             handler = golemetry.make_handler(cards(), NOW)
             page = lambda: quals.OutputQuals().send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
             for service in lapsed:
-                self.assertEqual(post(handler, ud.refresh_path(service)), (204, ""))
+                self.assertEqual(post(handler, guts.refresh_path(service)), (204, ""))
             _, dom = quals.browser_session(page().replace("</script>", """
               document.querySelector("main").style.width = "390px";
               const copied = [], seen = {};
@@ -992,7 +992,7 @@ with open(path, "w") as f:
             for command in dict.fromkeys(copied):
                 subprocess.run(["sh", "-c", command], check=True, timeout=30)
             for service in lapsed:
-                self.assertEqual(post(handler, ud.refresh_path(service)), (204, ""))
+                self.assertEqual(post(handler, guts.refresh_path(service)), (204, ""))
             after, sign_ins = page(), [len(log()) for log in logs]
         rows = quals.OutputQuals.rows(after)
         self.assertEqual(seen, {label: [label in labels] * 6 + [True] for label in rows})
@@ -1008,7 +1008,7 @@ with open(path, "w") as f:
         new readings, and no command. Claude Code and Codex still have the logins they had.
         Resultata if red: whoever wants a row back has to paste a command into a terminal."""
         h, logs = self.lapsed()
-        plain = ud.html_page
+        plain = guts.html_page
 
         def clicking(*args, **kwargs):
             """The page. As soon as it is first opened, the first button for each sign-in on it is clicked."""
@@ -1020,22 +1020,22 @@ with open(path, "w") as f:
               }
             </script>"""), NOW)
 
-        with h.env(), mock.patch.object(ud, "now", return_value=NOW), mock.patch.object(ud, "fetch_json", fake_fetch), \
-                mock.patch.object(ud, "html_page", clicking):
+        with h.env(), mock.patch.object(guts, "now", return_value=NOW), mock.patch.object(guts, "fetch_json", fake_fetch), \
+                mock.patch.object(guts, "html_page", clicking):
             in_use = stored(h, ".claude"), stored(h, ".codex", "auth.json")
             handler = golemetry.make_handler(cards(), NOW)
             for service in ("Claude METU", "Codex METU"):
-                self.assertEqual(post(handler, ud.refresh_path(service)), (204, ""))
+                self.assertEqual(post(handler, guts.refresh_path(service)), (204, ""))
             with quals.serving(handler) as url:
                 dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
             self.assertEqual((stored(h, ".claude"), stored(h, ".codex", "auth.json")), in_use)
             claude, codex = (log() for log in logs)
         self.assertEqual((len(claude), len(codex)), (1, 1))
         [[_, claude_args, claude_folder, _]], [[_, codex_args, codex_folder, _]] = claude, codex
-        self.assertIn(ud.CLAUDE_LOGINS["Claude METU"].org, " ".join(claude_args))
-        self.assertIn(ud.CODEX_LOGINS["Codex METU"].account, " ".join(codex_args))
+        self.assertIn(guts.CLAUDE_LOGINS["Claude METU"].org, " ".join(claude_args))
+        self.assertIn(guts.CODEX_LOGINS["Codex METU"].account, " ".join(codex_args))
         self.assertEqual((claude_folder, codex_folder),
-                         (ud.CLAUDE_LOGINS["Claude METU"].config_dir, ud.CODEX_LOGINS["Codex METU"].home))
+                         (guts.CLAUDE_LOGINS["Claude METU"].config_dir, guts.CODEX_LOGINS["Codex METU"].home))
         rows = quals.OutputQuals.rows(dom)
         for label in ("METU Fable", "METU non-Fable", "METU Codex"):
             self.assertNotIn("is-error", rows[label])
@@ -1047,7 +1047,7 @@ with open(path, "w") as f:
         button can be clicked again.
         Resultata if red: the tooltip is that of another button, or nothing tells why the row is still gray."""
         card = dataclasses.replace(quals.OutputQuals.claude_card("Claude METU", 30, 10), error="ran out", sign_in="claude auth login")
-        page = ud.html_page([card], at=NOW).replace("</script>", """
+        page = guts.html_page([card], at=NOW).replace("</script>", """
           const [button] = document.querySelectorAll("[data-switch^='/sign-in/']"), before = button.dataset.tip;
           window.fetch = async () => new Response("no such luck", {status: 500});
           button.click();
@@ -1058,7 +1058,7 @@ with open(path, "w") as f:
         _, dom = quals.browser_session(page, NOW, 1)
         self.assertIn("data-seen", dom)
         self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])),
-                         [ud.L["sign_in"], True, False, "no such luck"])
+                         [guts.L["sign_in"], True, False, "no such luck"])
 
 
 if __name__ == "__main__":

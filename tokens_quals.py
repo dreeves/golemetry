@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-import guts as ud
+import guts
 
 
 def usage(lifetime, daily):
@@ -27,7 +27,7 @@ class TokenQuals(unittest.TestCase):
             ".codex-metu": dict(codex_reply("Codex METU", CODEX_METU_FIXTURE), usage={"result": usage(0, [])}),
         })
         with h.env():
-            a, b = (ud.codex_card(s) for s in ("OpenAI Codex", "Codex METU"))
+            a, b = (guts.codex_card(s) for s in ("OpenAI Codex", "Codex METU"))
             self.assertEqual(h.codex_runs(), [".codex-personal", ".codex-metu"])
         self.assertEqual((a.error, b.error, a.tokens.error, b.tokens.error), (None, None, None, None))
         self.assertEqual((a.tokens.lifetime, b.tokens.lifetime), (2**53 + 1, 0))
@@ -38,10 +38,10 @@ class TokenQuals(unittest.TestCase):
         """Replicata: ask for daily usage with no lifetime, or lifetime without daily usage.
         Expectata: unknown stays unknown and available totals survive.
         Resultata if red: a blank account acquires a zero or a good reading disappears."""
-        live = ud.codex_tokens(usage(None, [{"startDate": "2026-12-12", "tokens": 126}]))
+        live = guts.codex_tokens(usage(None, [{"startDate": "2026-12-12", "tokens": 126}]))
         self.assertEqual((live.lifetime, live.daily), (None, {dt.date(2026, 12, 12): 126}))
         for report in [usage(5, None), {"summary": {"lifetimeTokens": 5}}]:
-            total = ud.codex_tokens(report)
+            total = guts.codex_tokens(report)
             self.assertEqual((total.lifetime, total.daily), (5, None))
 
     def test_bad_readings_spare_the_quota(self):
@@ -58,7 +58,7 @@ class TokenQuals(unittest.TestCase):
                 h = Home(codex=False)
                 h.fake_codex({".codex-personal": dict(codex_reply("OpenAI Codex", CODEX_FIXTURE), usage=reply)})
                 with h.env():
-                    c = ud.codex_card("OpenAI Codex")
+                    c = guts.codex_card("OpenAI Codex")
                 self.assertEqual((c.error, by_name(c)["168h"].used_pct), (None, 44))
                 self.assertTrue(c.tokens.error)
                 self.assertEqual((c.tokens.daily, c.tokens.lifetime), (None, None))
@@ -80,13 +80,13 @@ for line in sys.stdin:
     if m['method'] == 'account/usage/read':
         time.sleep(5)
 """)
-        with h.env(), mock.patch.object(ud, "TOKEN_TIMEOUT_S", 0.1):
+        with h.env(), mock.patch.object(guts, "TOKEN_TIMEOUT_S", 0.1):
             start = time.monotonic()
-            c = ud.codex_card("OpenAI Codex")
+            c = guts.codex_card("OpenAI Codex")
         self.assertLess(time.monotonic() - start, 2)
         self.assertEqual((c.error, by_name(c)["168h"].used_pct), (None, 44))
         self.assertTrue(c.tokens.error)
-        self.assertIn(ud.L["codex_timeout"].format(s="0.1"), c.tokens.error)
+        self.assertIn(guts.L["codex_timeout"].format(s="0.1"), c.tokens.error)
 
     def test_refused_usage_call_says_why_and_for_which_login(self):
         """Replicata: the quota call succeeds, then the app-server refuses the usage call in its own words.
@@ -99,7 +99,7 @@ for line in sys.stdin:
         h.fake_codex({".codex-personal": dict(codex_reply("OpenAI Codex", CODEX_FIXTURE),
                                               usage={"error": {"code": -32603, "message": said}})})
         with h.env():
-            c = ud.codex_card("OpenAI Codex")
+            c = guts.codex_card("OpenAI Codex")
         self.assertIsNone(c.error)
         self.assertIn(said, c.tokens.error)
         self.assertIn(os.path.join(h.dir, ".codex-personal"), c.tokens.error)
@@ -111,8 +111,8 @@ for line in sys.stdin:
         from quals import NOW, OutputQuals
         date = NOW.date()
         card = OutputQuals.codex_week("OpenAI Codex", 25)
-        card.tokens = ud.TokenUsage(500, {date - dt.timedelta(days=3): 0,
-                                         date - dt.timedelta(days=2): 189, date: 305})
-        table = ud.token_table([card], NOW)
+        card.tokens = guts.TokenUsage(500, {date - dt.timedelta(days=3): 0,
+                                           date - dt.timedelta(days=2): 189, date: 305})
+        table = guts.token_table([card], NOW)
         self.assertIn("189", table)
         self.assertNotIn("494", table)
