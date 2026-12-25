@@ -15,7 +15,7 @@ from unittest import mock
 
 import quals
 import golemetry
-import golemguts as ud
+import guts as ud
 
 HOME = {"config_dir": ".claude-home", "org": "org-home", "short": "Home"}
 WORK = {"home": ".codex-work", "account": "acct-work", "short": "Work"}
@@ -93,7 +93,7 @@ def started(extra="", before="", after=""):
     # and for a slow service: that it was asked, and that it may answer.
     shared = SimpleNamespace(told=[], hours=0, clock=quals.NOW, room=True, asked=threading.Event(), answer=threading.Event())
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(quals, "shared", shared, create=True):
-        path = Path(tmp, "golemguts.py")
+        path = Path(tmp, "guts.py")
         path.write_text(Path(ud.SOURCE).read_text(encoding="utf-8") + READERS + extra + f"""
 plain_page = html_page
 def html_page(*args, **kwargs):
@@ -575,7 +575,7 @@ def draw_dashboard(cards, **kwargs):
         self.assertGreaterEqual(quals.OutputQuals.fetched_ms(page), older + 3600_000)
 
     def test_settings_outlive_a_save_of_the_code(self):
-        """Replicata: while the page shows an account, save golemguts.py.
+        """Replicata: while the page shows an account, save guts.py.
         Expectata: the row stays, with its reading.
         Resultata if red: each save empties the page until the browser has sent its settings again."""
         with started() as (handler, path, shared):
@@ -677,7 +677,7 @@ def claude_card(service):
             self.assertIn(">5%<", rows(handler)["Work"])
 
     def test_save_of_the_code_during_a_change(self):
-        """Replicata: save golemguts.py. While the server loads it, change the settings.
+        """Replicata: save guts.py. While the server loads it, change the settings.
         Expectata: the page comes from the saved code and goes by the new settings.
         Resultata if red: the old code is back until the next save, and nothing says so."""
         base = ud.http.server.BaseHTTPRequestHandler

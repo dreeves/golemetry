@@ -1866,7 +1866,6 @@ summary::before {
   summary::before { forced-color-adjust: none; border-left-color: CanvasText; }
   .row.is-active .trend > summary::before { border-left-color: HighlightText; }
   .plot .target { stroke: CanvasText; stroke-dasharray: 5 3; }
-  .waste .dot { background: var(--accent); }
   .plot :is(polyline, .strokes, .projection, .previous) { stroke: LinkText; }
   .plot .cursor { border-left-color: CanvasText; }
   .plot i { background: LinkText; border-color: Canvas; forced-color-adjust: none; }
@@ -3000,11 +2999,10 @@ footer tbody {{ color: var(--text); }}
 }}
 @media (forced-colors: active) {{
   .age, .refresh-btn svg {{ opacity: 1; }}
-  .dot {{ forced-color-adjust: none; background: CanvasText; box-shadow: none; }}
+  .dot {{ forced-color-adjust: none; }}
   .burst i {{ inset-block: 2px; border: 1px solid CanvasText; }}
   .burst i::before {{ forced-color-adjust: none; background: CanvasText; }}
   .burst[aria-pressed=true]::before {{ forced-color-adjust: none; background: CanvasText; }}
-  .row.is-error .dot {{ background: Canvas; box-shadow: inset 0 0 0 2px CanvasText; }}
   .clip {{ border: 1px solid CanvasText; }}
   .clip::before, .plot .lost {{ forced-color-adjust: none; }}
   .row, .row:has(.fable-limit) {{ --track: Canvas; --err-bg: Canvas; --fill: CanvasText; --on-fill: Canvas; --hatch: GrayText; }}
@@ -3019,7 +3017,6 @@ footer tbody {{ color: var(--text); }}
   .row:has(.sign-in) :is(.row-head, .burst > *), .is-exhausted > .burst > * {{ opacity: 1; color: GrayText; }}
   .benefits-badge.is-soon {{ border-width: 2px; }}
   .benefits-badge.is-urgent {{ border-width: 2px; border-style: dashed; }}
-  .row.is-exhausted .fill, .row.is-exhausted .dot {{ background: GrayText; opacity: 1; }}
   .now, .row.is-exhausted .now {{ forced-color-adjust: none; background: CanvasText; box-shadow: 1.5px 0 Canvas, -1.5px 0 Canvas; }}
   .ghost {{ forced-color-adjust: none; background: CanvasText; }}
   .duet-input:focus {{ outline: 2px solid Highlight; outline-offset: 1px; }}

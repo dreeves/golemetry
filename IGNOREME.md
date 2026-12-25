@@ -20,11 +20,11 @@ Python 3.11+, standard library only. Embeds no secrets. Each login is read on th
     python3 golemetry.py   # open http://127.0.0.1:8765/, serve the page's buttons and fetch what its settings name
     python3 -W error quals.py    # no network, no real accounts; needs Google Chrome in /Applications
 
-The browser quals run the page's own script in headless Chrome with sample readings, a frozen clock and a temporary profile. All quals run with throwaway folders in place of the home folder and the project directory, except that the qual for the names of the Keychain items uses the path of the owner's real home folder, because the names depend on it. The server that they start reloads its code from a copy of `golemguts.py`, so the real file can be saved during a run. All but the quals about macOS run as if on Linux, where logins are files. So none of them reaches the Keychain, a login, the live page or its history. The quals about macOS use a stand-in for `security`.
+The browser quals run the page's own script in headless Chrome with sample readings, a frozen clock and a temporary profile. All quals run with throwaway folders in place of the home folder and the project directory, except that the qual for the names of the Keychain items uses the path of the owner's real home folder, because the names depend on it. The server that they start reloads its code from a copy of `guts.py`, so the real file can be saved during a run. All but the quals about macOS run as if on Linux, where logins are files. So none of them reaches the Keychain, a login, the live page or its history. The quals about macOS use a stand-in for `security`.
 
 The Duet entry and the history stay in the project directory, and Git ignores them. The page exists only in the server's memory. The server exposes the page, its revision and the two artwork files. Treat the page as private. It includes usage and the accounts' ids, and can contain local paths and provider diagnostics.
 
-Most UI strings live in `L` in `golemguts.py`. New copy starts in Latin, with a comment right above it that has the word TODO and the intended meaning in English.
+Most UI strings live in `L` in `guts.py`. New copy starts in Latin, with a comment right above it that has the word TODO and the intended meaning in English.
 
 ## One source per service, no fallbacks
 
@@ -139,14 +139,14 @@ A switch by the tool's own means (`/` → Switch account, `codex login`) overwri
 
 ## Editing the dashboard
 
-Save `golemguts.py` while the dashboard is running. A visible, idle tab checks the local server every two seconds and reloads when the new page is ready. A manual page reload also checks. An open Duet editor, an unsaved change of the settings, a drag or an outstanding request of a button delays automatic reloads.
+Save `guts.py` while the dashboard is running. A visible, idle tab checks the local server every two seconds and reloads when the new page is ready. A manual page reload also checks. An open Duet editor, an unsaved change of the settings, a drag or an outstanding request of a button delays automatic reloads.
 
 The server redraws the cached readings and keeps the original polling deadline. To exercise a changed provider reader immediately, click its refresh button. If loading the code or rendering the page fails, the terminal shows the traceback once for that save, and the old version stays. Correct the file and save again. The settings stay in force. Uploads follow the saved code and settings too. Changes to `golemetry.py` and `sharing.py` themselves take effect at a restart. After such a save, and after each further one until the restart, the terminal shows a traceback that ends with `^C; python3` and the path of `golemetry.py`, which is what to type there.
 
 ## Known failure modes
 
 - A page without rows: neither the server nor this browser has any settings. Open `http://127.0.0.1:8765/` in the browser that keeps them (`localhost` counts as another site), or fill in the form.
-- A page without rows, and a reason beside "Advanced settings": the server didn't take the settings that this browser keeps, for instance because a service was taken out of `golemguts.py`, or because another program held `history.sqlite`. The form shows them. Reload the page, or correct them and press the button. A change to what the settings hold should bring the old ones along.
+- A page without rows, and a reason beside "Advanced settings": the server didn't take the settings that this browser keeps, for instance because a service was taken out of `guts.py`, or because another program held `history.sqlite`. The form shows them. Reload the page, or correct them and press the button. A change to what the settings hold should bring the old ones along.
 - A Claude row that shows a sign-in command: its login is missing, has run out, or belongs to another organization than the bar is labeled for. The error under the triangle says which. Click the button on the command's left end, or run the command and then click `↻`. macOS may ask once for permission to read the Keychain item.
 - A Claude row whose error says that the token expired and quotes Claude Code: Claude Code was asked for a refresh and didn't do it, for instance because it could not reach its server. The error always ends with the sign-in command, which is needed only if the login itself no longer works.
 - `claude auth status` does not refresh an expired token in a folder it has already cached a profile for: given a made-up expired login, Claude Code 2.1.348 made no network connection (Dec 16). `claude -p /usage` does: on Dec 16 it replaced a real login marked expired with a token good for 8 more hours.
@@ -168,7 +168,7 @@ The server redraws the cached readings and keeps the original polling deadline. 
 
 Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a branch are left out. So are asserts (one that fails puts an error on the row, in the token table or in the terminal, or refuses a Duet entry), numbers held within bounds by `min` and `max`, lookups that may find nothing (`?.` in the script, `.get` with an empty default in Python), and the stylesheet's state rules and media queries.
 
-### golemguts.py: helpers and settings
+### guts.py: helpers and settings
 
 - `renewed`: a reading from before a reload keeps only the fields that the reloaded classes have.
 - `exhausted`: a window without a percentage is never used up.
@@ -182,7 +182,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `run_cli_json`: the error quotes stderr, or stdout when stderr is empty.
 - `make_card`: whatever a reader raises becomes the row's error. A `LoginError` brings its sign-in command along, and a `Throttled` marks the card.
 
-### golemguts.py: logins and switching
+### guts.py: logins and switching
 
 - `JsonFile.read`, `KeychainItem.read`: no file, or no item, is no login.
 - `ClaudeSlot`: the Keychain on macOS, a file elsewhere. The default folder's item has no suffix. An empty slot holds no login and names no account, and storing one there starts from nothing.
@@ -195,7 +195,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `switch_login`: takes the tool that the account belongs to. The login in its slot is parked if there is one. When the account has no parked login, or one that has run out or belongs to another account, the tool's sign-in runs and the switch is tried once more. Any other failure, such as a login that Claude Code can't refresh, refuses the switch.
 - `switch_html`: a button on the rows of accounts that a tool can change to, a grayed-out pill on the others.
 
-### golemguts.py: readers
+### guts.py: readers
 
 - `check_extra_usage`: nothing to check without the object. Each of its three amounts is checked if it's there.
 - `parse_claude`: the windows are the top-level objects other than `extra_usage` that have the fields `utilization` and `resets_at`. The reset can be null. The shared week lasts from its start to its reset if it has a reset and Claude breaks it down by app, because the breakdown is what gives the start. Otherwise it lasts seven days. The other windows whose name starts with `seven_day_` last seven days. The rest go by `CLAUDE_WINDOW_S`, and an unknown name has no length. Null `limits`, and missing or null shares, count as empty lists. Only a limit with a scope gets a window of its own, seven days long in the group `weekly` and otherwise of unknown length. Its share is checked if it has one. A weekly Fable limit must have the shared week beside it and be half of it.
@@ -216,7 +216,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `format_duet_edit`: strips zeros only after a decimal point.
 - `readers`: the accounts in the settings, and those of the three single-account services that `other` names.
 
-### golemguts.py: ranking, pills, history, graphs
+### guts.py: ranking, pills, history, graphs
 
 - `window_start`, `ideal_pct`: unknown unless both the reset and the length are known.
 - `urgency`: none at 100%, infinite once the reset has passed. Free resets that expire before the reset count as deadlines too.
@@ -236,7 +236,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 - `_plot`: if the latest reading lies inside the period, before its end, the whole period with the red line and the week before, but no readings from before its start. Otherwise just the readings. A single moment goes in the middle. A reading below the one before it ends the bold line and starts a new one.
 - `waste_html`: the axis ends at the first of 1, 2, 5, 10 and so on that holds the total.
 
-### golemguts.py: page and server
+### guts.py: page and server
 
 - `bar_meta`: Claude and Codex rows are named after their account: by its `short` name, else by what the provider calls it, else by its folder. A Codex window other than the week adds its own name, such as `5h`. A window that the code has no label for, such as Claude's `seven_day_opus`, goes by the provider's name for it, in gray.
 - `usual_windows`: the bars that `BAR_META` has for the service.
@@ -276,7 +276,7 @@ Listed per `AGENTS.md` rule 12, so each can be questioned. Functions without a b
 
 ### golemetry.py
 
-- `make_handler`: the code is loaded again only when `golemguts.py`, `golemetry.py` or `sharing.py` was saved since the last look. `sharing.py` may be missing. If loading fails, or if the new code can't draw the page, the old code stays in place. If `golemetry.py` or `sharing.py` itself was saved, the terminal shows the command for the restart.
+- `make_handler`: the code is loaded again only when `guts.py`, `golemetry.py` or `sharing.py` was saved since the last look. `sharing.py` may be missing. If loading fails, or if the new code can't draw the page, the old code stays in place. If `golemetry.py` or `sharing.py` itself was saved, the terminal shows the command for the restart.
 - `poll_forever`: a failed poll is printed, and the next one comes five minutes later.
 - `main`: uploads start only if there is a `publish.json`. Ctrl-C ends the server quietly. The port is given back in any case. The file's last lines run `main` only when it is started as a program, not when the quals import it.
 
@@ -306,7 +306,7 @@ On Dec 23 a panel of six agents, three to a question, decided the open questions
 - The dashboard reads only logins of its own, also for people with one account per tool. A bar that followed a tool's own login would fail after every switch, because the reader compares the account's id with the settings.
 - The last three boxes of the settings pick which of Claude Duet, Antigravity and Copilot to show (`other` in the code). An agent added that without being asked. Without it, whoever lacks one of the three has a failing row forever.
 - Quota that a bar's own models can't use any more, because the others have used it, is `lost` in the code and "unusable" in `README.md`. The code also has `usable`, for the rest, and the two would be easy to mix up.
-- Names in the code that agents chose and nobody approved: `golemguts` (what `golemetry.py` is a wrapper for), service (one account at one provider), card (one reading of a service), as-of (the time at which its numbers were true), burst, benefits, cap (on extra usage), pool, lost (quota that a bar's own models can't use any more), aim (the usage at which an even pace arrives at the reset), `others_pct` (what the models other than Fable have used of a week), `shown` (in the database: what each bar has shown), `wasted` (its table of waste, in weeks), budget, sweep, plans, trend, slug, packet, receiver, parked, slot, `settled` (the server has settings), `edition` (what a page was drawn from: the code and the settings), `lone` (in uploads: a short limit that has a row of its own), `patience` (how many more failures a row keeps to itself), `derived` (a bar that is worked out from two readings), `throttled` (the provider has been asked too often), and the routes `/switch/<service>`, `/sign-in/<service>` and `/settings`. The code defines each where it first uses it. Renaming is cheapest before anybody publishes, since uploads and a column of `history.sqlite` (`service`) depend on some of them.
+- Names in the code that agents chose and nobody approved: service (one account at one provider), card (one reading of a service), as-of (the time at which its numbers were true), burst, benefits, cap (on extra usage), pool, lost (quota that a bar's own models can't use any more), aim (the usage at which an even pace arrives at the reset), `others_pct` (what the models other than Fable have used of a week), `shown` (in the database: what each bar has shown), `wasted` (its table of waste, in weeks), budget, sweep, plans, trend, slug, packet, receiver, parked, slot, `settled` (the server has settings), `edition` (what a page was drawn from: the code and the settings), `lone` (in uploads: a short limit that has a row of its own), `patience` (how many more failures a row keeps to itself), `derived` (a bar that is worked out from two readings), `throttled` (the provider has been asked too often), and the routes `/switch/<service>`, `/sign-in/<service>` and `/settings`. The code defines each where it first uses it. Renaming is cheapest before anybody publishes, since uploads and a column of `history.sqlite` (`service`) depend on some of them.
 - "idle" after a negative countdown. The word is the human's, and the tooltip is there to explain it.
 - `parse_claude` checks the rows of `seven_day_breakdown`, which nothing uses. When they change, the Claude rows keep their last reading, and the error says what is different.
 - A free reset that expires without being used isn't counted as waste. The graph is about quota that comes every period, and the pill's color and the order of the rows warn before a reset expires.

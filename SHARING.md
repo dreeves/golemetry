@@ -54,7 +54,7 @@ The receiver makes a read-only page from that, with its own history of each row 
 
 Uploads go to `https://golemetry.dreev.es`, which is `ORIGIN` at the top of `sharing.py`. To publish there, you need a key from its owner and can skip this section. For a host of your own, first change `ORIGIN` to its address, on the laptop and in the copy on the host, and use its name in step 4. The qual `test_publish` expects the old address and has to change with it.
 
-1. On a host with Python 3.11 or later, put `sharing.py`, `golemguts.py`, `favicon.svg` and `preview.png` in a private folder. Run the service there with a persistent, writable folder `shared/`. Only the WSGI application should answer requests. Leave directory listings and static files off for this folder.
+1. On a host with Python 3.11 or later, put `sharing.py`, `guts.py`, `favicon.svg` and `preview.png` in a private folder. Run the service there with a persistent, writable folder `shared/`. Only the WSGI application should answer requests. Leave directory listings and static files off for this folder.
 
 2. Create one key per publisher, in that folder and as the user that will run the service. Nobody else can read the list, and while the service can't read it, every request gets an error 500. This makes a new list with the owner of `/` and with Alice. It fails if there is a list already. To add somebody later, write another name and key into `users.json` by hand. A key has 32 to 128 letters, digits, `-` and `_`, and no two paths can have the same one. If the list breaks these rules, every request fails. The receiver reads it at every request, so a change needs no restart.
 
@@ -86,7 +86,7 @@ Uploads go to `https://golemetry.dreev.es`, which is `ORIGIN` at the top of `sha
 
 5. Give each publisher the key for their own path and no other. The empty name in `users.json` is `/`. Other names start with a lowercase letter and have up to 48 lowercase letters, digits and hyphens. A path answers 404 until its first upload. Taking its key out of `users.json` closes it for reading and writing. Its data stays in `shared/user-<name>/`. Remove that before giving the path to someone else.
 
-After an update of `golemguts.py` or `sharing.py`, copy both to the host and restart the service.
+After an update of `guts.py` or `sharing.py`, copy both to the host and restart the service.
 
 ## Turn on uploads
 
@@ -96,7 +96,7 @@ Create `publish.json` beside `golemetry.py`, readable only by you (permissions 0
 {"slug": "alice", "key": "REPLACE_WITH_ALICES_GENERATED_KEY"}
 ```
 
-Restart `python3 golemetry.py`. Once its page is open and has handed over the settings, it uploads a first set of readings, and then a fresh one every five minutes, also with no tab open. A change to the settings or to `golemguts.py` reaches the next upload by itself. A failed upload prints the reason in the terminal, with the name of the row if there is something wrong with one. Two rows can't have the same name.
+Restart `python3 golemetry.py`. Once its page is open and has handed over the settings, it uploads a first set of readings, and then a fresh one every five minutes, also with no tab open. A change to the settings or to `guts.py` reaches the next upload by itself. A failed upload prints the reason in the terminal, with the name of the row if there is something wrong with one. Two rows can't have the same name.
 
 To stop, delete `publish.json` and restart. To take the page down as well, remove its entry from `users.json` on the host.
 

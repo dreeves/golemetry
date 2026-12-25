@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quals (see blog.beeminder.com/quals) for golemetry.py and golemguts.py. Run: python3 -W error quals.py
+"""Quals (see blog.beeminder.com/quals) for golemetry.py and guts.py. Run: python3 -W error quals.py
 
 Each qual's docstring frames it as a bug report: replicata, expectata, resultata-if-red.
 No qual touches the network or a real account: fetch_json is replaced by fixtures,
@@ -42,16 +42,16 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golemetry  # noqa: E402
-import golemguts as ud  # noqa: E402
+import guts as ud  # noqa: E402
 
 # Whatever a qual forgets, none of them reaches a real login or the human's own page and history. Handlers
 # under qual reload from a copy of the source, so the real file can be saved in the middle of a run.
 SANDBOX = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, SANDBOX)
-for name in ("golemguts.py", "golemetry.py", "sharing.py", "favicon.svg", "preview.png"):
+for name in ("guts.py", "golemetry.py", "sharing.py", "favicon.svg", "preview.png"):
     shutil.copy2(Path(ud.SOURCE).with_name(name), SANDBOX)
 golemetry.LOADED_ONCE = [Path(SANDBOX, path.name) for path in golemetry.LOADED_ONCE]
-ud.SOURCE = os.path.join(SANDBOX, "golemguts.py")
+ud.SOURCE = os.path.join(SANDBOX, "guts.py")
 ud.data_dir = lambda: SANDBOX
 ud.REVISION = ud.revision()
 os.environ.update(HOME=SANDBOX, PATH="/usr/bin:/bin", TZ="America/Los_Angeles")
@@ -1824,7 +1824,7 @@ class OutputQuals(unittest.TestCase):
 
     def test_paths_live_in_project_directory(self):
         """Replicata: query data_dir and duet_path unpatched.
-        Expectata: both are beside golemguts.py, not under ~/.config/usage-dashboard.
+        Expectata: both are beside guts.py, not under ~/.config/usage-dashboard.
         Resultata if red: the history and the Duet entry are written where nobody looks for them."""
         app, proj = SimpleNamespace(**runpy.run_path(ud.SOURCE)), os.path.dirname(ud.SOURCE)
         self.assertEqual(app.data_dir(), proj)
@@ -2187,7 +2187,7 @@ class OutputQuals(unittest.TestCase):
         Expectata: it stops at the check that names Python 3.11.
         Resultata if red: syntax newer than 3.11 stops Python before that check, and 3.11 itself, which the
         dashboard promises to run on, can't load the file either (seen Dec 22)."""
-        run = subprocess.run(["/usr/bin/python3", "-B", "-c", "import golemguts"], cwd=os.path.dirname(ud.SOURCE),
+        run = subprocess.run(["/usr/bin/python3", "-B", "-c", "import guts"], cwd=os.path.dirname(ud.SOURCE),
                              capture_output=True, text=True, timeout=60)
         self.assertRegex(run.stderr, r"AssertionError: .*3\.11")
 
@@ -2283,8 +2283,6 @@ class OutputQuals(unittest.TestCase):
         self.assertRegex(style, r"\.status\.is-refresh-error\s+\.refresh-btn\s*\{[^}]*border-color:\s*var\(--err-border\)")
         self.assertRegex(style, r"\.duet-input\s*\{[^}]*left:\s*0[^}]*width:\s*calc\(11ch \+ 12px\)[^}]*padding:\s*0 5px[^}]*box-shadow:\s*0 0 0 3px var\(--bg\)")
         fc = style[style.index("@media (forced-colors: active)"):]
-        self.assertRegex(fc, r"\.dot\s*\{[^}]*background:\s*CanvasText[^}]*box-shadow:\s*none")
-        self.assertRegex(fc, r"\.row\.is-exhausted\s+\.fill,\s*\.row\.is-exhausted\s+\.dot\s*\{[^}]*GrayText[^}]*opacity:\s*1")
         self.assertRegex(fc, r"\.clip\s*\{[^}]*border:")
         self.assertNotRegex(fc, r"\.fill\s*\{[^}]*border:")
         self.assertRegex(fc, r"\.row\.is-exhausted\s+\.now\s*\{[^}]*background:\s*CanvasText[^}]*Canvas")
@@ -2357,7 +2355,7 @@ class OutputQuals(unittest.TestCase):
             "Antigravity Opus/GPT": "--c-purple",
             "Claude Duet": "--c-yellow",
             "Copilot": "--c-teal",
-            # See README about generalizing these and not hardcoding them (see also CLAUDE_LOGINS and CODEX_LOGINS in golemguts.py).
+            # See README about generalizing these and not hardcoding them (see also CLAUDE_LOGINS and CODEX_LOGINS in guts.py).
             "METU Fable": "--c-orange",
             "METU non-Fable": "--c-pink",
             "METU Codex": "--c-blue",
@@ -2570,7 +2568,7 @@ class OutputQuals(unittest.TestCase):
             self.assertEqual(self.send_bytes(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())[0], 200)
             request = f"GET {path} HTTP/1.1\r\nHost: evil.com\r\n\r\n".encode()
             self.assertEqual(self.send(handler, request)[0], 403)
-        for path in ("/golemguts.py", "/duet.json", "/../golemetry/golemetry.py"):
+        for path in ("/guts.py", "/duet.json", "/../golemetry/golemetry.py"):
             self.assertEqual(self.send(handler, f"GET {path} HTTP/1.0\r\n\r\n".encode())[0], 404)
 
     def test_save_reloads_the_page_and_readers_without_refetching(self):
@@ -2578,7 +2576,7 @@ class OutputQuals(unittest.TestCase):
         Expectata: the existing handler serves each new rendering with the original fetch time.
         Resultata if red: stale HTML, stale Python code, a new tab, or unnecessary provider reads."""
         with tempfile.TemporaryDirectory() as tmp, mock.patch("webbrowser.open") as opened:
-            script = Path(tmp, "golemguts.py")
+            script = Path(tmp, "guts.py")
             source = Path(ud.SOURCE).read_text(encoding="utf-8")
             # Move the exhaustion threshold past a cached 1% reading on the second save.
             source = source.replace(">= 100.0", ">= VALUE")
@@ -2649,7 +2647,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         Expectata: report the error once, keep serving the last page, and load the next save.
         Resultata if red: a dead server, a reload loop, or a stale page after the fix."""
         with tempfile.TemporaryDirectory() as tmp, mock.patch("time.time", return_value=NOW.timestamp()):
-            script = Path(tmp, "golemguts.py")
+            script = Path(tmp, "guts.py")
             source = Path(ud.SOURCE).read_text(encoding="utf-8")
             script.write_text(source, encoding="utf-8")
             app = SimpleNamespace(**runpy.run_path(str(script)))
@@ -2671,8 +2669,8 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
     def test_save_that_takes_a_restart(self):
         """Replicata: while the dashboard runs from a folder with a space in its name, save golemetry.py, then sharing.py, then
-        golemguts.py. After each, load the page twice.
-        Expectata: the terminal has a command to run again that works, once per save. The page goes by the new golemguts.py.
+        guts.py. After each, load the page twice.
+        Expectata: the terminal has a command to run again that works, once per save. The page goes by the new guts.py.
         Resultata if red: the change to golemetry.py or sharing.py seems to do nothing. Or the shell can't find the file."""
         with tempfile.TemporaryDirectory() as tmp:
             app = SimpleNamespace(**runpy.run_path(shutil.copy2(ud.SOURCE, tmp)))
@@ -2680,7 +2678,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
             with mock.patch.object(golemetry, "LOADED_ONCE", [Path(shutil.copy2(path, tmp)) for path in golemetry.LOADED_ONCE]), \
                     mock.patch.object(golemetry, "__file__", started):
                 handler = golemetry.make_handler(app=app)
-                for name in ("golemetry.py", "sharing.py", "golemguts.py"):
+                for name in ("golemetry.py", "sharing.py", "guts.py"):
                     path = Path(tmp, name)
                     path.write_text(path.read_text(encoding="utf-8") + "\nPOLL_S = 123\n", encoding="utf-8")
                     with contextlib.redirect_stderr(io.StringIO()) as terminal:

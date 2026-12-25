@@ -18,7 +18,7 @@ from unittest import mock
 from quals import NOW, CODEX_FIXTURE
 import quals
 import golemetry
-import golemguts as guts
+import guts
 import settings_quals
 import sharing
 
@@ -137,7 +137,7 @@ class SharingQuals(unittest.TestCase):
             guts.packet([self.card])
 
     def test_new_color_needs_no_second_list(self):
-        """Replicata: give Copilot's bar a new color in golemguts.py and upload. Then upload a "color" that
+        """Replicata: give Copilot's bar a new color in guts.py and upload. Then upload a "color" that
         closes the style attribute's var() and goes on.
         Expectata: the first is drawn, the second refused.
         Resultata if red: a new color stops all uploads, or an upload can inject its own style."""

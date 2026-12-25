@@ -7,7 +7,7 @@ from unittest import mock
 
 from dashboard_quals import inspect_page
 from quals import NOW, epoch, CODEX_FIXTURE, CLAUDE_FIXTURE, COPILOT_FIXTURE, Home, codex_reply
-import golemguts as ud
+import guts as ud
 
 
 class BenefitsQuals(unittest.TestCase):

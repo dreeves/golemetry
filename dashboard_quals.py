@@ -17,7 +17,7 @@ from unittest import mock
 import quals
 from quals import NOW, AGY_FIXTURE, CLAUDE_FIXTURE, FRESH, Home, browser_dom, browser_posts, fake_fetch
 import golemetry
-import golemguts as ud
+import guts as ud
 
 
 def inspect_page(cards, checks):
@@ -1004,6 +1004,31 @@ class DashboardQuals(unittest.TestCase):
         self.assertGreater(len(full), 12)
         self.assertEqual(faded, [])
 
+    def test_dots_show_in_a_high_contrast_theme(self):
+        """Replicata: Claude and Codex have each lost quota, and Codex is signed in to METU. Turn on a high-contrast theme, which
+        replaces all colors by a few. Look at the list beside the graph of waste. Then put the mouse on the name of each row.
+        Expectata: in the list, each account's dot has the same color as without the theme. On a name, the three dots of the handle
+        contrast with what is behind them.
+        Resultata if red: nobody can tell whose waste is whose, or nothing shows that a row can be dragged."""
+        cards = [quals.OutputQuals.claude_card("Claude plan", 75, 40), quals.OutputQuals.codex_week("Codex METU", 35)]
+        waste = {card.service: {card.windows[0].name: {int(NOW.timestamp() // 86400): 1.0}} for card in cards}
+        page = ud.html_page(cards, at=NOW, active={"Codex METU"}, waste=waste).replace(":hover", ".hovered")
+        (usual, _), (themed, handles) = (inspect_window(page, CONTRAST + """
+          const look = element => view.getComputedStyle(element);
+          const list = Array.from(doc.querySelectorAll('.waste .dot'), dot => look(dot).backgroundColor);
+          return [list, Array.from(doc.querySelectorAll('.name'), name => {
+            name.classList.add('hovered');
+            // The upper and the lower dot are shadows of the one in the middle.
+            const {visibility, backgroundColor, boxShadow} = look(name.querySelector('.dot'));
+            const behind = [doc.body, name].map(element => look(element).backgroundColor);
+            return [visibility, [backgroundColor, ...colors(boxShadow)].map(dot => contrast([...behind, dot], behind))];
+          })];
+        """, *flags) for flags in ([], ["--force-high-contrast"]))
+        self.assertEqual(len(set(usual)), 2)
+        self.assertEqual(themed, usual)
+        self.assertEqual([(visibility, len(contrasts)) for visibility, contrasts in handles], [("visible", 3)] * 3)
+        self.assertGreaterEqual(min(min(contrasts) for _, contrasts in handles), 3)
+
     def test_tick_of_a_fresh_reading_has_clean_edges(self):
         """Replicata: open the dashboard in a window 1280 pixels wide. Look at a bar five minutes after its reading.
         Expectata: the translucent tick, a third of a pixel further on, doesn't stick out beside the solid one.
@@ -1379,22 +1404,12 @@ class DashboardQuals(unittest.TestCase):
         self.assertLess(max(icon, age), old)
         self.assertNotEqual(gray, orange)
 
-    def test_forced_colors_and_dark_mode_reach_the_page(self):
-        """Replicata: open a page with a failed Duet row in Chrome with a high-contrast theme on, then in dark mode.
-        Expectata: with high contrast the failed row's dot is an outline in the color of the text. In dark mode the page is
-        dark.
-        Resultata if red: the page ignores either setting."""
-        page = ud.html_page([ud.Card("Claude Duet", [], NOW, error="missing")], at=NOW).replace("</body>", """<output></output><script>
-          const dot = getComputedStyle(document.querySelector('.dot')), body = getComputedStyle(document.body);
-          document.querySelector('output').textContent = [dot.boxShadow.includes(body.color), body.backgroundColor].join('|');
-        </script></body>""")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp, "page.html")
-            path.write_text(page, encoding="utf-8")
-            (_, light), (outlined, _), (_, dark) = (
-                re.search("<output>(.*?)</output>", quals.chrome_dom(path.as_uri(), *flags))[1].split("|")
-                for flags in ([], ["--force-high-contrast"], ["--blink-settings=preferredColorScheme=0"]))
-        self.assertEqual(outlined, "true")
+    def test_dark_mode_reaches_the_page(self):
+        """Replicata: open a page with a failed Duet row in Chrome in light mode, then in dark mode.
+        Expectata: in dark mode the page is dark.
+        Resultata if red: the page ignores the setting."""
+        page = ud.html_page([ud.Card("Claude Duet", [], NOW, error="missing")], at=NOW)
+        light, dark = inspect_themes(page, "return getComputedStyle(document.body).backgroundColor;")
         self.assertNotEqual(light, dark)
 
     def test_codex_permission_and_missing_deadlines(self):
@@ -1953,7 +1968,7 @@ class DashboardQuals(unittest.TestCase):
                          [[False, False], True, True, True])
 
     def test_saved_change_reaches_an_idle_tab(self):
-        """Replicata: save golemguts.py while a tab is open. Do it again while the Duet entry is open in the tab, and with a
+        """Replicata: save guts.py while a tab is open. Do it again while the Duet entry is open in the tab, and with a
         server that answers the tab's question with an error.
         Expectata: the first tab reloads within seconds, once. The other two stay as they are.
         Resultata if red: a change needs a reload by hand, or takes away what is being typed, or the tab reloads forever."""

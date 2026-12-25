@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import golemguts as guts
+import guts
 
 ORIGIN = "https://golemetry.dreev.es"
 MAX_BYTES = 65536

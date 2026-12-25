@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import golemguts as guts
+import guts
 from quals import browser_dom, clock_set_to
 
 

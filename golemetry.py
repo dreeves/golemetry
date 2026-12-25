@@ -21,10 +21,10 @@ import traceback
 import webbrowser
 from pathlib import Path
 
-import golemguts as guts
+import guts
 
 DEFAULT_PORT = guts.DEFAULT_PORT
-# Unlike golemguts.py, these take effect only when the dashboard is started again.
+# Unlike guts.py, these take effect only when the dashboard is started again.
 LOADED_ONCE = [Path(guts.SOURCE).with_name(name) for name in ("golemetry.py", "sharing.py")]
 
 

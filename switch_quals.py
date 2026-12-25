@@ -25,7 +25,7 @@ from unittest import mock
 import quals
 from quals import CODEX_FIXTURE, EXPIRED, FRESH, NOW, Home, codex_reply, fake_fetch
 import golemetry
-import golemguts as ud
+import guts as ud
 
 
 def claude_content(service, token, expires_ms=FRESH, ends_ms=FRESH, **extra):
