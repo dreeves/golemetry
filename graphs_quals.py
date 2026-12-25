@@ -203,6 +203,24 @@ class GraphQuals(unittest.TestCase):
         self.assertIn("44%", result[0])
         self.assertIn("83%", result[1])
 
+    def test_scrub_between_close_readings(self):
+        """Replicata: enter an amount for Duet, and another one 40 seconds later. Point a third across its graph, and then two thirds.
+        Expectata: the first amount, then the second one.
+        Resultata if red: the pointer is on one reading, and the number is that of the other."""
+        with tempfile.TemporaryDirectory() as d:
+            for seconds, used in ((0, 11), (40, 25)):
+                card = guts.Card("Claude Duet", [guts.Window("credit", used, None)], START + dt.timedelta(seconds=seconds))
+                history = guts.record_history(d, [card])
+            markup = piece(card, history)
+        self.assertEqual(inspect(markup, """
+            document.querySelector("summary").click();
+            const plot = document.querySelector("[role=slider]"), {left, width} = plot.getBoundingClientRect();
+            return [1 / 3, 2 / 3].map(share => {
+                plot.dispatchEvent(new PointerEvent("pointermove", {clientX: left + share * width, pointerType: "mouse"}));
+                return parseFloat(plot.querySelector(".usage-key").textContent);
+            });
+        """), [11, 25])
+
     def test_untimed(self):
         """Replicata: expand Duet with a single reading and another row with a missing login.
         Expectata: both disclose details. Only Duet plots a point and neither invents a reset.
@@ -580,7 +598,7 @@ class GraphQuals(unittest.TestCase):
         muted = f'— {guts.L["reset_suffix"]}' if guts.L["reset_suffix"] else "—"
         self.assertIn(f'data-resets-at="{int(after.timestamp() * 1000)}"', rows["Codex"])
         self.assertIn(f'class="reset is-muted">{muted}</span>', rows["Claude Duet"])
-        dom = browser_dom(page, after)
+        dom = re.sub("</?small>", "", browser_dom(page, after))
         dom_rows = OutputQuals.rows(dom)
         idle_tail = f' {guts.L["idle_suffix"]}' if guts.L["idle_suffix"] else ""
         self.assertIn(f"−2h\u2009\u20070m\u2009\u20070s</time>{idle_tail}</span>", dom_rows["Antigravity Opus/GPT"])

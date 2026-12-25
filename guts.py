@@ -9,6 +9,9 @@ Terminology:
   pool    = a Claude login's weekly quota, which all its models share.
   lost    = the part of a bar that its own models can't use any more, because the other models of its pool have used it.
   as-of   = when the service's numbers were true: fetch/snapshot time for live sources, entry time for Duet.
+  clay    = the color of the page itself (`--clay`). What is lost or wasted is drawn right on it.
+  slip    = the thin fine clay under a glaze. Here it's the ground of what is measured (`--slip`): white, or black in dark mode.
+  emet    = Hebrew for truth, the word on a golem's forehead: the sign in the header that tells whether the page's server answers.
   pace    = rate needed to use the remaining quota by reset, as a multiple of the normal rate over the full window.
   aim     = the usage at which an even pace arrives at the reset: all that a bar's own models can use. But the models other than
             Fable stop at the bracket, so that Fable gets its half.
@@ -81,6 +84,9 @@ L = { # stringles
              "Sort by name", 
              "Sort by 5-hour countdown", 
              "Sort by week countdown"),
+    # "Truth", the word on a golem's forehead. Its first letter goes away while the page's server doesn't answer. What
+    # is left says "dead".
+    "emet": "Wikipedia: אמת (emeṯ, truth) is inscribed on the golem [and is] deactivated by removing the aleph (א), thus changing the inscription from 'truth' to 'dead' (מֵת, mēt, dead)",
     # Accessible action for refreshing the source of this row.
     "refresh": "Refresh · {label}",
     "reset_suffix": "", # "till reset"
@@ -111,8 +117,8 @@ L = { # stringles
     # one whole weekly bar that expired unused. A bar whose clock nobody starts goes to
     # waste too."
     "waste": ("Total usage wasted"),
-    # TODO: How much that is, in weeks of quota. The other numbers of the graph below it have no unit.
-    "weeks": "{} weeks",
+    # How much that is, in weeks of quota. The other numbers of the graph below it have no unit.
+    "weeks": "{} usage-weeks",
     "weekly_total": "{total} of total weekly quota used",
     "bad_split": "Some kind of error about how Fable should be allocated half the weekly Claude quota.",
     # "No number yet. Click the — to enter used/limit."
@@ -1409,8 +1415,8 @@ def waiting(card, b, at):
 
 
 def burst_html(card, w, at):
-    """The thin bar that shows a row's short limit, and its countdown. It's fainter if there is none, or none with a
-    percentage, and its countdown stands out once it's used up."""
+    """The thin bar that shows a row's short limit, and its countdown. It's gray and faint if there is none, or none with a
+    percentage, and its countdown stands out while the row waits for it."""
     b = burst_for(card, w) or Window("5h", None, None, 5 * 3600, burst=True)
     unknown = b.used_pct is None
     pct = "—" if unknown else format_pct(b.used_pct, card.service, card.places)
@@ -1620,7 +1626,7 @@ def _plot(samples, w, name, write, previous=(), *, trace=list, areas=(), level=1
 
     `write` makes a reading's text, `trace` makes the line to draw through a list of samples, `areas` are (color, outline) pairs
     to draw under it, `level` is the height to label besides 0, both with `unit`, and `dates` is the unit of time that dates
-    are written to."""
+    are written to. With "day", each sample is the total at the end of its day."""
     first, last = samples[0][0], samples[-1][0]
     target = pace_dot = pace_key = scale = ""
     # An estimated deadline can put the latest reading outside the stated period.
@@ -1667,8 +1673,8 @@ def _plot(samples, w, name, write, previous=(), *, trace=list, areas=(), level=1
 
 
 def stairs(samples):
-    """The corners of a line that stays level from each sample to the time of the next one, and jumps there."""
-    return [samples[0], *((t, p) for (_, before), (t, after) in itertools.pairwise(samples) for p in (before, after))]
+    """The corners of a line that jumps at each sample to the value of the next one, and stays level until then."""
+    return [samples[0], *((t, after) for (start, _), (end, after) in itertools.pairwise(samples) for t in (start, end))]
 
 
 def waste_html(cards, waste, at):
@@ -1691,7 +1697,7 @@ def waste_html(cards, waste, at):
     total = line[-1][1]
     level = next(n * 10 ** k for k in itertools.count() for n in (1, 2, 5) if n * 10 ** k >= total)
     tip = e(L["waste"])
-    legend = "".join(f'<li style="--accent: var({color})"><span class="dot" aria-hidden="true"></span>{e(label)} <b>{write(part)}</b></li>'
+    legend = "".join(f'<li style="--accent: var({color})"><span class="dot" aria-hidden="true"></span><b>{write(part)}</b> {e(label)}</li>'
                      for part, _, label, color in parts)
     plot = _plot(line, Window("waste", total, None), tip, write, trace=stairs, areas=areas, level=level, unit="", dates="day")
     return (f'<section class="trend waste" data-trend="waste"><div class="waste-total" data-tip="{tip}" tabindex="0">'
@@ -1705,7 +1711,7 @@ GRAPH_CSS = """
 .trend > summary {
   position: absolute;
   left: calc(-1 * var(--pad));
-  top: 14px;
+  top: 12px;
   width: calc(var(--pad) + 12px);
   height: 24px;
   padding-right: 4px;
@@ -1725,7 +1731,7 @@ summary::before {
 }
 .trend > summary:hover { background: var(--hover-bg); }
 /* It can be hit in the whole height of a row. */
-.trend > summary::after { content: ""; position: absolute; inset: -14px 0 -6px; }
+.trend > summary::after { content: ""; position: absolute; inset: -12px 0 -8px; }
 [open] > summary::before { transform: rotate(90deg); }
 /* A graph hangs on its bar, as far below it as the ticks reach, and has the bar's scale: time runs along the part that the ticks
    divide up, and the lines of the days go on from the notches. So the way from the fill to the tick is that from the usage to
@@ -1737,7 +1743,8 @@ summary::before {
   position: relative;
   height: clamp(140px, round(13vh, 20px), 200px);
   background: linear-gradient(var(--hairline) 1px, transparent 0) 0 100% / 100% calc((100% - var(--top)) / 4),
-              repeating-linear-gradient(90deg, transparent 0 calc(100% / var(--days, .5) - 1px), var(--hairline) 0 calc(100% / var(--days, .5)));
+              repeating-linear-gradient(90deg, transparent 0 calc(100% / var(--days, .5) - 1px), var(--hairline) 0 calc(100% / var(--days, .5))),
+              var(--slip);
   box-shadow: inset 0 -1px var(--hairline);
   cursor: crosshair;
   touch-action: pan-y;
@@ -1781,13 +1788,13 @@ summary::before {
   height: 5px;
   background: var(--accent);
 }
-.plot.is-active i { width: 8px; height: 8px; border: 1px solid var(--bg); }
+.plot.is-active i { width: 8px; height: 8px; border: 1px solid var(--slip); }
 .plot.is-outside i { opacity: 0.35; }
 .plot .pace-dot {
   width: 9px;
   height: 9px;
   background: var(--red);
-  border: 1.5px solid var(--bg);
+  border: 1.5px solid var(--slip);
   opacity: 0;
   transition: opacity 110ms ease-out;
 }
@@ -1841,17 +1848,21 @@ summary::before {
 .plot.is-outside .usage-key { color: var(--text-muted); font-weight: 500; }
 .plot.is-outside .usage-key::before { background: transparent; border: 1.5px solid var(--text-muted); }
 .trend .dates { display: flex; justify-content: space-between; margin-top: 4px; }
-/* The total and its parts under the names, the graph under the bars. */
-.waste { --accent: var(--text); display: grid; grid-area: auto / name / auto / end; grid-template-columns: subgrid;
+/* The total and its parts under the names, the graph under the bars. What it shows is gone for good, so its ground is clay. */
+.waste { --accent: var(--text); --slip: var(--clay); display: grid; grid-area: auto / name / auto / end; grid-template-columns: subgrid;
          grid-template-rows: auto 1fr; row-gap: 8px; color: var(--text-muted); }
 .waste-total { grid-area: 1 / name / auto / bar; margin-right: 16px; justify-self: start; display: inline-flex; align-items: center; gap: 3px;
                margin-left: -2px; font-size: 13px; font-weight: 600; color: var(--text); }
-.waste ul { grid-area: 2 / name; align-content: start; display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
-.waste li { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
-.waste b { flex: none; margin-left: auto; font-weight: 500; color: var(--text); }
+/* This list must not widen the columns beside the bars, which all rows share. */
+.waste ul { grid-area: 2 / name / auto / extra; contain: inline-size; display: grid; grid-template-columns: auto auto 1fr;
+            align-content: start; gap: 4px 8px; margin: 0; padding: 0; list-style: none; }
+.waste li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: baseline; overflow-wrap: anywhere; }
+/* On the line of the number, if the name has two. */
+.waste .dot { align-self: baseline; }
+.waste b { margin-right: -2px; text-align: right; font-weight: 500; color: var(--text); }
 .waste figure { grid-area: 1 / bar / span 2; margin: 0; }
 /* `level` is 1, 2 or 5 times a power of ten, so a fifth of it is a round number. */
-.waste .plot { background: linear-gradient(var(--hairline) 1px, transparent 0) 0 0 / 100% 20%; }
+.waste .plot { background: linear-gradient(var(--hairline) 1px, transparent 0) 0 0 / 100% 20% var(--slip); }
 .waste .strokes { stroke-width: 1.5px; }
 /* It joins the days' totals, between which the strokes go in steps. */
 .waste .plot polyline { stroke: none; }
@@ -1900,6 +1911,8 @@ GRAPH_JS = """
   });
   document.querySelectorAll(".trend figure").forEach(fig => {
     const [fmtAxis, fmtSample] = dateStyles[fig.dataset.dates].map(dateFormat);
+    // How much time a sample stands for, counted back from its own: a total for its whole day, a reading for its moment only.
+    const covers = {minute: 1, day: 864e5}[fig.dataset.dates];
     const start = Number(fig.dataset.start), end = Number(fig.dataset.end);
     const dates = fig.querySelector(".dates");
     if (start === end) {
@@ -2013,7 +2026,7 @@ GRAPH_JS = """
         show(stops.length - 1, forecast(Math.min(x, projection.endX)));
       } else if (start === end || (x >= firstX - 6 * px && x <= current.x + 6 * px)) {
         let i = 0;
-        while (i < last && (values[i][0] + values[i + 1][0]) / 2 < time) i++;
+        while (i < last && (values[i][0] + values[i + 1][0]) / 2 < Math.ceil(time / covers) * covers) i++;
         selectStop(firstSample + i);
       } else {
         const edge = x < firstX ? 0 : stops.length - 1;
@@ -2086,17 +2099,25 @@ CONTROL_CSS = """
 .sort [data-sort=name] { margin-left: 25px; }
 .sort :is([data-sort=reset], [data-sort=burst]) { margin-right: -3px; }
 .sort [data-sort=reset] { grid-column: bar; }
-.sort [data-sort=burst] { grid-column: bar; margin-right: calc(var(--mini) + 3px); }
+.sort [data-sort=burst] { grid-column: bar; margin-right: calc(var(--mini) - 1px); }
 .sort button:is(:hover, [aria-pressed=true]) { color: var(--text); }
 .sort button[aria-pressed=true] svg { stroke-width: 2.6; }
 .sort svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8;
             stroke-linecap: round; stroke-linejoin: round; display: block; margin: auto; }
+/* Above the ages of the readings. The aleph, its first letter, is the one that goes away. What is left turns red if the server stays
+   away. */
+.emet { grid-area: 1 / read; place-self: center end; margin-right: 8px; color: var(--text-muted); font: 400 15px/1 var(--font);
+        transition: color 1s, font-weight 0s; }
+.emet::before { content: "א" / ""; transition: opacity 1s; }
+.emet::after { content: "מת" / ""; }
+.emet.is-dead { color: var(--err); font-weight: 600; transition-delay: 10s; }
+.emet.is-dead::before { opacity: 0; }
 .grip { cursor: grab; touch-action: none; user-select: none; overflow-wrap: anywhere; }
 .grip:hover .dot { background: currentColor; box-shadow: 0 -4px currentColor, 0 4px currentColor; }
 .row.dragging { opacity: .5; }
 .row.dragging .grip { cursor: grabbing; }
 .drop-before::after, .drop-after::after { content: ""; position: absolute; inset-inline: 0;
-                                          height: 2px; background: var(--focus); }
+                                          height: 2px; z-index: 1; background: var(--focus); }
 .drop-before::after { top: -1px; }
 .drop-after::after { bottom: -1px; }
 /* In the strip between the signs, so that a ringing alarm covers no bar. */
@@ -2240,7 +2261,7 @@ def sort_header():
     icons = {
         "urgency": "M14 2 4 14h7l-1 8 10-12h-7z",
         "name": "M2 10 5 2l3 8M3 8h4M2 14h6l-6 8h6M16 3v18m-4-4 4 4 4-4",
-        "burst": "M11.25 2.25a9 9 0 1 1-9 9M11.25 6.75v4.5l4 2M2.25 8.25v-1M5.25 4.25l1 -1",
+        "burst": "M11.25 2.25a9 9 0 1 1-9 9M11.25 6.75v4.5h-4.5M2.25 8.25v-1M5.25 4.25l1 -1",
         "reset": "M2.25 5.25h18v15h-18zM2.25 9.75h18M6.75 2.25v4.5m9 -4.5v4.5",
     }
     return "".join(
@@ -2427,6 +2448,8 @@ def html_page(cards, at, fetched=None, history=None, deadlines={}, active=(), *,
     fetched_ms = int(min(fetched.values(), default=at).timestamp() * 1000)
     title = "golemetry"
     url = public_url or DASHBOARD_URL
+    # The public page doesn't ask its server.
+    emet = "" if public_url else f'<span class="emet" data-tip="{e(L["emet"])}"></span>'
     foot = "" if public_url else (f'<footer>{waste_html(cards, waste, at)}'
                                   f'<details data-trend="tokens"><summary>{e(L["tokens"])}</summary>\n'
                                   f'{token_table(cards, at)}\n</details>{settings_html()}</footer>')
@@ -2445,61 +2468,70 @@ def html_page(cards, at, fetched=None, history=None, deadlines={}, active=(), *,
 <style>
 :root {{
   color-scheme: light dark;
-  --bg: #FFFFFF;
-  --track: #E9E9E9;
-  --hairline: rgba(0, 0, 0, 0.1);
+  /* The page is clay, and what is measured lies in it on slip. So the colors have the whole range of contrast. */
+  --clay: #ECEBE7;
+  --slip: #FFFFFF;
+  /* What is behind a bar, and its empty part. */
+  --bg: var(--clay);
+  --track: var(--slip);
+  --hairline: rgba(0, 0, 0, 0.11);
   /* How strong the week before is on a graph. It is easier to see than the lines of the days. */
   --before: 0.3;
   --text: #111111;
-  --text-muted: #666666;
+  --text-muted: #5F5E5A;
   --hover-bg: rgba(0, 0, 0, 0.06);
-  --active-mix: 10%;
+  /* The lightness and the chroma of a row in use. Its hue is that of its bar. */
+  --tint: 0.905 0.03;
   /* How much of its color is in the pale parts of a bar and in the waste. */
-  --pale: 34%;
+  --pale: 54%;
+  /* The bar of a row that waits for its five hours. */
+  --waiting: #5F5E5A;
   --focus: #2570E8;
-  --stale: #A35504;
-  --err: #C82D31;
-  --err-bg: #FDF3F3;
-  --err-border: rgba(209, 52, 56, 0.42);
+  --stale: #954B00;
+  --err: #B8171B;
+  /* What is left of a quota that couldn't be read isn't known, so its bar isn't on slip. */
+  --err-bg: color-mix(in srgb, var(--err) 5%, var(--slip));
+  --err-border: color-mix(in srgb, var(--err) 55%, transparent);
   --callout-bg: #FFFFFF;
   --callout-border: rgba(0, 0, 0, 0.14);
   --callout-shadow: 0 4px 12px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
-  /* Solid fills in both themes keep at least 4.5:1 contrast with the white figures. */
-  --c-orange: #CA4E10;
-  --c-pink: #C72565;
-  --c-blue: #236CDF;
-  --c-green: #108448;
-  --c-purple: #7B50E3;
-  --c-yellow: #9C6C00;
-  --c-teal: #007F86;
+  /* Solid fills in both themes keep at least 4.5:1 contrast with the figures on them. Where some eyes confuse two of the colors,
+     these differ in lightness. */
+  --c-orange: #C4470A;
+  --c-pink: #C23478;
+  --c-blue: #2C68CC;
+  --c-green: #227A3E;
+  --c-purple: #7A429F;
+  --c-yellow: #B78E00;
+  --c-teal: #067C8A;
   --bell: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2a7 7 0 0 0-7 7v5l-2.5 4h19L19 14V9a7 7 0 0 0-7-7zM9 20a3 3 0 0 0 6 0z'/%3E%3C/svg%3E");
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg: #0C0C0C;
-    --track: #232323;
-    --hairline: rgba(255, 255, 255, 0.1);
+    --clay: #1D1C1A;
+    --slip: #070706;
+    --hairline: rgba(255, 255, 255, 0.11);
     --before: 0.45;
     --text: #EEEEEE;
-    --text-muted: #919191;
+    --text-muted: #969591;
     --hover-bg: rgba(255, 255, 255, 0.08);
-    --active-mix: 16%;
+    --tint: 0.27 0.04;
+    --pale: 60%;
+    --waiting: #747370;
     --focus: #4A8FF7;
-    --stale: #E3A03B;
-    --err: #EC5B5E;
-    --err-bg: #1C1214;
-    --err-border: rgba(236, 91, 94, 0.45);
-    --callout-bg: #1A1A1A;
+    --stale: #EFAF45;
+    --err: #F4656B;
+    --callout-bg: #2A2927;
     --callout-border: rgba(255, 255, 255, 0.14);
     --callout-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-    --c-orange: #BF4204;
-    --c-pink: #C22F6E;
-    --c-blue: #2E6CD3;
-    --c-green: #00863E;
-    --c-purple: #784FD2;
-    --c-yellow: #9C6900;
-    --c-teal: #008287;
+    --c-orange: #C74F0B;
+    --c-pink: #CC3D83;
+    --c-blue: #2E74D9;
+    --c-green: #22803E;
+    --c-purple: #7F52B4;
+    --c-yellow: #B78E00;
+    --c-teal: #0B8191;
   }}
 }}
 *, *::before, *::after {{ box-sizing: border-box; }}
@@ -2513,9 +2545,10 @@ html, body {{
   text-rendering: optimizeLegibility;
 }}
 /* Every bar, every graph and every heading hangs on the same columns. Four sizes of type: 13px for names and titles, 12px for
-   all that is read off, 11px for the five hours, 9px for the age of a reading. Bars, signs and names are 24px high. Type of 12px is 15px high, so a
-   line of 23px has whole pixels above and below it, and the padding of what is on a bar or beside it brings all of a row to one
-   baseline. */
+   all that is read off, 11px for the five hours, 9px for the age of a reading. Besides, the units of a countdown are a little
+   smaller than its digits, and the word in the header is larger than the rest. Bars, signs and names are 24px high. Type of 12px
+   is 15px high, so a line of 23px has whole pixels above and below it, and the padding of what is on a bar or beside it brings all
+   of a row to one baseline. */
 .wrap {{
   --pad: clamp(12px, round(1.6vw, 1px), 20px);
   /* How long the thin bars for the five hours are. */
@@ -2538,21 +2571,20 @@ html, body {{
   isolation: isolate;
 }}
 .row {{
-  /* The colors of a bar's filled part and of text on it. */
+  /* The colors of a bar's filled part and of text on it: white, or black where the fill's lightness is over 0.63, as that of the
+     yellow is and, in light mode, that of a used-up bar. The factor makes a full step of any difference. */
   --fill: var(--accent);
-  --on-fill: white;
+  --on-fill: oklch(from var(--fill) calc((0.63 - l) * 999) 0 0);
   /* The color of the hatching, which is that of the models that have used the quota, and how much of it is in the gaps
      between the lines. */
   --hatch: var(--c-pink);
   --haze: 10%;
   /* What is left of the row below the bar. The ticks reach 6px beyond the bar, on both sides. */
-  --below: 6px;
-  /* The color of a row in use. It lies over the empty part of its bars, too, whose ends would be hard to see otherwise. */
-  --tint: transparent;
+  --below: 8px;
   position: relative;
-  grid-template-rows: minmax(36px, auto);
+  grid-template-rows: minmax(40px, auto);
   align-items: center;
-  padding-top: 8px;
+  padding-top: 4px;
 }}
 .row:has(.fable-limit) {{ --hatch: var(--c-orange); }}
 .row-head {{ grid-column: name / bar; align-items: center; }}
@@ -2577,8 +2609,10 @@ html, body {{
   touch-action: manipulation;
 }}
 :focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
-/* These begin at the edge of the window. */
-:is(.name, .sort button, .trend > summary):focus-visible {{ outline-offset: -2px; }}
+/* These begin at the edge of the window, or what is around them is covered or cut off. */
+:is(.name, .sort button, .trend > summary, .reset, .fable-limit):focus-visible {{ outline-offset: -2px; }}
+/* It can be on a fill of any color. */
+.reset:focus-visible {{ outline-color: var(--text); }}
 /* Three signs on every row, always in the same places: free resets, money spent beyond the plan, and the account switch. */
 .benefits-badge {{
   display: inline-flex;
@@ -2611,27 +2645,27 @@ button.switch.is-loading {{ opacity: 1; }}
 button.switch.is-loading svg {{ animation: pulse 1.2s ease-in-out infinite; }}
 button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); outline: 1px dashed var(--err); }}
 /* The five hours: a thin bar above the right end of the large one, and its countdown to the left of it. The countdown stays in the
-   background until they are used up, when it is what the row waits for. All of it lies on the color of the row, and the marks of
-   the large bar end behind that. */
+   background, except while the row waits for it. All of it lies on the color of the row, and the marks of the large bar end behind
+   that. */
 .burst {{
   grid-area: 1 / bar;
   place-self: start end;
   position: relative;
   z-index: 3;
   height: 10px;
-  margin-top: -6px;
+  margin-top: -3px;
   padding-right: calc(var(--mini) + 6px);
-  background: linear-gradient(var(--tint) 0 0) var(--bg);
+  background: var(--bg);
   color: var(--text-muted);
   font-size: 11px;
   line-height: 10px;
 }}
-:not(.is-exhausted) > .burst.is-full {{ color: var(--text); font-weight: 600; }}
+.waiting:not(.is-exhausted) > .burst.is-full {{ color: var(--text); font-weight: 600; }}
 .burst i {{
   position: absolute;
   inset: 3px 0 3px auto;
   width: var(--mini);
-  background: linear-gradient(var(--tint) 0 0) var(--track);
+  background: var(--track);
 }}
 .burst i::before {{ content: ""; display: block; width: var(--used); height: 100%; background: var(--accent); }}
 /* There is no such limit, or a longer one is used up, so this one makes no difference. The color of the row behind it stays. */
@@ -2641,7 +2675,7 @@ button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); o
 :is(.burst, .reset):has(time):hover {{ text-decoration: underline; text-decoration-color: var(--text); }}
 /* Higher than they look, for the finger. */
 .reset::after {{ content: ""; position: absolute; inset: 0 0 -4px; }}
-.burst::after {{ content: ""; position: absolute; inset: -2px 0; }}
+.burst::after {{ content: ""; position: absolute; inset: -2px 0 -1px; }}
 /* The alarm is set: a bell at the left end, in the color that a digit would have there. */
 .reset[aria-pressed=true] {{ padding-left: 21px; }}
 .burst[aria-pressed=true] {{ padding-left: 14px; }}
@@ -2698,7 +2732,7 @@ button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); o
 .clip {{
   grid-area: 1 / 1 / 2 / -1;
   position: relative;
-  background: linear-gradient(var(--tint) 0 0) var(--track);
+  background: var(--track);
   overflow: hidden;
 }}
 /* Quota that is lost to a row's models: the right end of the bar and the top of the graph. The lines are 1px wide, with soft
@@ -2708,10 +2742,10 @@ button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); o
   --gap: color-mix(in srgb, var(--hatch) var(--haze), transparent);
   content: "";
   position: absolute;
-  background: linear-gradient(-45deg, var(--line) 1%, var(--gap) 8% 42%, var(--line) 49% 51%, var(--gap) 58% 92%, var(--line) 99%) 0 0 / 7px 7px;
+  background: linear-gradient(-45deg, var(--line) 1%, var(--gap) 8% 42%, var(--line) 49% 51%, var(--gap) 58% 92%, var(--line) 99%) 0 0 / 7px 7px var(--clay);
   pointer-events: none;
 }}
-.clip::before {{ inset: 0 0 0 auto; width: calc(100% - var(--usable)); }}
+.clip::before {{ inset: 0 0 0 var(--usable); }}
 .plot .lost {{ inset: var(--top) 0 auto 0; height: calc(var(--usable) - var(--top)); }}
 /* The scale of the pace ticks: a notch at every day before the reset. The lines of the row's graph go on from them. A bar
    without a period has no --days, which leaves it without notches. */
@@ -2721,12 +2755,12 @@ button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); o
   inset: auto auto 0 0;
   width: calc(var(--aim) - 1px);
   height: 5px;
-  background: repeating-linear-gradient(90deg, transparent 0 calc(100% / var(--days) - 1px), var(--bg) 0 calc(100% / var(--days))) 0 0 / calc(100% + 1px);
+  background: repeating-linear-gradient(90deg, transparent 0 calc(100% / var(--days) - 1px), var(--clay) 0 calc(100% / var(--days))) 0 0 / calc(100% + 1px);
 }}
 .due {{
   position: absolute;
   inset: 0 auto 0 0;
-  background: color-mix(in srgb, var(--accent) var(--pale), transparent);
+  background: color-mix(in srgb, var(--fill) var(--pale), transparent);
 }}
 .fill {{
   position: relative;
@@ -2797,7 +2831,7 @@ button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); o
   position: relative;
   z-index: 2;
   padding: 0 6px 1px;
-  font: 400 12px/23px var(--font);
+  font: 500 12px/23px var(--font);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   color: transparent;
@@ -2806,9 +2840,10 @@ button.switch.is-switch-error {{ color: var(--err); background: var(--err-bg); o
   background-clip: text;
 }}
 .pct {{ grid-area: 1 / 1; --edge: var(--filled); }}
-.reset {{ grid-area: 1 / 3; --edge: calc(100% - 100cqw + var(--filled)); font-weight: 500; }}
+.reset {{ grid-area: 1 / 3; --edge: calc(100% - 100cqw + var(--filled)); }}
 span.pct {{ pointer-events: none; }}
 .reset.is-muted {{ opacity: 0.5; }}
+time small {{ font-size: 0.84em; font-weight: 500; letter-spacing: 0.5px; line-height: 0; }}
 .duet-btn {{
   min-width: 56px;
   text-align: left;
@@ -2827,7 +2862,7 @@ span.pct {{ pointer-events: none; }}
   padding: 0 5px;
   border: 1px solid var(--focus);
   border-radius: 0;
-  background: var(--bg);
+  background: var(--slip);
   color: var(--text);
   box-shadow: 0 0 0 3px var(--bg);
   font: 500 13px/1 var(--font);
@@ -2843,21 +2878,31 @@ span.pct {{ pointer-events: none; }}
   border-color: var(--err);
   animation: shake 0.28s ease-in-out;
 }}
-/* Color means that a quota can be used now. What waits for its five hours is gray, and so is what is used up. */
+.row.is-error {{ --track: var(--err-bg); }}
+/* Color means that a quota can be used now. What waits for its five hours is gray, and so is what is used up. The thin bar is also
+   gray if there is no such limit, if it isn't known, or if the row waits for a login. No gray bar has slip in it. */
+.row.waiting {{ --fill: var(--waiting); --pale: 48%; }}
+.row.is-exhausted {{ --fill: color-mix(in srgb, var(--text-muted) 58%, var(--clay)); }}
+.row:is(.is-exhausted, .waiting, :has(.sign-in)), .burst.is-muted {{ --track: color-mix(in srgb, var(--text-muted) 25%, var(--clay)); }}
 .row:is(.is-exhausted, .waiting) .row-meter {{ filter: grayscale(1); }}
 .row:is(.is-exhausted, .waiting) .name {{ color: var(--text-muted); }}
-.row.is-exhausted {{ --fill: color-mix(in srgb, var(--text-muted), var(--track)); --on-fill: var(--text); }}
 .row.is-exhausted .now {{ background: var(--text-muted); }}
 /* The accounts that Claude Code and Codex are signed in to: a tinted row, and a rail at the edge of the window. As the picture of
    a border, it reaches beyond the row. */
 .row.is-active {{
-  --tint: color-mix(in srgb, var(--accent) var(--active-mix), transparent);
-  border-image: linear-gradient(90deg, var(--accent) 5px, var(--tint) 0) fill 0 / 0 / 0 var(--pad);
+  --bg: oklch(from var(--accent) var(--tint) h);
+  border-image: linear-gradient(90deg, var(--accent) 5px, var(--bg) 0) fill 0 / 0 / 0 var(--pad);
 }}
-.row.is-error {{ --track: var(--err-bg); }}
-.row.is-error :is(.clip, .burst i) {{ --tint: transparent; }}
 /* Around the bar, where no fill covers it. A border would move the fill against the label on it. */
-.row.is-error .clip {{ border: 0; outline: 1px dashed var(--err-border); outline-offset: 1px; }}
+.row.is-error .clip {{ border: 0; outline: 1px dashed var(--err-border); }}
+/* Inside of it, a line in the color of the empty part. Without that, the frame would be lost along an orange or a pink fill. */
+.row.is-error .row-meter::after {{
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 0 0 1px var(--track);
+  pointer-events: none;
+}}
 /* The command that renews a login, over the bar of a row that is gray until then. Its icon turns from two sheets into
    a check mark once the command has been copied. */
 .sign-in {{
@@ -2926,7 +2971,7 @@ footer tbody {{ color: var(--text); }}
   color: inherit;
   font: 11px ui-monospace, Menlo, Consolas, monospace;
 }}
-.settings div input {{ flex: auto; min-width: 0; text-overflow: ellipsis; }}
+.settings div input {{ flex: auto; min-width: 0; background: var(--slip); text-overflow: ellipsis; }}
 .settings ::placeholder {{ color: var(--text-muted); }}
 .settings button {{ width: 26px; padding: 0 0 2px; color: var(--text-muted); font: 16px/1 var(--font); cursor: pointer; }}
 .settings button:hover {{ color: var(--text); }}
@@ -2967,7 +3012,7 @@ footer tbody {{ color: var(--text); }}
   transition: color 0.15s ease, background-color 0.15s ease;
 }}
 /* It can be hit in the whole height of a row, too. The distances are from the inside of its border. */
-.refresh-btn::after {{ content: ""; position: absolute; inset: -15px 0 -7px; }}
+.refresh-btn::after {{ content: ""; position: absolute; inset: -13px 0 -9px; }}
 .refresh-btn:hover:not(:disabled) {{
   color: var(--text);
   background: var(--hover-bg);
@@ -2999,6 +3044,7 @@ footer tbody {{ color: var(--text); }}
 }}
 @media (forced-colors: active) {{
   .age, .refresh-btn svg {{ opacity: 1; }}
+  .clip::before, .fable-limit::before, .plot {{ --clay: Canvas; --bg: Canvas; }}
   .dot {{ forced-color-adjust: none; }}
   .burst i {{ inset-block: 2px; border: 1px solid CanvasText; }}
   .burst i::before {{ forced-color-adjust: none; background: CanvasText; }}
@@ -3006,9 +3052,10 @@ footer tbody {{ color: var(--text); }}
   .clip {{ border: 1px solid CanvasText; }}
   .clip::before, .plot .lost {{ forced-color-adjust: none; }}
   .row, .row:has(.fable-limit) {{ --track: Canvas; --err-bg: Canvas; --fill: CanvasText; --on-fill: Canvas; --hatch: GrayText; }}
+  .row {{ --pale: 30%; }}
   .row-meter {{ --text: CanvasText; --text-muted: CanvasText; }}
-  .row.is-exhausted {{ --fill: GrayText; --on-fill: Canvas; }}
-  .fill, .pct, .reset {{ forced-color-adjust: none; }}
+  .row:is(.is-exhausted, .waiting) {{ --fill: GrayText; }}
+  .fill, .due, .pct, .reset {{ forced-color-adjust: none; }}
   .fable-limit::before, .row:has(.fable-limit) .plot .limit {{ border-color: CanvasText; }}
   .benefits-badge {{ border: 1px solid currentColor; }}
   .benefits-badge.is-muted {{ opacity: 1; border-style: dotted; }}
@@ -3038,24 +3085,25 @@ footer tbody {{ color: var(--text); }}
     --mini: 72px;
     column-gap: 2px;
   }}
-  .row {{ grid-template-rows: auto 24px; row-gap: 6px; align-items: start; }}
-  .row-head {{ align-items: start; margin-bottom: 4px; }}
+  .row {{ grid-template-rows: auto 24px; row-gap: 8px; align-items: start; }}
+  .row-head {{ align-items: start; margin-bottom: 2px; }}
   .name {{ justify-self: start; text-wrap: balance; }}
-  .burst {{ margin-top: -12px; }}
+  .burst {{ margin-top: -11px; }}
   .burst, .row-meter, .sign-in, .row > button.switch {{ grid-row: 2; }}
   .row .trend {{ grid-row: 3; }}
-  .row .trend > summary {{ top: 8px; }}
-  .row .trend > summary::after {{ inset: -8px 0 -10px; }}
+  .row .trend > summary {{ top: 4px; }}
+  .row .trend > summary::after {{ inset: -4px 0 -10px; }}
   /* No room beside the graphs. Inside, lines are seldom at the top left and at the bottom right. */
-  .row .plot::before {{ left: 6px; right: auto; top: calc(var(--top) + 2px); }}
+  .row .plot::before {{ left: 6px; right: auto; top: calc(var(--top) + 2px); z-index: 1; color: var(--text); }}
   .row .plot::after {{ right: 6px; bottom: 1px; }}
   .burst, .row-meter, .sign-in, .row > button.switch, .row .trend, .sort :is([data-sort=reset], [data-sort=burst]) {{ grid-column: name / read; }}
   /* The icon is in line with the name, the age with the bar. */
   .status {{ grid-row: 1 / 3; place-self: stretch; align-items: stretch; padding: 4px 0; }}
-  .refresh-btn {{ flex-direction: column; height: auto; padding: 0; }}
-  .refresh-btn::after {{ inset: -13px 0 -11px; }}
+  .refresh-btn {{ flex-direction: column; height: auto; margin-left: 0; padding: 0; }}
+  .refresh-btn::after {{ inset: -9px 0 -13px; }}
   .age {{ margin-top: auto; text-align: center; }}
-  .waste {{ grid-template-columns: [name] min(50%, 180px) [bar] minmax(0, 1fr); column-gap: 28px; }}
+  .waste {{ grid-template-columns: [name] min(50%, 180px) [extra bar] minmax(0, 1fr); column-gap: 28px; }}
+  .emet {{ margin-right: 2px; }}
   footer table {{ width: 100%; }}
   footer th, footer td {{ padding-left: 8px; }}
 }}
@@ -3065,7 +3113,7 @@ footer tbody {{ color: var(--text); }}
   .waste figure {{ margin-left: 12px; }}
 }}
 </style></head><body><main class="wrap" data-fetched-at="{fetched_ms}">
-<div class="sort">{sort_header()}</div><div class="rows">{"".join(rows_html)}</div>
+<div class="sort">{sort_header()}{emet}</div><div class="rows">{"".join(rows_html)}</div>
 {foot}</main>
 <div role="tooltip" id="tip" hidden></div>
 <div class="alarms" role="alert"></div>
@@ -3166,13 +3214,14 @@ footer tbody {{ color: var(--text); }}
     const now = Date.now();
     checkAlarms(now);
     document.querySelectorAll("[data-resets-at]").forEach(el => {{
-      el.textContent = fmtHms((Number(el.dataset.resetsAt) - now) / 1000);
+      el.innerHTML = fmtHms((Number(el.dataset.resetsAt) - now) / 1000).replace(/[dhms]/g, "<small>$&</small>");
     }});
     document.querySelectorAll(".reset time").forEach(time => {{
       const box = time.parentElement, reset = Number(time.dataset.resetsAt);
       const [suffix, blurb] = reset < now ? [IDLE_SUFFIX, IDLE_TIP] : [RESET_SUFFIX, RESET_TIP];
       // <time> stays where it is: the browser drops a click if what was pressed leaves the page before the release.
-      time.nextSibling.nodeValue = (" " + suffix).trimEnd();
+      // It is the last child itself in a copy that a browser has saved, where an empty text gets lost. Then this does nothing.
+      box.lastChild.nodeValue = (" " + suffix).trimEnd();
       box.dataset.tip = (fmtReset(reset) + "\\n" + blurb).trimEnd();
     }});
     document.querySelectorAll(".reset-credit[data-expiries]").forEach(badge => {{
@@ -3195,7 +3244,9 @@ footer tbody {{ color: var(--text); }}
     document.querySelectorAll(".ghost").forEach(el => {{
       const left = (Number(el.dataset.resetMs) - now) / Number(el.dataset.durationMs);
       const elapsed = Math.max(0, Math.min(100, 100 * (1 - left)));
-      el.style.left = elapsed + "%";
+      // In whole pixels from the solid tick. Two ticks at one place could be drawn a pixel apart otherwise.
+      const read = el.previousElementSibling.style.left;
+      el.style.left = `calc(${{read}} + round(to-zero, ${{elapsed}}% - ${{read}}, 1px))`;
       el.dataset.tip = el.ariaLabel = {js(L["live_tick"])} + " · " + elapsed.toFixed(1) + "%";
     }});
     if (described) tip.textContent = described.dataset.tip;
@@ -3218,14 +3269,26 @@ footer tbody {{ color: var(--text); }}
   const plainTips = new Map([...buttons, ...switches].map(btn => [btn, btn.dataset.tip]));
   const forms = [...document.querySelectorAll(".settings form")];  // None on the public page.
   let pending = 0, updated = false;
-  // Check for saved code and settings separately from the five-minute usage poll.
   const ready = () => !pending && !document.querySelector(".duet-input, .dragging");
   const mayPoll = () => online && !document.hidden && ready();
+  const emet = document.querySelector(".emet");  // None on the public page.
+  emet?.classList.toggle("is-dead", !online);  // A page that was opened as a file has no server.
+  let requests = 0;  // How many are under way.
+  // No answer, a late one or half of one counts as a failure.
+  function ask(path, options) {{
+    requests++;
+    return fetch(path, options)
+      .then(async response => ({{ok: response.ok, gone: false, text: await response.text()}}))
+      .catch(error => ({{ok: false, gone: true, text: String(error)}}))
+      .finally(() => {{ requests--; }});
+  }}
+  // Check for saved code and settings, and whether the server is there at all, separately from the five-minute usage poll.
   setInterval(async () => {{
-    if (!mayPoll()) return;
-    const response = await fetch("/revision");
-    const current = await response.text();
-    updated ||= response.ok && current !== "{edition()}";
+    // A browser sends at most six requests to a server at once. A seventh waits for one of them, however quick the server is.
+    if (!online || document.hidden || requests > 5) return;
+    const {{ok, text}} = await ask("/revision", {{signal: AbortSignal.timeout(5000)}});
+    emet.classList.toggle("is-dead", !ok);  // Another program can have the port by now.
+    updated ||= ok && text !== "{edition()}";
     reloadWhenReady();
   }}, 2000);
   const route = btn => btn.dataset.refresh ?? btn.dataset.switch;
@@ -3247,8 +3310,9 @@ footer tbody {{ color: var(--text); }}
     if (described?.matches("[data-refresh], [data-switch]")) describe(described);
   }}
   // A navigation would cancel outstanding requests and discard an unfinished drag or an edit of Duet or of the settings.
+  // Without a server, it would put the browser's error page in the place of the readings.
   function reloadWhenReady() {{
-    if (updated && ready() && !forms.some(edited)) location.reload();
+    if (updated && ready() && !forms.some(edited) && !document.querySelector(".is-dead")) location.reload();
   }}
   async function post(path, body) {{
     const peers = [...buttons, ...switches].filter(btn => route(btn) === path);
@@ -3261,9 +3325,9 @@ footer tbody {{ color: var(--text); }}
     busy(true);
     failed[path] = null;
     showFailed();
-    const response = await fetch(path, {{method: "POST", headers: {{"X-Refresh": "1"}}, body}})
-      .catch(error => ({{ok: false, text: () => String(error)}}));
-    const reason = response.ok ? null : await response.text();
+    const response = await ask(path, {{method: "POST", headers: {{"X-Refresh": "1"}}, body}});
+    emet.classList.toggle("is-dead", response.gone);
+    const reason = response.ok ? null : response.text;
     busy(response.ok);  // Until a reload shows what has changed.
     for (const p of path === "/poll" ? buttons.map(route) : [path]) failed[p] = reason;
     showFailed();

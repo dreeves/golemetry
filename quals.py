@@ -2298,7 +2298,8 @@ class OutputQuals(unittest.TestCase):
         """Replicata: run draw_dashboard() with all seven services (including Claude seven_day_breakdown and 5h bursts).
         Expectata: exact 10 model names + color tokens, sorted behind-pace first, no <h1>/<h2>/subbars/bursts,
         live thin-space countdowns + refresh button + editable Claude Duet button, reading ages in their
-        usual color right after a fetch, closed token section and ZERO extra visible words.
+        usual color right after a fetch, closed token section and ZERO extra visible words, but for the one on
+        the golem's forehead.
         Resultata if red: a model is missing, miscolored or out of place, or the page has words that nobody
         asked for."""
         class VisibleText(html.parser.HTMLParser):
@@ -2398,7 +2399,7 @@ class OutputQuals(unittest.TestCase):
         # Every single visible text node in <body> must belong exclusively to the approved set.
         vt = VisibleText()
         # Read each phrase whole, including the live duration a <time> holds.
-        vt.feed(re.sub(r"</?time\b[^>]*>", "", dom))
+        vt.feed(re.sub(r"</?(?:time|small)\b[^>]*>", "", dom))
         self.assertTrue(vt.texts)
         vt.texts.remove(guts.L["tokens"])
         vt.texts.remove(guts.L["settings"])
@@ -2447,6 +2448,8 @@ class OutputQuals(unittest.TestCase):
                 text in expected_models or allowed_re.match(text),
                 f"unapproved visible text in minimal UI: {text!r}",
             )
+        # The stylesheet writes nowhere but on the forehead.
+        self.assertEqual({selector.split("::")[0] for selector in re.findall(r'([^\s{}]+) \{[^{}]*content: "[^"]*\w', page)}, {".emet"})
 
     def test_exhausted_overage_and_error_rows_minimal_ui(self):
         """Replicata: render 100% exhausted row, >100% overage row, errored Claude Duet, and errored Claude plan.
@@ -3078,7 +3081,7 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
         expected["data-resets-at", ms(frozen + dt.timedelta(hours=1))] = "1h\u2009\u20070m\u2009\u20070s"
         expected["data-as-of", ms(reading)] = "1m\u2009\u20073s"
         expected["data-as-of", ms(ahead)] = "0s"
-        dom = browser_dom(page, frozen)
+        dom = re.sub("</?small>", "", browser_dom(page, frozen))
         shown = {}
         # The first data attribute holds the time a duration is measured from; data-fetched-at follows it.
         for attr, stamp, text in re.findall(r'<time [^>]*?(data-[a-z-]+)="(\d+)"[^>]*>([^<]*)</time>', dom):

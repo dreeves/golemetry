@@ -5,11 +5,11 @@ import datetime as dt
 import html
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -56,14 +56,9 @@ def inspect_window(page, checks, *flags):
 
 def inspect_themes(page, checks):
     """What inspect_page's kind of `checks` returns for a page in light mode, and in dark mode."""
-    page = quals.freeze_clock(page, NOW).replace(
-        "</body>", "<output></output><script>document.querySelector('output').textContent = JSON.stringify((() => {" + checks
-        + "})());</script></body>")
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp, "page.html")
-        path.write_text(page, encoding="utf-8")
-        return [json.loads(html.unescape(re.search("<output>(.*?)</output>", quals.chrome_dom(path.as_uri(), *flags), re.S)[1]))
-                for flags in ([], ["--blink-settings=preferredColorScheme=0"])]
+    script = "<output></output><script>document.querySelector('output').textContent = JSON.stringify((() => {" + checks + "})());</script>"
+    return [json.loads(html.unescape(re.search("<output>(.*?)</output>", browser_dom(page, NOW, script, *flags), re.S)[1]))
+            for flags in ([], ["--blink-settings=preferredColorScheme=0"])]
 
 
 # For the scripts of inspect_window: the left, top, right and bottom end of what an element paints, its shadows included.
@@ -94,7 +89,7 @@ CONTRAST = r"""
             const [dark, light] = [luminance(a), luminance(b)].sort((x, y) => x - y);
             return (light + .05) / (dark + .05);
           }
-          const colors = value => value.match(/(rgba?|color)\([^()]*\)/g) ?? [];
+          const colors = value => value.match(/(rgba?|color|oklch)\([^()]*\)/g) ?? [];
 """
 
 
@@ -284,12 +279,12 @@ class DashboardQuals(unittest.TestCase):
         card = guts.Card("OpenAI Codex", [guts.Window("5h", 10, NOW + left, 5 * 3600, burst=True),
                                           guts.Window("168h", 20, NOW + left + dt.timedelta(days=2), 7 * 86400)], NOW)
         places = inspect_window(guts.html_page([card], at=NOW), """
-          const letters = time => [...time.textContent].flatMap((c, i) => {
+          const letters = time => Array.from(time.childNodes, part => part.firstChild ?? part).flatMap(text => [...text.data].flatMap((c, i) => {
             const letter = doc.createRange();
-            letter.setStart(time.firstChild, i);
-            letter.setEnd(time.firstChild, i + 1);
+            letter.setStart(text, i);
+            letter.setEnd(text, i + 1);
             return /[dhms]/.test(c) ? [c, Math.round(10 * letter.getBoundingClientRect().left)] : [];
-          });
+          }));
           return [65, 115, 175].map(seconds => {
             at(1280, 800, seconds);
             return Array.from(doc.querySelectorAll('.row time'), letters);
@@ -431,12 +426,14 @@ class DashboardQuals(unittest.TestCase):
         values = inspect_page([claude, codex], CONTRAST + r"""
           return [...document.querySelectorAll('.row')].map(r => {
             const clip = r.querySelector('.clip'), lost = getComputedStyle(clip, '::before'), fill = r.querySelector('.fill');
-            const bare = getComputedStyle(clip).backgroundColor, from = (...layers) => contrast([bare], [bare, ...layers]);
+            const bare = [getComputedStyle(clip).backgroundColor], ground = [...bare, lost.backgroundColor];
+            const lines = colors(lost.backgroundImage).map(c => [...ground, c]);
+            const most = below => Math.max(...lines.map(line => contrast(below, line)));
             // The browser writes a mixed color's red, green and blue from 0 to 1.
             const hue = c => c.match(/[\d.]+/g).slice(0, 3).map(n => Math.round(c.startsWith('color') ? 255 * n : n)).join();
             const hues = css => [...new Set(colors(css).map(hue))];
             return [r.querySelector('.name').innerText.trim(), parseFloat(lost.width) / clip.clientWidth || 0,
-                    Math.max(...colors(lost.backgroundImage).map(c => from(c))), from(getComputedStyle(fill).backgroundColor),
+                    most(ground), most(bare), contrast(bare, [getComputedStyle(fill).backgroundColor]),
                     lost.right, fill.offsetWidth / clip.clientWidth, hues(lost.backgroundImage), hues(getComputedStyle(fill).backgroundColor)];
           });
         """)
@@ -444,10 +441,10 @@ class DashboardQuals(unittest.TestCase):
         fable, other = (guts.BAR_META["Claude METU", name][0] for name in ("Fable weekly", "seven_day"))
         for label, whose, part, use in ((fable, other, 0.104, 0.40), (other, fable, 0.2, 0.552)):
             with self.subTest(label):
-                lost, line, fill, right, filled, hue, _ = rows[label]
+                lost, line, loud, fill, right, filled, hue, _ = rows[label]
                 self.assertAlmostEqual(lost, part, places=2)
                 self.assertIsNotNone(line, "no hatching")
-                self.assertTrue(1.5 < line < fill, (line, fill))
+                self.assertTrue(1.5 < line and loud < fill, (line, loud, fill))
                 self.assertEqual(right, "0px")
                 self.assertAlmostEqual(filled, use, places=2)
                 self.assertEqual(hue, rows[whose][-1])
@@ -607,14 +604,15 @@ class DashboardQuals(unittest.TestCase):
         plots = inspect_page(cards, CONTRAST + """
           const page = getComputedStyle(document.body).backgroundColor;
           return Object.fromEntries(Array.from(document.querySelectorAll('.row'), row => {
-            const {backgroundImage, backgroundSize, backgroundPosition} = getComputedStyle(row.querySelector('.plot'));
+            const {backgroundImage, backgroundSize, backgroundPosition, backgroundColor} = getComputedStyle(row.querySelector('.plot'));
+            const paper = [page, backgroundColor];
             const [size, place] = [backgroundSize, backgroundPosition].map(layers => parseFloat(layers.split(',')[0].split(' ')[1]));
             row.querySelector('summary').click();
             return [row.querySelector('.name').textContent, {
               height: row.querySelector('.plot').getBoundingClientRect().height,
               heights: [1, 2, 3, 4].map(i => place - i * size),
               day: Math.max(...Array.from(backgroundImage.split('repeating')[1].matchAll(/([0-9.]+)%/g), m => Number(m[1]))),
-              strength: Math.max(...colors(backgroundImage.split('repeating')[0]).map(c => contrast([page], [page, c])))}];
+              strength: Math.max(...colors(backgroundImage.split('repeating')[0]).map(c => contrast(paper, [...paper, c])))}];
           }));
         """)
         self.assertEqual(len(plots), 3)
@@ -699,12 +697,13 @@ class DashboardQuals(unittest.TestCase):
                     self.assertEqual((row["strip"] >= 3, row["tint"] >= 1.1, row["edges"] == [0, 0]), (row["active"],) * 3)
 
     def test_failed_row_in_use_has_the_bars_of_a_failed_row(self):
-        """Replicata: Codex is signed in to METU. Neither of the two Codex accounts can be read any more. Look at the rows in light and
-        in dark mode.
+        """Replicata: Codex is signed in to METU. Both Codex accounts have a five-hour limit, and neither can be read any more. Look at the
+        rows in light and in dark mode.
         Expectata: the empty parts of the bars are tinted red, the same in both rows.
         Resultata if red: the bars of the account in use have the color of its row, and only a dashed line says that it failed."""
         read = quals.OutputQuals.codex_week("Codex METU", 35)
-        cards = [dataclasses.replace(read, service=service, error="HTTP 500") for service in guts.CODEX_LOGINS]
+        short = guts.Window("5h", 9, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)
+        cards = [dataclasses.replace(read, service=service, windows=[short, *read.windows], error="HTTP 500") for service in guts.CODEX_LOGINS]
         for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Codex METU"}), CONTRAST + """
               return Array.from(document.querySelectorAll('.row :is(.clip, .burst i)'), bar => {
                 const {backgroundColor, backgroundImage} = getComputedStyle(bar);
@@ -714,7 +713,30 @@ class DashboardQuals(unittest.TestCase):
             """):
             self.assertEqual((len(theme), len(set(map(tuple, theme)))), (4, 1), theme)
             red, green, blue, _ = theme[0]
-            self.assertGreater(red, max(green, blue))
+            self.assertGreaterEqual(red - max(green, blue), 5)
+
+    def test_every_row_has_a_thin_bar_that_shows(self):
+        """Replicata: Copilot, which has no five-hour limit, can't be read any more, and neither can Codex, whose five hours haven't
+        begun. METU's login has run out. Duet has no five-hour limit either. Look at their rows in light and in dark mode.
+        Expectata: each has a thin bar that can be told from the page.
+        Resultata if red: a row that failed seems to have a part less than the others."""
+        week = guts.Window("seven_day", 50, NOW + dt.timedelta(days=5), 7 * 86400)
+        cards = [guts.Card("GitHub Copilot", guts.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW, error="HTTP 500"),
+                 guts.Card("OpenAI Codex", [guts.Window("5h", 0, None, 5 * 3600, burst=True), dataclasses.replace(week, name="168h")], NOW,
+                           error="HTTP 500"),
+                 guts.Card("Claude METU", [guts.Window("five_hour", 0, None, 5 * 3600, burst=True), week], NOW, error="HTTP 401",
+                           sign_in="claude auth login"),
+                 guts.Card("Claude Duet", [guts.Window("credit", 40, None)], NOW)]
+        for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
+              const page = getComputedStyle(document.body).backgroundColor;
+              return Array.from(document.querySelectorAll('.burst i'), bar => {
+                const {backgroundColor, opacity} = getComputedStyle(bar);
+                // The filter that makes it gray leaves its lightness as it is.
+                return contrast([page], [page, `color-mix(in srgb, ${backgroundColor} ${100 * opacity}%, transparent)`]);
+              });
+            """):
+            self.assertEqual(len(theme), 4)
+            self.assertGreaterEqual(min(theme), 1.08, theme)
 
     def test_signed_in_account_stands_out_in_a_high_contrast_theme(self):
         """Replicata: Codex is signed in to METU. Turn on a high-contrast theme, which replaces all colors by a few.
@@ -804,7 +826,7 @@ class DashboardQuals(unittest.TestCase):
               if (Math.abs(turn - end) > .6) complain(s, 'turns at', turn, end);
               if (words.left < turn && contrast([on], [getComputedStyle(fill).backgroundColor]) < 4.5) complain(s, 'contrast on the fill');
               const under = [[bare], ...(due ? [[bare, getComputedStyle(due).backgroundColor]] : []),
-                             ...(words.right > hatched ? colors(lost.backgroundImage).map(c => [bare, c]) : [])];
+                             ...(words.right > hatched ? colors(lost.backgroundImage).map(c => [bare, lost.backgroundColor, c]) : [])];
               if (words.right > turn && Math.min(...under.map(layers => contrast([off], layers))) < 4.5) complain(s, 'contrast beside the fill');
               return words;
             });
@@ -1030,11 +1052,11 @@ class DashboardQuals(unittest.TestCase):
         self.assertGreaterEqual(min(min(contrasts) for _, contrasts in handles), 3)
 
     def test_tick_of_a_fresh_reading_has_clean_edges(self):
-        """Replicata: open the dashboard in a window 1280 pixels wide. Look at a bar five minutes after its reading.
-        Expectata: the translucent tick, a third of a pixel further on, doesn't stick out beside the solid one.
+        """Replicata: open the dashboard in a window 1280 pixels wide. Look at a bar fifteen minutes after its reading.
+        Expectata: the translucent tick, a pixel further on, doesn't stick out beside the solid one.
         Resultata if red: some ticks have a pale seam on their right side, and others don't."""
         solid, translucent = inspect_window(guts.html_page([quals.OutputQuals.codex_week("OpenAI Codex", 90)], at=NOW), REACH + """
-          at(1280, 800, 300);
+          at(1280, 800, 900);
           return ['.now', '.ghost'].map(s => reach(doc.querySelector(s)));
         """)
         self.assertNotEqual(sum(solid[::2]) / 2, sum(translucent[::2]) / 2)
@@ -1081,6 +1103,489 @@ class DashboardQuals(unittest.TestCase):
             for row in theme:
                 self.assertEqual(row["gray"], ["grayscale(1)"] * 2)
                 self.assertGreater(row["large"], row["small"])
+
+    def test_aleph_goes_and_comes_with_the_server(self):
+        """Replicata: open the dashboard. Its server is gone for a few seconds. Then another program has its port for a while. Later the
+        dashboard's server takes requests, but doesn't answer any more, not even a click on a refresh icon.
+        Expectata: each time, the word in the header, the one on a golem's forehead, loses its first letter within seconds, which makes
+        "dead" of "truth". The first two times the letter comes back, and that is all. The last time the other two letters turn red.
+        Resultata if red: the page counts on as if nothing had happened, or a short pause looks like the end."""
+        page = guts.html_page([self.READ], at=NOW).replace("</script>", """
+          const servers = {
+            up: async () => new Response(""" + json.dumps(guts.edition()) + """),
+            gone: async () => { throw new TypeError("no server"); },
+            taken: async () => new Response("what?", {status: 404}),
+            silent: (_, {signal} = {}) => new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason))),
+          };
+          window.fetch = servers.up;
+          const word = document.querySelector(".emet"), look = part => getComputedStyle(word, part), quiet = look("::after").color, seen = [];
+          for (const [second, server, later] of [[3, "gone", 3], [10, "up", 3], [17, "taken", 3], [24, "up", 3], [31, "silent", 60]]) {
+            setTimeout(() => { window.fetch = servers[server]; }, 1000 * second);
+            // The page has noticed. Chrome's virtual time moves no transition, so this does.
+            setTimeout(() => {
+              word.getAnimations({subtree: true}).forEach(change => { change.currentTime = 1000 * later; });
+              seen.push([Number(look("::before").opacity), Number(look("::after").opacity), look("::after").color === quiet]);
+            }, 1000 * second + 6900);
+          }
+          setTimeout(() => document.querySelector("[data-refresh]").click(), 31100);
+          setTimeout(() => document.body.dataset.seen = JSON.stringify(seen), 38000);
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 39)
+        self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])),
+                         [[0, 1, True], [1, 1, True], [0, 1, True], [1, 1, True], [0, 1, False]])
+
+    def test_aleph_stays_while_many_readings_take_long(self):
+        """Replicata: open the dashboard. When the next poll is due, click on the refresh icons of five accounts. Every reading takes half
+        a minute.
+        Expectata: the server answers everything else at once, so the word in the header keeps its first letter.
+        Resultata if red: the word says "dead". A browser sends a server at most six requests at once, and holds back the one that asks
+        whether it is there."""
+        week = lambda quota: guts.Window(quota, 35, NOW + dt.timedelta(days=2), 7 * 86400)
+        cards = [guts.Card(service, [week(quota)], NOW) for service, quota in (
+            ("OpenAI Codex", "168h"), ("Codex METU", "168h"), ("Claude plan", "seven_day"), ("Claude METU", "seven_day"),
+            ("GitHub Copilot", "premium_interactions"))]
+        page = guts.html_page(cards, at=NOW).replace("</script>", """
+          let readings = 0;
+          window.fetch = (path, {signal} = {}) => new Promise((done, fail) => {
+            signal?.addEventListener("abort", () => fail(signal.reason));
+            if (path !== "/revision") document.body.dataset.readings = ++readings;
+            else if (readings < 6) done(new Response(""" + json.dumps(guts.edition()) + """));
+          });
+          const then = Date.now();
+          Date.now = () => then + """ + str(1000 * guts.POLL_S) + """;
+          setTimeout(() => document.querySelectorAll("[data-refresh]").forEach(icon => icon.click()), 1500);
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 15)
+        self.assertIn('data-readings="6"', dom)
+        self.assertIn('class="emet"', dom)
+
+    def test_aleph_goes_while_three_readings_hang(self):
+        """Replicata: set prefer_fable to true, so that each Claude account has two rows. Open the dashboard with both and Codex. Click on
+        the refresh icons of the three. The server takes the requests, but doesn't answer any more.
+        Expectata: the word in the header says "dead" within seconds.
+        Resultata if red: it says "truth" for as long as the icons turn, because the page has stopped asking."""
+        cards = [self.READ, *(quals.OutputQuals.claude_card(service, 20, 20) for service in ("Claude plan", "Claude METU"))]
+        page = guts.html_page(cards, at=NOW)
+        self.assertEqual(page.count('data-refresh="'), 5)
+        page = page.replace("</script>", """
+          let readings = 0;
+          window.fetch = (path, {signal} = {}) => new Promise((_, fail) => {
+            signal?.addEventListener("abort", () => fail(signal.reason));
+            if (path !== "/revision") document.body.dataset.readings = ++readings;
+          });
+          // A click turns off the other icon of the same account.
+          document.querySelectorAll("[data-refresh]").forEach(icon => icon.click());
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 9)
+        self.assertIn('data-readings="3"', dom)
+        self.assertIn('class="emet is-dead"', dom)
+
+    def test_server_that_reports_a_failure_is_alive(self):
+        """Replicata: make history.sqlite read-only, so that the server can't store a reading. Click on the refresh icon of Codex.
+        Expectata: the icon says what went wrong. The word in the header keeps its first letter.
+        Resultata if red: the word says "dead" until the page's next check, although the server has just answered."""
+        page = guts.html_page([self.READ], at=NOW).replace("</script>", """
+          window.fetch = async () => new Response("readonly database", {status: 500});
+          document.querySelector("[data-refresh]").click();
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 1)
+        self.assertIn('data-tip="readonly database"', dom)
+        self.assertIn('class="emet"', dom)
+
+    def test_answer_that_breaks_off_is_a_failure(self):
+        """Replicata: make history.sqlite read-only, so that the server can't store a reading. Click on a refresh icon. The server is
+        stopped while it says what went wrong. A little later it is back, but none of its answers gets through to the end.
+        Expectata: the icon can be clicked again and says that something went wrong. The word in the header says "dead".
+        Resultata if red: the icon turns for good, and the page neither polls nor reloads any more."""
+        page = guts.html_page([self.READ], at=NOW).replace("</script>", """
+          const half = () => new ReadableStream({start: answer => answer.error(new TypeError())});
+          window.fetch = async (_, {method} = {}) => new Response(half(), {status: method ? 500 : 200});
+          document.querySelector("[data-refresh]").click();
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 4)
+        [icon] = re.findall("<button[^>]*data-refresh=[^>]*>", dom)
+        self.assertIn("TypeError", icon)
+        self.assertNotIn("disabled", icon)
+        self.assertIn('class="emet is-dead"', dom)
+
+    def test_aleph_is_at_the_right_end_of_its_word(self):
+        """Replicata: open the dashboard. Look at the word in the header.
+        Expectata: its first letter, the one that can go away, is at the right, where a Hebrew word begins.
+        Resultata if red: the letters say neither "truth" nor "dead"."""
+        page = guts.html_page([self.READ], at=NOW).replace(
+            "</head>", "<style>.emet { pointer-events: none; } .emet::before { pointer-events: auto; }</style></head>")
+        left, right, aleph = inspect_window(page, """
+          at(1280, 800);
+          const word = doc.querySelector('.emet'), {left, right, top, bottom} = word.getBoundingClientRect(), aleph = [];
+          for (let x = left + .5; x < right; x++) if (doc.elementFromPoint(x, (top + bottom) / 2) === word) aleph.push(x);
+          return [left, right, aleph];
+        """)
+        self.assertTrue(aleph)
+        self.assertGreater(min(aleph), (left + right) / 2)
+
+    def test_page_that_asks_no_server_doesnt_say_truth(self):
+        """Replicata: open the public page. Save the dashboard, and open the file. Then stop the server of each.
+        Expectata: these pages never ask a server. So the public one has no word in the header, and the one in the file says "dead".
+        Resultata if red: it says "truth" for as long as it is open, whatever has become of the server."""
+        public, own = (guts.html_page([self.READ], at=NOW, public_url=url) for url in ("https://example.org/", None))
+        self.assertNotIn('class="emet', public)
+        self.assertIn('class="emet is-dead"', quals.browser_dom(own, NOW))
+
+    def test_reload_waits_for_a_server_that_answers(self):
+        """Replicata: open the Advanced settings and tick a box. Save guts.py, and stop the server a few seconds later. Then close the
+        settings, click on a refresh icon, and wait until the next poll is due. After some more seconds start the server again.
+        Expectata: the page reloads once the server is back.
+        Resultata if red: it reloads before, so the browser's error page takes the place of the last readings."""
+        page = guts.html_page([self.READ], at=NOW).replace("</script>", """
+          if (history.state?.server) document.body.dataset.server = history.state.server;  // As it was at the reload.
+          else {
+            const answers = async () => new Response("newer"), fails = async () => { throw new TypeError("no server"); };
+            const section = document.querySelector(".settings");
+            section.open = true;
+            section.querySelector("[name=prefer_fable]").click();
+            for (const [second, server, fetch] of [[0, "newer", answers], [5, "gone", fails], [15, "back", answers]])
+              setTimeout(() => { window.fetch = fetch; history.replaceState({...history.state, server}, ""); }, 1000 * second);
+            setTimeout(() => { section.open = false; }, 8000);
+            setTimeout(() => document.querySelector("[data-refresh]").click(), 10000);
+            setTimeout(() => { const then = Date.now(); Date.now = () => then + """ + str(1000 * guts.POLL_S) + """; }, 12000);
+          }
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 22)
+        self.assertEqual(re.findall('data-server="(.*?)"', dom), ["back"])
+
+    def test_request_that_dies_with_the_server_reloads_nothing(self):
+        """Replicata: click on a refresh icon. While the reading takes its time, save guts.py, and then stop the server. After some seconds
+        start it again.
+        Expectata: the page reloads once the server is back.
+        Resultata if red: it reloads as soon as the request has failed, so the browser's error page takes the place of the last readings."""
+        page = guts.html_page([self.READ], at=NOW).replace("</script>", """
+          if (history.state?.server) document.body.dataset.server = history.state.server;  // As it was at the reload.
+          else {
+            let stop;
+            const newer = async () => new Response("newer"), fails = async () => { throw new TypeError("no server"); };
+            const reads = path => path === "/revision" ? newer() : new Promise((_, fail) => { stop = fail; });
+            for (const [second, server, fetch] of [[0, "newer", reads], [5, "gone", fails], [10, "back", newer]])
+              setTimeout(() => { window.fetch = fetch; history.replaceState({...history.state, server}, ""); }, 1000 * second);
+            setTimeout(() => document.querySelector("[data-refresh]").click(), 1000);
+            setTimeout(() => stop(new TypeError("no server")), 5100);
+          }
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 15)
+        self.assertEqual(re.findall('data-server="(.*?)"', dom), ["back"])
+
+    def test_reading_that_arrives_during_a_check_counts(self):
+        """Replicata: open the Advanced settings and tick a box. Click a refresh icon just after the page has asked whether there is newer
+        code. The reading is there before the whole answer to that. Then close the settings without saving.
+        Expectata: within seconds the page reloads, and has the reading.
+        Resultata if red: the refresh icon turns until the next poll."""
+        page = guts.html_page([self.READ], at=NOW).replace("</script>", """
+          const loads = 1 + (history.state?.loads ?? 0);
+          history.replaceState({...history.state, loads}, "");
+          document.body.dataset.loads = loads;
+          if (loads === 1) {
+            // The first check is at two seconds.
+            const slowly = () => new Promise(done => setTimeout(done, 1000, """ + json.dumps(guts.edition()) + """));
+            window.fetch = async path => path === "/revision" ? {ok: true, text: slowly} : new Response(null, {status: 204});
+            const section = document.querySelector(".settings");
+            section.open = true;
+            section.querySelector("[name=prefer_fable]").click();
+            setTimeout(() => document.querySelector("[data-refresh]").click(), 2500);
+            setTimeout(() => { section.open = false; }, 5000);
+          }
+        </script>""")
+        _, dom = quals.browser_session(page, NOW, 10)
+        self.assertIn('data-loads="2"', dom)
+
+    def test_page_that_the_browser_has_saved_goes_on(self):
+        """Replicata: save the open dashboard as "Webpage, Complete", for which the browser writes down what the page is made of at that
+        moment. Open the file an hour later.
+        Expectata: the reading is an hour old. Resultata if red: its age stands still, as does all that a script moves."""
+        now, later = inspect_window(guts.html_page([self.READ], at=NOW), """
+          const age = () => doc.querySelector('.age').textContent, now = age(), saved = doc.documentElement.outerHTML;
+          doc.open();
+          at(1280, 800, 3600);
+          doc.write(saved);
+          doc.close();
+          return [now, age()];
+        """)
+        self.assertEqual(now, "0s")
+        self.assertTrue(later.startswith("1h"), later)
+
+    def test_gray_bar_has_no_part_that_looks_left(self):
+        """Replicata: Codex can be used, and its five hours haven't begun. METU Codex and METU have used up theirs, with half of the
+        week left, and METU can't be read any more. Claude's week is used up. Copilot has no five-hour limit. Look at the bars in light
+        and in dark mode.
+        Expectata: what METU Codex and METU have left of the week is easy to tell from what Codex has left, and Copilot's thin bar from
+        Codex's. The fill of METU Codex, which comes back within the hour, stands out from the page more than Claude's.
+        Resultata if red: quota that can't be used looks like quota that can, or like quota that is gone."""
+        hour, day = dt.timedelta(hours=1), dt.timedelta(days=1)
+        waits = lambda service, short, long: guts.Card(
+            service, [guts.Window(short, 100, NOW + hour, 5 * 3600, burst=True), guts.Window(long, 50, NOW + 5 * day, 7 * 86400)], NOW, allowed=False)
+        cards = [guts.Card("OpenAI Codex", [guts.Window("5h", 0, None, 5 * 3600, burst=True), guts.Window("168h", 50, NOW + 5 * day, 7 * 86400)], NOW),
+                 waits("Codex METU", "5h", "168h"), dataclasses.replace(waits("Claude METU", "five_hour", "seven_day"), error="HTTP 500"),
+                 guts.Card("Claude plan", [guts.Window("seven_day", 100, NOW + day, 7 * 86400)], NOW),
+                 guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 50, NOW + 9 * day, 31 * 86400)], NOW)]
+        for *different, waiting, used_up in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
+              const rows = Object.fromEntries(Array.from(document.querySelectorAll('.row'), row => [row.querySelector('.name').textContent, row]));
+              const page = getComputedStyle(document.body).backgroundColor;
+              const strength = e => e ? getComputedStyle(e).opacity * strength(e.parentElement) : 1;
+              const looks = (name, part) => {
+                const e = rows[name].querySelector(part);
+                return [page, getComputedStyle(e).backgroundColor, `color-mix(in srgb, ${page} ${100 - 100 * strength(e)}%, transparent)`];
+              };
+              return [contrast(looks('METU Codex', '.clip'), looks('Codex', '.clip')), contrast(looks('METU', '.clip'), looks('Codex', '.clip')),
+                      contrast(looks('Copilot', '.burst i'), looks('Codex', '.burst i')),
+                      contrast([page], looks('METU Codex', '.fill')), contrast([page], looks('Claude', '.fill'))];
+            """):
+            self.assertGreaterEqual(min(different), 1.3, different)
+            self.assertGreater(waiting, 1.2 * used_up)
+
+    def test_frame_of_a_failed_bar_is_apart_from_its_fill(self):
+        """Replicata: 97% of every quota is used, and none of the accounts can be read any more. Look at the bars in light and in dark
+        mode.
+        Expectata: between the dashed frame and the fill is a line that contrasts with both, whatever the fill's color.
+        Resultata if red: the red dashes are lost along an orange or a pink fill, so an old reading looks like one that was just made."""
+        cards = [guts.Card(service, [guts.Window(quota, 97, NOW + dt.timedelta(days=2), 7 * 86400) for owner, quota in guts.BAR_META
+                                     if owner == service], NOW, error="HTTP 500") for service in dict.fromkeys(service for service, _ in guts.BAR_META)]
+        for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
+              const page = getComputedStyle(document.body).backgroundColor;
+              return Array.from(document.querySelectorAll('.row'), row => {
+                const [bar, fill] = ['.clip', '.fill'].map(s => getComputedStyle(row.querySelector(s)));
+                const inside = colors(getComputedStyle(row.querySelector('.row-meter'), '::after').boxShadow);
+                // Beside the frame is the page, or a line that is drawn over the end of the fill.
+                const [line = fill.backgroundColor] = parseFloat(bar.outlineOffset) > 0 ? [page] : inside;
+                return [contrast([page, bar.outlineColor], [line]), contrast([line], [fill.backgroundColor])];
+              });
+            """):
+            self.assertEqual(len(theme), len(guts.BAR_META))
+            self.assertGreaterEqual(min(map(min, theme)), 2, theme)
+
+    def test_countdown_is_quiet_once_the_wait_is_over(self):
+        """Replicata: Codex has used some of its five hours, METU Codex all of them. METU's are over in a minute. Leave the page open for
+        two minutes, without a new reading.
+        Expectata: at first METU's countdown stands out. Once its row has its color back, the countdown looks like that of Codex.
+        Resultata if red: the boldest digits on the page belong to a wait that is over."""
+        cards = [guts.Card(service, [guts.Window("5h", used, NOW + dt.timedelta(minutes=1), 5 * 3600, burst=True),
+                                     guts.Window("168h", 40, NOW + dt.timedelta(days=3), 7 * 86400)], NOW, allowed=used < 100)
+                 for service, used in (("OpenAI Codex", 40), ("Codex METU", 100))]
+        before, after = inspect_window(guts.html_page(cards, at=NOW), """
+          return [0, 120].map(seconds => {
+            at(1280, 800, seconds);
+            return Array.from(doc.querySelectorAll('.burst'), burst => {
+              const {color, fontWeight} = view.getComputedStyle(burst);
+              return [color, fontWeight];
+            });
+          });
+        """)
+        self.assertNotEqual(*before)
+        self.assertEqual(*after)
+
+    def test_colors_differ_for_every_eye(self):
+        """Replicata: open the dashboard with a bar of each color, in light and in dark mode. Look at them with eyes that see all
+        colors, and with eyes that lack the cones for red, or for green, as those of 1 man in 50 do.
+        Expectata: no two colors look alike.
+        Resultata if red: for some eyes two models have the same bar."""
+        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 40), quals.OutputQuals.claude_card("Claude METU", 60, 40),
+                 guts.Card("Antigravity", guts.parse_antigravity(AGY_FIXTURE)[0], NOW), guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 9, NOW + dt.timedelta(days=9), 31 * 86400)], NOW),
+                 guts.Card("Claude Duet", [guts.Window("credit", 40, None)], NOW)]
+        # On linear RGB: Machado, Oliveira and Fernandes (2009), https://www.inf.ufrgs.br/~oliveira/pubs_files/CVD_Simulation/CVD_Simulation.html
+        eyes = {"all": ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+                "no red": ((0.152286, 1.052583, -0.204868), (0.114503, 0.786281, 0.099216), (-0.003882, -0.048116, 1.051998)),
+                "no green": ((0.367322, 0.860646, -0.227968), (0.280085, 0.672501, 0.047413), (-0.011820, 0.042940, 0.968881))}
+        # https://bottosson.github.io/posts/oklab/
+        cones = ((0.4122214708, 0.5363325363, 0.0514459929), (0.2119034982, 0.6806995451, 0.1073969566), (0.0883024619, 0.2817188376, 0.6299787005))
+        oklab = ((0.2104542553, 0.7936177850, -0.0040720468), (1.9779984951, -2.4285922050, 0.4505937099), (0.0259040371, 0.7827717662, -0.8086757660))
+        turn = lambda matrix, vector: [sum(a * b for a, b in zip(row, vector, strict=True)) for row in matrix]
+        for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
+              return [...new Set(Array.from(document.querySelectorAll('.row .fill'), fill => getComputedStyle(fill).backgroundColor))].map(color => {
+                luminance([color]);
+                return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
+              });
+            """):
+            self.assertEqual(len(theme), 7)
+            for name, eye in eyes.items():
+                seen = [turn(oklab, [max(0, v) ** (1 / 3) for v in turn(cones, turn(eye, [
+                    v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in (c / 255 for c in color)]))]) for color in theme]
+                with self.subTest(name, theme=theme):
+                    self.assertGreaterEqual(min(math.dist(a, b) for a, b in itertools.combinations(seen, 2)), 0.05)
+
+    def test_what_waits_to_be_used_is_no_empty_part(self):
+        """Replicata: nine tenths of each weekly quota are left halfway through its week. METU Codex can't be used for the next hour.
+        Look at the bars in light and in dark mode.
+        Expectata: the pale stretch between the fill and the tick is easy to tell from the empty part behind the tick, and from the
+        fill.
+        Resultata if red: only the tick says how far the use is behind the time."""
+        reset = NOW + dt.timedelta(hours=84)
+        cards = [guts.Card("OpenAI Codex", [guts.Window("168h", 10, reset, 7 * 86400)], NOW),
+                 guts.Card("Claude METU", [guts.Window("seven_day", 10, reset, 7 * 86400), guts.Window("Fable weekly", 10, reset, 7 * 86400)], NOW),
+                 guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 10, reset, 7 * 86400)], NOW),
+                 guts.Card("Codex METU", [guts.Window("5h", 100, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
+                                          guts.Window("168h", 10, reset, 7 * 86400)], NOW, allowed=False)]
+        for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
+              return Array.from(document.querySelectorAll('.row'), row => {
+                const [track, due, fill] = ['.clip', '.due', '.fill'].map(s => getComputedStyle(row.querySelector(s)).backgroundColor);
+                return [contrast([track, due], [track]), contrast([track, due], [fill])];
+              });
+            """):
+            self.assertEqual(len(theme), 5)
+            self.assertGreaterEqual(min(map(min, theme)), 1.5, theme)
+
+    def test_what_waits_to_be_used_shows_in_a_high_contrast_theme(self):
+        """Replicata: at least four fifths of every week are left halfway through, and neither METU Codex nor METU can be used for the
+        next hour. Turn on a high-contrast theme, which replaces all colors by a few.
+        Expectata: on all four bars, the stretch between the fill and the tick can be told from the fill and from the empty part.
+        Resultata if red: with the theme, only the tick says how far the use is behind the time."""
+        week = guts.Window("168h", 10, NOW + dt.timedelta(hours=84), 7 * 86400)
+        short = lambda quota: guts.Window(quota, 100, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)
+        claude = quals.OutputQuals.claude_card("Claude METU", 20, 20)
+        cards = [guts.Card("OpenAI Codex", [week], NOW), guts.Card("Codex METU", [short("5h"), week], NOW, allowed=False),
+                 dataclasses.replace(claude, windows=[short("five_hour"), *claude.windows])]
+        rows = inspect_window(guts.html_page(cards, at=NOW), CONTRAST + """
+          return Array.from(doc.querySelectorAll('.row'), row => {
+            const [track, due, fill] = ['.clip', '.due', '.fill'].map(s => view.getComputedStyle(row.querySelector(s)).backgroundColor);
+            return [contrast([track, due], [track]), contrast([track, due], [fill])];
+          });
+        """, "--force-high-contrast")
+        self.assertEqual(len(rows), 4)
+        self.assertGreaterEqual(min(map(min, rows)), 1.5, rows)
+
+    def test_figures_can_be_read_on_every_color(self):
+        """Replicata: open the dashboard with every quota at 97%, in light and in dark mode. Do it again when Codex's week is used up and
+        METU Codex waits for its five hours.
+        Expectata: the figures on a fill contrast with it, whatever its color, gray too.
+        Resultata if red: in one of the two modes, a model's percentage and countdown are hard to read."""
+        week = lambda used, quota="168h": guts.Window(quota, used, NOW + dt.timedelta(days=2), 7 * 86400)
+        colored = [guts.Card(service, [week(97, quota) for owner, quota in guts.BAR_META if owner == service], NOW)
+                   for service in dict.fromkeys(service for service, _ in guts.BAR_META)]
+        short = guts.Window("5h", 100, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)
+        gray = [guts.Card("OpenAI Codex", [week(100)], NOW), guts.Card("Codex METU", [short, week(97)], NOW, allowed=False)]
+        for cards, bars in (colored, len(guts.BAR_META)), (gray, 2):
+            for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
+                  return Array.from(document.querySelectorAll('.row'), row => {
+                    const [figures, fill] = ['.pct', '.fill'].map(s => getComputedStyle(row.querySelector(s)));
+                    return [row.querySelector('.name').textContent, contrast([colors(figures.backgroundImage)[0]], [fill.backgroundColor])];
+                  });
+                """):
+                self.assertEqual(len(theme), bars)
+                self.assertGreaterEqual(min(contrast for _, contrast in theme), 4.5, theme)
+
+    def test_level_of_a_graph_is_in_front_of_its_hatching(self):
+        """Replicata: Fable and the other models have used up quota of each other. Open their graphs on a phone, where the numbers of
+        the scale are inside.
+        Expectata: the "100%" at the top is in front of the hatching.
+        Resultata if red: the hatching, which is not transparent, hides the number."""
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude METU", 75.2, 40)], at=NOW).replace(
+            "</head>", "<style>.plot::before, .plot .lost { pointer-events: auto !important; }</style></head>")
+        self.assertEqual(inspect_window(page, """
+          doc.querySelectorAll('.trend').forEach(trend => { trend.open = true; });
+          at(390, 800);
+          return Array.from(doc.querySelectorAll('.row .plot'), plot => {
+            const {left, top, width, height} = view.getComputedStyle(plot, '::before'), box = plot.getBoundingClientRect();
+            const middle = [box.left + parseFloat(left) + parseFloat(width) / 2, box.top + parseFloat(top) + parseFloat(height) / 2];
+            // The number belongs to the plot.
+            return doc.elementsFromPoint(...middle).find(e => e === plot || e.matches('.lost')) === plot;
+          });
+        """), [True, True])
+
+    def test_lost_quota_lies_on_the_ground_of_the_page(self):
+        """Replicata: the models of two Claude accounts have used up quota of each other, and Claude Code is signed in to one of the
+        accounts. Look at the hatching on their bars and on their graphs, in light and in dark mode.
+        Expectata: on every row, what is between its lines has the color of the page, and not that of the empty part of the bar.
+        Resultata if red: quota that is lost looks like quota that is left, or the same loss like two kinds of it."""
+        cards = [quals.OutputQuals.claude_card(service, 75.2, 40) for service in guts.CLAUDE_LOGINS]
+        for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Claude METU"}), CONTRAST + """
+              const page = [getComputedStyle(document.body).backgroundColor];
+              return Array.from(document.querySelectorAll('.row'), row => [['.clip', '::before'], ['.plot .lost']].map(
+                ([s, part]) => contrast(['red', getComputedStyle(row.querySelector(s), part).backgroundColor], page)));
+            """):
+            self.assertEqual(len(theme), 4)
+            for contrast in itertools.chain(*theme):
+                self.assertAlmostEqual(contrast, 1, places=2)
+
+    def test_hatching_is_on_the_ground_of_a_high_contrast_theme(self):
+        """Replicata: METU's week is 75.2% used, with Fable at 40% of its limit, and Claude Code is signed in to METU. Turn on a
+        high-contrast theme, which replaces all colors by a few. Look at the hatched ends of METU's two bars, and at the hatched tops
+        of their graphs.
+        Expectata: between the lines is the theme's own background.
+        Resultata if red: on a theme's black, the lost quota is the brightest part of the page."""
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude METU", 75.2, 40)], at=NOW, active={"Claude METU"})
+        self.assertEqual(inspect_window(page, """
+          const ground = (element, part) => view.getComputedStyle(element, part).backgroundColor;
+          return Array.from(doc.querySelectorAll('.row'), row => [['.clip', '::before'], ['.plot .lost']].map(
+            ([s, part]) => ground(row.querySelector(s), part) === ground(doc.body)));
+        """, "--force-high-contrast"), [[True, True]] * 2)
+
+    def test_list_of_waste_takes_no_room_from_the_bars(self):
+        """Replicata: some of Antigravity's quota, whose name is the longest, went to waste. Open the dashboard 1280 pixels wide.
+        Expectata: the bars start where they would without the list at the foot.
+        Resultata if red: a number and a name at the foot take almost a tenth of the length of every bar."""
+        weeks = [guts.Window(quota, 35, NOW + dt.timedelta(days=2), 7 * 86400) for owner, quota in guts.BAR_META if owner == "Antigravity"]
+        page = guts.html_page([guts.Card("Antigravity", weeks, NOW)], at=NOW,
+                              waste={"Antigravity": {week.name: {int(NOW.timestamp() // 86400): 0.65} for week in weeks}})
+        self.assertEqual(*inspect_window(page, """
+          at(1280, 800);
+          const bar = doc.querySelector('.row-meter'), left = bar.getBoundingClientRect().left;
+          doc.querySelector('.waste ul').remove();
+          return [left, bar.getBoundingClientRect().left];
+        """))
+
+    def test_days_show_on_the_empty_part_of_a_bar(self):
+        """Replicata: open the dashboard when nothing of Codex's week is used, in light and in dark mode.
+        Expectata: the notches between the days can be told from the empty bar that they are in.
+        Resultata if red: they only show where the bar is filled, so nothing says how many days are left."""
+        for notch in inspect_themes(guts.html_page([quals.OutputQuals.codex_week("OpenAI Codex", 0)], at=NOW), CONTRAST + """
+              const [bar, notches] = [undefined, '::after'].map(part => getComputedStyle(document.querySelector('.clip'), part));
+              return Math.max(...colors(notches.backgroundImage).map(color => contrast([bar.backgroundColor], [bar.backgroundColor, color])));
+            """):
+            self.assertGreaterEqual(notch, 1.15)
+
+    def test_focused_countdown_has_a_ring_that_shows(self):
+        """Replicata: go to a countdown with the Tab key, on a bar that is almost full, on one that is used up and on one that is almost
+        empty, in light and in dark mode.
+        Expectata: the ring around the countdown stands out from the bar. The thin bar above, which lies on the color of the row,
+        covers no part of it.
+        Resultata if red: Enter sets an alarm, and nothing shows for which row."""
+        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 97), ("Codex METU", 100))]
+        cards.append(guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1, NOW + dt.timedelta(days=9), 31 * 86400)], NOW))
+        for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
+              return Array.from(document.querySelectorAll('.row'), row => {
+                const [reset, clip, fill, thin] = ['.reset', '.clip', '.fill', '.burst'].map(s => row.querySelector(s));
+                const right = e => e.getBoundingClientRect().right;
+                reset.focus({focusVisible: true});
+                const {outlineColor, outlineStyle, outlineOffset, outlineWidth} = getComputedStyle(reset);
+                return [outlineStyle, contrast([outlineColor], [getComputedStyle(right(fill) > right(clip) - .05 * clip.offsetWidth ? fill : clip).backgroundColor]),
+                        reset.getBoundingClientRect().top - parseFloat(outlineOffset) - parseFloat(outlineWidth) - thin.getBoundingClientRect().bottom];
+              });
+            """):
+            self.assertEqual(len(theme), 3)
+            for style, contrast, gap in theme:
+                self.assertNotEqual(style, "none")
+                self.assertGreaterEqual(contrast, 3, theme)
+                self.assertGreaterEqual(gap, 0, theme)
+
+    def test_dots_are_cut_out_of_the_ground_of_their_graph(self):
+        """Replicata: Codex is signed in to an account that can't be read any more. METU Codex can be read. Put the mouse on the graph of
+        each, and on the graph of waste.
+        Expectata: the ring around each dot has the color that is behind the lines there. Both accounts' graphs have the same ground.
+        The waste lies right on the page.
+        Resultata if red: a dull ring is around the dots, or the history of a failed account is on a ground as red as the failure."""
+        read = quals.OutputQuals.codex_week("Codex METU", 60)
+        waste = {"Codex METU": {"168h": {int(NOW.timestamp() // 86400) - 1: 0.5}}}
+        cards = [dataclasses.replace(read, service="OpenAI Codex", error="HTTP 500"), read]
+        for graphs in inspect_themes(guts.html_page(cards, at=NOW, active={"OpenAI Codex"}, waste=waste), CONTRAST + """
+              const page = getComputedStyle(document.body).backgroundColor;
+              // The ground of a row in use is the picture of its border.
+              const ground = plot => [page, ...colors(getComputedStyle(plot.closest('.row') ?? plot).borderImageSource).slice(-1), getComputedStyle(plot).backgroundColor];
+              const reference = ground(document.querySelector('.row:not(.is-error) .plot'));
+              return Array.from(document.querySelectorAll('.plot'), plot => {
+                plot.classList.add('is-active');
+                return [contrast(ground(plot), plot.closest('.row') ? reference : [page]),
+                        ...Array.from(plot.querySelectorAll('i, .pace-dot'), dot => contrast(ground(plot), [getComputedStyle(dot).borderTopColor]))];
+              });
+            """):
+            self.assertEqual([len(graph) for graph in graphs], [3, 3, 2])
+            for contrast in itertools.chain(*graphs):
+                self.assertAlmostEqual(contrast, 1, places=3)
 
     def test_used_up_bar_is_no_empty_one(self):
         """Replicata: Codex's week is used up. METU Codex's is halfway through, and 10% of it is used. Look at both bars in light and
@@ -1236,9 +1741,9 @@ class DashboardQuals(unittest.TestCase):
         start = guts.window_start(card.windows[0]).timestamp()
         before = {guts.history_key(card, card.windows[0]): [[(start, 0), (start + 6 * 86400, 80)]]}
         for week, days in inspect_themes(guts.html_page([card], at=NOW, previous=before), CONTRAST + """
-          const style = s => getComputedStyle(document.querySelector(s)), paper = getComputedStyle(document.body).backgroundColor;
+          const style = s => getComputedStyle(document.querySelector(s)), paper = ['body', '.plot'].map(s => style(s).backgroundColor);
           const {stroke, opacity} = style('.previous'), line = colors(style('.plot').backgroundImage).at(-1);
-          return [stroke.replace('rgb(', 'rgba(').replace(')', `, ${opacity})`), line].map(color => contrast([paper], [paper, color]));
+          return [stroke.replace('rgb(', 'rgba(').replace(')', `, ${opacity})`), line].map(color => contrast(paper, [...paper, color]));
         """):
             self.assertGreater(days, 1.05)
             self.assertGreater(week, days)
@@ -1274,13 +1779,15 @@ class DashboardQuals(unittest.TestCase):
             self.assertLessEqual(text, field)
 
     def test_used_up_bar_is_faded(self):
-        """Replicata: open the dashboard with Codex at 99% of its week, and again at 100%.
+        """Replicata: open the dashboard with Codex at 99% of its week, and METU Codex at 100%.
         Expectata: at 100% the bar's color is closer to that of an empty one. It's gray, too.
         Resultata if red: a quota that is used up looks like one that still has something left."""
-        (usable, colored), (used_up, gray) = (inspect_page([quals.OutputQuals.codex_week("OpenAI Codex", used)], CONTRAST + """
-          return [contrast(...['.fill', '.clip'].map(s => [getComputedStyle(document.querySelector(s)).backgroundColor])),
-                  getComputedStyle(document.querySelector('.row-meter')).filter];
-        """) for used in (99, 100))
+        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 99), ("Codex METU", 100))]
+        (usable, colored), (used_up, gray) = inspect_page(cards, CONTRAST + """
+          const usable = '.row:not(.is-exhausted) ', style = s => getComputedStyle(document.querySelector(s));
+          return [usable, '.is-exhausted '].map(row => [
+            contrast(...[row + '.fill', usable + '.clip'].map(s => [style(s).backgroundColor])), style(row + '.row-meter').filter]);
+        """)
         self.assertLess(used_up, usable)
         self.assertEqual((colored, gray), ("none", "grayscale(1)"))
 
@@ -2398,6 +2905,33 @@ class ControlQuals(unittest.TestCase):
         """)
         self.assertEqual(gone, [True, []])
 
+    def test_press_on_the_large_bar_is_not_for_the_five_hours(self):
+        """Replicata: move the mouse down the right end of a row, from its thin bar to its large one, in a wide window and on a phone.
+        Expectata: a click is for the five hours up to the edge of the large bar, and from there on for the large bar's countdown.
+        Resultata if red: a click on a countdown sets the alarm of the other one, or none."""
+        self.assertEqual(inspect_window(guts.html_page(self.cards(), at=NOW), """
+          return [1280, 390].map(width => {
+            at(width, 800);
+            const {right, top} = doc.querySelector('.row:has(.burst time) .clip').getBoundingClientRect();
+            return [-.5, .5].map(y => doc.elementFromPoint(right - 10, top + y).closest('.burst, .reset')?.className);
+          });
+        """), [["burst", "reset"]] * 2)
+
+    def test_unit_of_a_countdown_can_be_pressed(self):
+        """Replicata: press on the letter behind one of a countdown's numbers, and let go after the next second has begun.
+        Expectata: what was pressed is still on the page at the release. (A browser drops the click otherwise.)
+        Resultata if red: a slow click on a digit sets the alarm, one on a letter doesn't."""
+        gone = inspect_window(guts.html_page(self.cards(), at=NOW), """
+          at(1280, 800);
+          const pressed = Array.from(doc.querySelectorAll('.reset small, .burst small'), unit => {
+            const {left, right, top, bottom} = unit.getBoundingClientRect();
+            return doc.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+          });
+          at(1280, 800, 1);
+          return [pressed.length > 4, pressed.filter(e => !e.isConnected || !e.closest('.reset, .burst')).map(e => e.outerHTML)];
+        """)
+        self.assertEqual(gone, [True, []])
+
     def test_tick_help(self):
         """Replicata: focus the reading tick and the wall clock tick on a stale reading.
         Expectata: each describes the corresponding share of elapsed time.
@@ -2462,6 +2996,23 @@ class ControlQuals(unittest.TestCase):
           });
         """)
         self.assertEqual(looks, [*[[0, 1, "true"]] * 4, [1, 0, "false"]])
+
+    def test_line_of_a_drag_is_in_front_of_both_rows(self):
+        """Replicata: Codex is signed in to the account of the last of three rows, so that row has a color. Drag the first row to the
+        lower half of the second.
+        Expectata: the line that shows where the row would go is as thick there as between two other rows.
+        Resultata if red: the color of the last row covers half of the line."""
+        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 20), ("Codex METU", 90))]
+        cards.append(guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1, NOW + dt.timedelta(days=9), 31 * 86400)], NOW))
+        self.assertEqual(inspect_window(guts.html_page(cards, at=NOW, active={"Codex METU"}), """
+          at(1280, 800);
+          const [first, second, last] = doc.querySelectorAll('.row'), grip = first.querySelector('.name'), {left, bottom} = second.getBoundingClientRect();
+          view.Element.prototype.setPointerCapture = () => {};
+          const point = (type, clientY) => grip.dispatchEvent(new view.PointerEvent(type, {clientY, button: 0}));
+          point('pointerdown', first.getBoundingClientRect().top + 1);
+          point('pointermove', bottom - 1);
+          return [last.classList.contains('is-active'), ...[-.5, .5].map(y => doc.elementFromPoint(left + 300, bottom + y) === second)];
+        """), [True, True, True])
 
     def test_row_without_a_place_in_the_chosen_order_comes_last(self):
         """Replicata: sort by the countdown of the five-hour limits. One row has no such limit. Then drag the rows into another
@@ -2578,7 +3129,7 @@ class WasteQuals(unittest.TestCase):
         self.assertIn('<section class="trend waste"', self.page)
         foot = self.page.split('<section class="trend waste"')[1].split("</section>")[0]
         text = lambda markup: html.unescape(re.sub("<[^>]+>", "", markup)).strip()
-        parts = [text(item).rsplit(" ", 1) for item in re.findall(r"<li.*?</li>", foot, re.S)]
+        parts = [reversed(text(item).split(" ", 1)) for item in re.findall(r"<li.*?</li>", foot, re.S)]
         # A number and its unit.
         total = text(re.search(r'class="waste-total".*?</div>', "<div " + foot, re.S)[0].split(">", 1)[1])
         number = total.split()[0]
@@ -2766,6 +3317,43 @@ class WasteQuals(unittest.TestCase):
         times, levels = zip(*dict.fromkeys(map(tuple, reads)))
         self.assertEqual(len(times), len({*times}))
         self.assertEqual([level for level, _ in itertools.groupby(levels)], ["0.00", "0.35", "0.55"])
+
+    def test_day_of_a_loss_has_a_column(self):
+        """Replicata: Codex's week ends with 35% left, and a day later METU Codex's with 20% left. Open the page an hour after that, at
+        11:00 UTC.
+        Expectata: in the graph at the foot, the line is as high as the total for the 11 hours that this day has lasted, and before that,
+        as high as the first loss for a whole day.
+        Resultata if red: what went to waste today is only a spike at the right edge."""
+        cards = lambda first, second: [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex METU")]
+        self.foot((1, cards((65, 2), (80, 26))), (3, cards((0, 170), (80, 26))), (27, cards((0, 170), (0, 194))))
+        foot = self.page.split('<section class="trend waste"')[1]
+        line = [tuple(map(float, point.split(","))) for point in re.search(r'class="strokes" d="M([^"]*)"', foot)[1].split()]
+        level = {y: [x for x, height in line if height == y] for _, y in line}
+        hours = {y: round((max(x) - min(x)) * 35 / 100, 3) for y, x in level.items()}
+        self.assertEqual([hours[y] for y in sorted(hours)[:2]], [11, 24])
+
+    def test_pointer_on_the_waste_reads_the_day_under_it(self):
+        """Replicata: Codex's week ends with 35% left, and a day later METU Codex's with 20% left. Open the page half a day after that and
+        slide a finger along the graph at the foot.
+        Expectata: at each place it reads the total that is as high as the line there.
+        Resultata if red: in half of a day's column, the number is that of the day before."""
+        cards = lambda first, second: [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex METU")]
+        self.foot((1, cards((65, 2), (80, 26))), (3, cards((0, 170), (80, 26))), (38, cards((0, 170), (0, 194))))
+        level, top, line, reads = json.loads(html.unescape(re.search("<output>(.*?)</output>", browser_dom(self.page, NOW + 38 * self.HOUR, """<output></output><script>
+          const plot = document.querySelector('.waste .plot'), box = plot.getBoundingClientRect();
+          const line = plot.querySelector('.strokes').getAttribute('d').slice(1).split(' ').map(corner => corner.split(',').map(Number));
+          const reads = Array.from({length: 40}, (_, i) => {
+            const share = (i + .5) / 40;
+            plot.dispatchEvent(new PointerEvent('pointerdown', {pointerType: 'touch', clientX: box.left + share * box.width, bubbles: true}));
+            return [100 * share, Number(plot.querySelector('.usage-key').textContent)];
+          });
+          document.querySelector('output').textContent = JSON.stringify([
+            Number(plot.dataset.level), parseFloat(plot.style.getPropertyValue('--top')), line, reads]);
+        </script>"""), re.S)[1]))
+        for share, read in reads:
+            height = next(y for (x, y), (next_x, _) in itertools.pairwise(line) if x <= share < next_x)
+            self.assertAlmostEqual(read, level * (100 - height) / (100 - top), places=2)
+        self.assertEqual(len({read for _, read in reads}), 2)
 
     def test_scale_of_the_graph_is_beside_it(self):
         """Replicata: open the page after 40% of a week went to waste, in a wide window and on phones of all widths. Do it again
