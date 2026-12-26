@@ -22,7 +22,7 @@ Python 3.11+, standard library only. Embeds no secrets. Each login is read on th
     python3 golemetry.py   # open http://127.0.0.1:8765/, serve the page's buttons and fetch what its settings name
     python3 -W error quals.py    # no network, no real accounts; needs Google Chrome in /Applications
 
-The browser quals run the page's own script in headless Chrome with sample readings, a frozen clock and a temporary profile. All quals run with throwaway folders in place of the home folder and the project directory, except that the qual for the names of the Keychain items uses the path of the owner's real home folder, because the names depend on it. The server that they start reloads its code from a copy of `guts.py`, so the real file can be saved during a run. All but the quals about macOS run as if on Linux, where logins are files. So none of them reaches the Keychain, a login, the live page or its history. The quals about macOS use a stand-in for `security`.
+The browser quals run the page's own script in headless Chrome with sample readings, a frozen clock and a temporary profile. All quals run with throwaway folders in place of the home folder and the project directory, except that the qual for the names of the Keychain items uses the paths of the owner's real login folders, because the names depend on them. The server that they start reloads its code from a copy of `guts.py`, so the real file can be saved during a run. All but the quals about macOS run as if on Linux, where logins are files. So none of them reaches the Keychain, a login, the live page or its history. The quals about macOS use a stand-in for `security`.
 
 The Duet entry and the history stay in the project directory, and Git ignores them. The page exists only in the server's memory. The server exposes the page, its revision and the two artwork files. Treat the page as private. It includes usage and the accounts' ids, and can contain local paths and provider diagnostics.
 
@@ -300,8 +300,7 @@ None of this needs an answer from the human now.
 1. [PUB] The public page, `/` and `/alice`, has run only on this machine. To go live it needs a host with Python 3.11 or later and a DNS record. It leaves out services that haven't been read since `golemetry.py` was started, and a week that nobody has started has no countdown there if its last reset passed before the first upload. When Claude starts a week over early in which only one half was used, the bar of the other half counts from an older reset there.
 2. [PUB] A finger that starts to scroll on a row's name moves the row instead, because the whole name is the handle. On the laptop nobody notices, and the public page is where phones would. A way out is to let a finger scroll there too, and sort only by the icons above the rows.
 3. [PUB] With uploads on, `poll_forever` and the loop in `sharing.start` both poll every five minutes. They share a fetch, but one loop would do.
-4. The quals' sample accounts still have the names of the human's own, such as METU. Give them neutral ones, such as Team, right after the human's next commit and in a commit of its own, because that changes about 370 lines. Three comments in `quals.py` about generalizing them go too. `test_keychain_items_are_the_ones_claude_code_made` keeps the real folder names, because the names of the Keychain items depend on them.
-5. Claude Duet's credit ends on January 8. After that, ask whether its row and the code for it can go. Unticking it in the settings hides the row at any time.
+4. Claude Duet's credit ends on January 8. After that, ask whether its row and the code for it can go. Unticking it in the settings hides the row at any time.
 
 ## Settled
 

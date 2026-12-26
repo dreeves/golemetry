@@ -35,10 +35,10 @@ class BenefitsQuals(unittest.TestCase):
         """Replicata: 56% left for 100 hours, plus a reset expiring in 24 hours.
         Expectata: use 56 points over the next day. Spending the reset can restart the whole week.
         Resultata if red: the extra incentive is lost or a whole extra week gets counted twice."""
-        other = guts.Card("Codex METU", [guts.Window("168h", 50, NOW + dt.timedelta(hours=50), 604800)], NOW)
+        other = guts.Card("Codex Team", [guts.Window("168h", 50, NOW + dt.timedelta(hours=50), 604800)], NOW)
         card = self.codex(self.resets(24))
         ranked, unranked = guts.priority_rows([card, other], NOW)
-        self.assertEqual([r.card.service for r in ranked], ["OpenAI Codex", "Codex METU"])
+        self.assertEqual([r.card.service for r in ranked], ["OpenAI Codex", "Codex Team"])
         self.assertAlmostEqual(ranked[0].urgency, (.56 * 168 / 24) / (24 / 24))
         self.assertFalse(unranked)
         self.assertEqual(ranked[0].window.resets_at.timestamp(), epoch(100))
@@ -150,10 +150,10 @@ class BenefitsQuals(unittest.TestCase):
         Resultata if red: some rows omit the $0 pill or link to the wrong provider."""
         for service, url in [
             ("Claude plan", "https://claude.ai/settings/usage"),
-            ("Claude METU", "https://claude.ai/settings/usage"),
+            ("Claude Team", "https://claude.ai/settings/usage"),
             ("Claude Duet", "https://claude.ai/settings/usage"),
             ("OpenAI Codex", "https://chatgpt.com/codex/settings/usage"),
-            ("Codex METU", "https://chatgpt.com/codex/settings/usage"),
+            ("Codex Team", "https://chatgpt.com/codex/settings/usage"),
             ("GitHub Copilot", "https://github.com/settings/billing"),
             ("Antigravity", None),
         ]:

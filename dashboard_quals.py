@@ -127,7 +127,7 @@ class DashboardQuals(unittest.TestCase):
         another model that is also blocked, or the weekly deadline is replaced."""
         windows, _ = guts.parse_claude(CLAUDE_FIXTURE)
         windows[0].used_pct = 100
-        card = guts.Card("Claude METU", windows, NOW)
+        card = guts.Card("Claude Team", windows, NOW)
         deadlines = inspect_page([card], """
           return [...document.querySelectorAll('.row')].map(r =>
             ['.burst time','.reset time'].map(s => Number(r.querySelector(s)?.dataset.resetsAt)));
@@ -247,9 +247,9 @@ class DashboardQuals(unittest.TestCase):
         Expectata: no row moves, whether or not Fable has bars of its own, also on the public page.
         Resultata if red: when the seconds go from two digits to one, a countdown fits beside the pills, and ten seconds
         later it goes back to a line of its own. Everything below it jumps, twice a minute."""
-        cards = [guts.Card("Claude plan", guts.parse_claude(CLAUDE_FIXTURE)[0], NOW), guts.Card("Claude METU", guts.parse_claude(quals.METU_FIXTURE)[0], NOW),
+        cards = [guts.Card("Claude plan", guts.parse_claude(CLAUDE_FIXTURE)[0], NOW), guts.Card("Claude Team", guts.parse_claude(quals.TEAM_FIXTURE)[0], NOW),
                  guts.Card("Antigravity", guts.parse_antigravity(AGY_FIXTURE)[0], NOW), guts.Card("OpenAI Codex", guts.parse_codex(quals.CODEX_FIXTURE)[0], NOW),
-                 guts.Card("Codex METU", guts.parse_codex(quals.CODEX_METU_FIXTURE)[0], NOW)]
+                 guts.Card("Codex Team", guts.parse_codex(quals.CODEX_TEAM_FIXTURE)[0], NOW)]
         self.addCleanup(guts.configure_accounts, **quals.ACCOUNTS, prefer_fable=True)
         for preference, options in ((True, {}), (False, {}), (False, dict(public_url="https://example.org/"))):
             guts.configure_accounts(**quals.ACCOUNTS, prefer_fable=preference)
@@ -295,11 +295,11 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(later, [first, first])
 
     def test_five_hours_that_have_not_started_take_no_line_of_their_own(self):
-        """Replicata: open the dashboard 390 pixels wide while METU Codex's five hours haven't started, so that their bar has no
-        countdown. Then open it while METU Codex has no five-hour limit.
+        """Replicata: open the dashboard 390 pixels wide while Team Codex's five hours haven't started, so that their bar has no
+        countdown. Then open it while Team Codex has no five-hour limit.
         Expectata: each time the row is as tall as it is without that bar.
         Resultata if red: the small bar is on a line of its own."""
-        week = quals.OutputQuals.codex_week("Codex METU", 38)
+        week = quals.OutputQuals.codex_week("Codex Team", 38)
         idle = dataclasses.replace(week, windows=[guts.Window("5h", 0.0, None, 5 * 3600, burst=True), *week.windows])
         for card in (idle, week):
             with self.subTest(windows=len(card.windows)):
@@ -312,9 +312,9 @@ class DashboardQuals(unittest.TestCase):
 
     def test_row_without_a_five_hour_limit_has_a_fainter_bar(self):
         """Replicata: open the dashboard with Codex, whose five hours are at 0%, with Copilot, which has no such limit, and with
-        METU Codex, which has no other limit. Click each five-hour bar.
+        Team Codex, which has no other limit. Click each five-hour bar.
         Expectata: Copilot's small bar is right below Codex's but fainter. Its tooltip has no percentage, and the click sets no
-        alarm. METU Codex's small bar has the percentage of its large one.
+        alarm. Team Codex's small bar has the percentage of its large one.
         Resultata if red: something seems to be missing on Copilot's row. Or it looks as if it had five hours that nobody has
         used. Or a small bar says that it knows of no limit, on the very row of that limit."""
         week = quals.OutputQuals.codex_week("OpenAI Codex", 35)
@@ -322,8 +322,8 @@ class DashboardQuals(unittest.TestCase):
         [empty, none, lone] = inspect_page([
             dataclasses.replace(week, windows=[short, *week.windows]),
             guts.Card("GitHub Copilot", guts.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW),
-            guts.Card("Codex METU", [dataclasses.replace(short, used_pct=12, resets_at=NOW + dt.timedelta(hours=3))], NOW)], """
-          return ['Codex', 'Copilot', 'METU Codex · 5h'].map(name => {
+            guts.Card("Codex Team", [dataclasses.replace(short, used_pct=12, resets_at=NOW + dt.timedelta(hours=3))], NOW)], """
+          return ['Codex', 'Copilot', 'Team Codex · 5h'].map(name => {
             const row = [...document.querySelectorAll('.row')].find(row => row.querySelector('.name').textContent === name);
             const small = row.querySelector('.burst'), {left, width} = small.getBoundingClientRect();
             const ink = Number(getComputedStyle(small.querySelector('i')).opacity);
@@ -359,7 +359,7 @@ class DashboardQuals(unittest.TestCase):
                 self.overlap(path)
 
     def overlap(self, path):
-        slow, fast = "OpenAI Codex", "Codex METU"
+        slow, fast = "OpenAI Codex", "Codex Team"
         entered, release, done = threading.Event(), threading.Event(), threading.Event()
 
         def wait():
@@ -403,25 +403,25 @@ class DashboardQuals(unittest.TestCase):
         Expectata: the official CLI renews only that login, and the token never leaks into HTML.
         Resultata if red: a near-expired token gets rejected in transit, the wrong org is renewed,
         or a credential appears in the rendered page."""
-        h = Home(metu=False)
-        h.write_login(".claude-metu", "OLD", "Claude METU", int((NOW.timestamp()+60)*1000))
-        exe = h.fake_claude({"accessToken": "FAKE-METU", "expiresAt": FRESH})
+        h = Home(team=False)
+        h.write_login(".claude-team", "OLD", "Claude Team", int((NOW.timestamp()+60)*1000))
+        exe = h.fake_claude({"accessToken": "FAKE-TEAM", "expiresAt": FRESH})
         with h.env(), mock.patch.object(guts, "now", return_value=NOW), mock.patch.object(guts, "fetch_json", fake_fetch):
             cards = [guts.claude_card(name) for name in guts.CLAUDE_LOGINS]
             for card in cards:
                 self.assertIsNone(card.error)
-            self.assertEqual(h.claude_runs(), [[exe, os.path.join(h.dir, ".claude-metu")]])
-            self.assertNotIn("FAKE-METU", guts.html_page(cards, at=NOW))
+            self.assertEqual(h.claude_runs(), [[exe, os.path.join(h.dir, ".claude-team")]])
+            self.assertNotIn("FAKE-TEAM", guts.html_page(cards, at=NOW))
 
     def test_quota_that_the_others_have_used_is_hatched(self):
-        """Replicata: METU's week is 75.2% used with Fable at 40% of its limit, which is 20% of the week. So other models
+        """Replicata: Team's week is 75.2% used with Fable at 40% of its limit, which is 20% of the week. So other models
         have used 55.2%, which is 5.2 points past the orange bracket. A Codex week is on the page too.
         Expectata: the last 10.4% of the Fable bar is hatched in the other models' color, flush with its right end, beside a
         fill still 40% wide. The last 20% of the non-Fable bar is hatched in Fable's color, beside a fill 55.2% wide. No line
         of the hatching stands out from the empty bar as much as the fill does. The Codex bar has none.
         Resultata if red: nothing on a bar shows that part of it can no longer be used, or it outshouts the use beside it,
         which is hideous."""
-        claude = quals.OutputQuals.claude_card("Claude METU", 75.2, 40)
+        claude = quals.OutputQuals.claude_card("Claude Team", 75.2, 40)
         codex = quals.OutputQuals.codex_week("OpenAI Codex", 50)
         values = inspect_page([claude, codex], CONTRAST + r"""
           return [...document.querySelectorAll('.row')].map(r => {
@@ -438,7 +438,7 @@ class DashboardQuals(unittest.TestCase):
           });
         """)
         rows = {name: rest for name, *rest in values}
-        fable, other = (guts.BAR_META["Claude METU", name][0] for name in ("Fable weekly", "seven_day"))
+        fable, other = (guts.BAR_META["Claude Team", name][0] for name in ("Fable weekly", "seven_day"))
         for label, whose, part, use in ((fable, other, 0.104, 0.40), (other, fable, 0.2, 0.552)):
             with self.subTest(label):
                 lost, line, loud, fill, right, filled, hue, _ = rows[label]
@@ -451,13 +451,13 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(rows["Codex"][0], 0)
 
     def test_non_fable_bar_is_the_whole_week(self):
-        """Replicata: halfway through the week, METU's models other than Fable have used 55.2% of it and the personal plan's
+        """Replicata: halfway through the week, Team's models other than Fable have used 55.2% of it and the personal plan's
         30%. Fable has used 20% of each week.
         Expectata: both bars stand for the whole week, with the orange bracket in the middle, where Fable's half begins to
-        be used up. METU's pink fill runs past it. The pace tick is halfway to the bracket.
+        be used up. Team's pink fill runs past it. The pace tick is halfway to the bracket.
         Resultata if red: the bar doesn't show how much the other models can use if nobody cares about Fable, or where to
         stop if somebody does (asked Dec 24)."""
-        cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.claude_card("Claude plan", 50, 40)]
+        cards = [quals.OutputQuals.claude_card("Claude Team", 75.2, 40), quals.OutputQuals.claude_card("Claude plan", 50, 40)]
         values = inspect_page(cards, """
           return [...document.querySelectorAll('.row:has(.fable-limit)')].map(r => {
             const box = s => r.querySelector(s).getBoundingClientRect(), bar = box('.clip');
@@ -472,13 +472,13 @@ class DashboardQuals(unittest.TestCase):
                 self.assertAlmostEqual(tick / bracket, 0.5, places=2)
 
     def test_graph_hatches_the_lost_top(self):
-        """Replicata: METU's week is 75.2% used with Fable at 40% of its limit, so 10.4% of the Fable bar and 20% of the
+        """Replicata: Team's week is 75.2% used with Fable at 40% of its limit, so 10.4% of the Fable bar and 20% of the
         non-Fable bar are hatched as lost. Open each row's graph.
         Expectata: the top of either graph, from the 100% line down and across its whole width, has its bar's hatching, as
         high as the bar's is wide.
         Resultata if red: the graph shows the whole range up to 100% as reachable while the bar above it
         shows the end as lost, as in the screenshot of Dec 20."""
-        card = quals.OutputQuals.claude_card("Claude METU", 75.2, 40)
+        card = quals.OutputQuals.claude_card("Claude Team", 75.2, 40)
         values = inspect_page([card], """
           return [...document.querySelectorAll('.row')].map(r => {
             r.querySelector('summary').click();
@@ -490,7 +490,7 @@ class DashboardQuals(unittest.TestCase):
           });
         """)
         rows = {name: rest for name, *rest in values}
-        fable, other = (guts.BAR_META["Claude METU", name][0] for name in ("Fable weekly", "seven_day"))
+        fable, other = (guts.BAR_META["Claude Team", name][0] for name in ("Fable weekly", "seven_day"))
         for label, lost in ((fable, 0.104), (other, 0.2)):
             with self.subTest(label):
                 height, top, width, paint, bar_paint = rows[label]
@@ -500,12 +500,12 @@ class DashboardQuals(unittest.TestCase):
                 self.assertEqual(paint, bar_paint)
 
     def test_pace_aims_at_what_fable_can_still_use(self):
-        """Replicata: halfway through METU's week, other models have taken 10.4% of Fable's half. Open the
+        """Replicata: halfway through Team's week, other models have taken 10.4% of Fable's half. Open the
         Fable graph and move to its right edge.
         Expectata: on pace means using up the remaining 89.6% by the reset. The red line ends there, at the
         lower edge of the hatching, the readout says 89.6%, and the bar's tick stands at half of that.
         Resultata if red: the pace asks for quota that Fable can no longer use."""
-        card = quals.OutputQuals.claude_card("Claude METU", 75.2, 40)
+        card = quals.OutputQuals.claude_card("Claude Team", 75.2, 40)
         level, readout, tick = inspect_page([card], """
           const row = [...document.querySelectorAll('.row')].find(r => !r.querySelector('.fable-limit'));
           row.querySelector('summary').click();
@@ -526,7 +526,7 @@ class DashboardQuals(unittest.TestCase):
         Expectata: the red line ends where the orange one does, halfway up, and the readout says 50.0%.
         Resultata if red: the page asks for a pace at which the other models use up a part of Fable's half, as if nobody wanted
         to max Fable out."""
-        level, readout, bracket = inspect_page([quals.OutputQuals.claude_card("Claude METU", 20, 40)], """
+        level, readout, bracket = inspect_page([quals.OutputQuals.claude_card("Claude Team", 20, 40)], """
           const row = document.querySelector('.row:has(.fable-limit)');
           row.querySelector('summary').click();
           const plot = row.querySelector('.plot'), box = plot.getBoundingClientRect(), line = plot.querySelector('.limit').getBoundingClientRect();
@@ -539,14 +539,14 @@ class DashboardQuals(unittest.TestCase):
         self.assertAlmostEqual(bracket, level, delta=0.5)
 
     def test_graph_has_the_scale_of_its_bar(self):
-        """Replicata: Fable has used 40% of its limit and the other models 55.2% of METU's week, so 10.4% of the Fable bar are lost.
+        """Replicata: Fable has used 40% of its limit and the other models 55.2% of Team's week, so 10.4% of the Fable bar are lost.
         Copilot's quota is for a month. Codex's week is at 150%, which makes the quota two thirds of its bar. Open all graphs, in a
         wide window and on a phone.
         Expectata: a graph starts right below the ticks of its bar, at the bar's left end. It is as wide as the part of the bar that
         the pace tick divides up, and both are divided into the same days: the bar by notches in the color of the page, the graph by
         lines. So the latest reading is right below the tick, where the pale stretch from the fill to the tick ends, too.
         Resultata if red: a bar and the graph below it show the same reading at two different places."""
-        cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 150),
+        cards = [quals.OutputQuals.claude_card("Claude Team", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 150),
                  guts.Card("GitHub Copilot", guts.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW)]
         rows = inspect_window(guts.html_page(cards, at=NOW), CONTRAST + """
           doc.querySelectorAll('.trend').forEach(d => d.open = true);
@@ -574,11 +574,11 @@ class DashboardQuals(unittest.TestCase):
             self.assertGreater(min(row["lines"]), 1.1, row)
 
     def test_dates_below_the_narrowest_graph_stay_apart(self):
-        """Replicata: the models other than Fable have used 95% of METU's week, so Fable can only get to 10% of its limit. Open both
+        """Replicata: the models other than Fable have used 95% of Team's week, so Fable can only get to 10% of its limit. Open both
         graphs on a phone 320 pixels wide.
         Expectata: there is room between the two dates below each graph.
         Resultata if red: a graph is as narrow as what is left of its bar, with the two dates on top of each other."""
-        gaps = inspect_window(guts.html_page([quals.OutputQuals.claude_card("Claude METU", 97, 4)], at=NOW), """
+        gaps = inspect_window(guts.html_page([quals.OutputQuals.claude_card("Claude Team", 97, 4)], at=NOW), """
           at(320, 800);
           return Array.from(doc.querySelectorAll('.row'), row => {
             row.querySelector('.trend').open = true;
@@ -600,7 +600,7 @@ class DashboardQuals(unittest.TestCase):
         they got as wide as the bars. The last one has no lines for days.
         Resultata if red: how high the usage was on another day, or in the week before, can only be guessed (seen Dec 24)."""
         endless = guts.Card("GitHub Copilot", [guts.Window("month", 35, None, 30 * 86400)], NOW)
-        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 35), quals.OutputQuals.codex_week("Codex METU", 150), endless]
+        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 35), quals.OutputQuals.codex_week("Codex Team", 150), endless]
         plots = inspect_page(cards, CONTRAST + """
           const page = getComputedStyle(document.body).backgroundColor;
           return Object.fromEntries(Array.from(document.querySelectorAll('.row'), row => {
@@ -629,7 +629,7 @@ class DashboardQuals(unittest.TestCase):
         dark mode.
         Expectata: the bracket has an edge that contrasts with both.
         Resultata if red: orange and pink are equally bright, so for many eyes there is no bracket."""
-        page = guts.html_page([quals.OutputQuals.claude_card("Claude METU", 90, 40)], at=NOW)
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude Team", 90, 40)], at=NOW)
         (light, on_light), (dark, on_dark) = inspect_themes(page, CONTRAST + """
           const row = [...document.querySelectorAll('.row')].find(r => r.querySelector('.fable-limit'));
           const bracket = getComputedStyle(row.querySelector('.fable-limit'), '::before'), [edge] = colors(bracket.filter);
@@ -640,14 +640,14 @@ class DashboardQuals(unittest.TestCase):
         self.assertGreaterEqual(min(on_light + on_dark), 3)
 
     def test_used_up_five_hours_stand_out(self):
-        """Replicata: open the dashboard with Codex's five hours 99% used, and with METU Codex's used up, in light and in dark mode.
-        Expectata: METU Codex's thin bar has the color of its triangle, although the large one is gray, and its countdown stands
+        """Replicata: open the dashboard with Codex's five hours 99% used, and with Team Codex's used up, in light and in dark mode.
+        Expectata: Team Codex's thin bar has the color of its triangle, although the large one is gray, and its countdown stands
         out more than Codex's. Both can be read.
         Resultata if red: the row is gray, but nothing shows that it waits for its five hours, or the countdown to their end is
         hard to read."""
         cards = [guts.Card(service, [guts.Window("5h", used, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
                                      guts.Window("168h", 40, NOW + dt.timedelta(days=3), 7 * 86400)], NOW, allowed=used < 100)
-                 for service, used in (("OpenAI Codex", 99), ("Codex METU", 100))]
+                 for service, used in (("OpenAI Codex", 99), ("Codex Team", 100))]
         for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
               return Object.fromEntries([...document.querySelectorAll('.row')].map(row => {
                 const style = (s, part) => getComputedStyle(row.querySelector(s), part), page = getComputedStyle(document.body).backgroundColor;
@@ -663,16 +663,16 @@ class DashboardQuals(unittest.TestCase):
             self.assertGreaterEqual(ready["digits"], 4.5)
 
     def test_rows_of_signed_in_accounts_stand_out(self):
-        """Replicata: Codex and Claude Code are signed in to METU, whose five hours are used up. The personal Codex account can be
+        """Replicata: Codex and Claude Code are signed in to Team, whose five hours are used up. The personal Codex account can be
         used. Look at the rows in light and in dark mode.
-        Expectata: METU's rows are tinted from one edge of the window to the other, with a strip in the color of their bar at the
+        Expectata: Team's rows are tinted from one edge of the window to the other, with a strip in the color of their bar at the
         left one. All names contrast with what is behind them, and so do the other colors that text can have beside a bar. The
         empty parts of both bars can be told from the row. What is behind the five-hour countdown looks like the row.
         Resultata if red: the account in use can't be told from the others, or only by its name, or its row is hard to read."""
         cards = [dataclasses.replace(card, windows=[*card.windows, guts.Window("5h", used, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)])
-                 for card, used in ((quals.OutputQuals.codex_week("OpenAI Codex", 40), 9), (quals.OutputQuals.codex_week("Codex METU", 40), 100),
-                                    (quals.OutputQuals.claude_card("Claude METU", 40, 20), 100))]
-        for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Codex METU", "Claude METU"}), CONTRAST + """
+                 for card, used in ((quals.OutputQuals.codex_week("OpenAI Codex", 40), 9), (quals.OutputQuals.codex_week("Codex Team", 40), 100),
+                                    (quals.OutputQuals.claude_card("Claude Team", 40, 20), 100))]
+        for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Codex Team", "Claude Team"}), CONTRAST + """
               // Without the scrollbar that some computers show.
               const page = getComputedStyle(document.body).backgroundColor, width = document.documentElement.clientWidth;
               return [...document.querySelectorAll('.row')].map(row => {
@@ -697,14 +697,14 @@ class DashboardQuals(unittest.TestCase):
                     self.assertEqual((row["strip"] >= 3, row["tint"] >= 1.1, row["edges"] == [0, 0]), (row["active"],) * 3)
 
     def test_failed_row_in_use_has_the_bars_of_a_failed_row(self):
-        """Replicata: Codex is signed in to METU. Both Codex accounts have a five-hour limit, and neither can be read any more. Look at the
+        """Replicata: Codex is signed in to Team. Both Codex accounts have a five-hour limit, and neither can be read any more. Look at the
         rows in light and in dark mode.
         Expectata: the empty parts of the bars are tinted red, the same in both rows.
         Resultata if red: the bars of the account in use have the color of its row, and only a dashed line says that it failed."""
-        read = quals.OutputQuals.codex_week("Codex METU", 35)
+        read = quals.OutputQuals.codex_week("Codex Team", 35)
         short = guts.Window("5h", 9, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)
         cards = [dataclasses.replace(read, service=service, windows=[short, *read.windows], error="HTTP 500") for service in guts.CODEX_LOGINS]
-        for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Codex METU"}), CONTRAST + """
+        for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Codex Team"}), CONTRAST + """
               return Array.from(document.querySelectorAll('.row :is(.clip, .burst i)'), bar => {
                 const {backgroundColor, backgroundImage} = getComputedStyle(bar);
                 luminance([getComputedStyle(document.body).backgroundColor, backgroundColor, ...new Set(colors(backgroundImage))]);
@@ -717,14 +717,14 @@ class DashboardQuals(unittest.TestCase):
 
     def test_every_row_has_a_thin_bar_that_shows(self):
         """Replicata: Copilot, which has no five-hour limit, can't be read any more, and neither can Codex, whose five hours haven't
-        begun. METU's login has run out. Duet has no five-hour limit either. Look at their rows in light and in dark mode.
+        begun. Team's login has run out. Duet has no five-hour limit either. Look at their rows in light and in dark mode.
         Expectata: each has a thin bar that can be told from the page.
         Resultata if red: a row that failed seems to have a part less than the others."""
         week = guts.Window("seven_day", 50, NOW + dt.timedelta(days=5), 7 * 86400)
         cards = [guts.Card("GitHub Copilot", guts.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW, error="HTTP 500"),
                  guts.Card("OpenAI Codex", [guts.Window("5h", 0, None, 5 * 3600, burst=True), dataclasses.replace(week, name="168h")], NOW,
                            error="HTTP 500"),
-                 guts.Card("Claude METU", [guts.Window("five_hour", 0, None, 5 * 3600, burst=True), week], NOW, error="HTTP 401",
+                 guts.Card("Claude Team", [guts.Window("five_hour", 0, None, 5 * 3600, burst=True), week], NOW, error="HTTP 401",
                            sign_in="claude auth login"),
                  guts.Card("Claude Duet", [guts.Window("credit", 40, None)], NOW)]
         for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
@@ -739,11 +739,11 @@ class DashboardQuals(unittest.TestCase):
             self.assertGreaterEqual(min(theme), 1.08, theme)
 
     def test_signed_in_account_stands_out_in_a_high_contrast_theme(self):
-        """Replicata: Codex is signed in to METU. Turn on a high-contrast theme, which replaces all colors by a few.
-        Expectata: METU's name has another background than that of the personal account. The page's own tint is gone.
+        """Replicata: Codex is signed in to Team. Turn on a high-contrast theme, which replaces all colors by a few.
+        Expectata: Team's name has another background than that of the personal account. The page's own tint is gone.
         Resultata if red: the account in use can't be told from the other one, or its row is pale on a theme's black."""
-        cards = [quals.OutputQuals.codex_week(service, 40) for service in ("OpenAI Codex", "Codex METU")]
-        rows = inspect_window(guts.html_page(cards, at=NOW, active={"Codex METU"}), """
+        cards = [quals.OutputQuals.codex_week(service, 40) for service in ("OpenAI Codex", "Codex Team")]
+        rows = inspect_window(guts.html_page(cards, at=NOW, active={"Codex Team"}), """
           return [...doc.querySelectorAll('.row')].map(row =>
             [view.getComputedStyle(row).borderImageSource, view.getComputedStyle(row.querySelector('.name')).backgroundColor]);
         """, "--force-high-contrast")
@@ -751,13 +751,13 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual((set(tints), len(set(backgrounds))), ({"none"}, 2))
 
     def test_graph_marks_the_bracket_level(self):
-        """Replicata: METU's week is 75.2% used with Fable at 40% of its limit, so non-Fable stands at 55.2%, past the orange
+        """Replicata: Team's week is 75.2% used with Fable at 40% of its limit, so non-Fable stands at 55.2%, past the orange
         bracket at 50%. A Codex week is on the page too. Open each row's graph.
         Expectata: the non-Fable graph draws a horizontal line in the bracket's color at 50%, halfway up, across its whole
         width. The Fable and Codex graphs draw none.
         Resultata if red: the graph doesn't show where non-Fable use starts taking Fable's quota, which
         is what the bracket on the bar above it marks."""
-        cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 50)]
+        cards = [quals.OutputQuals.claude_card("Claude Team", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 50)]
         values = inspect_page(cards, """
           return [...document.querySelectorAll('.row')].map(r => {
             r.querySelector('summary').click();
@@ -769,7 +769,7 @@ class DashboardQuals(unittest.TestCase):
           });
         """)
         rows = {name: rest for name, *rest in values}
-        fable, other = (guts.BAR_META["Claude METU", name][0] for name in ("Fable weekly", "seven_day"))
+        fable, other = (guts.BAR_META["Claude Team", name][0] for name in ("Fable weekly", "seven_day"))
         thick, level, width, color, bracket_color = rows[other]
         self.assertGreater(thick, 0)
         self.assertAlmostEqual(level, 0.5, places=2)
@@ -794,7 +794,7 @@ class DashboardQuals(unittest.TestCase):
         cards = [codex(used, 6) for used in (0, 1, 4, 50, 88, 95, 100)]
         cards += [codex(94, 6, allowed=False), codex(94, -4), codex(94, None), codex(94, 0), codex(1, 1, error="HTTP 500"),
                   guts.Card("Claude Duet", [guts.Window("credit", 5, None, edit_value="25/500")], NOW),
-                  quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.claude_card("Claude plan", 100, 4)]
+                  quals.OutputQuals.claude_card("Claude Team", 75.2, 40), quals.OutputQuals.claude_card("Claude plan", 100, 4)]
         count, wrong = inspect_page(cards, CONTRAST + r"""
           const wrong = [], rows = document.querySelectorAll('.row');
           // How far the characters of a label reach above and below their baseline.
@@ -868,8 +868,8 @@ class DashboardQuals(unittest.TestCase):
         Resultata if red: the page wastes the window, so the graphs push each other out of sight, or the ticks are behind the
         labels."""
         week = quals.OutputQuals.codex_week
-        cards = [guts.Card("Claude plan", guts.parse_claude(CLAUDE_FIXTURE)[0], NOW), guts.Card("Claude METU", guts.parse_claude(quals.METU_FIXTURE)[0], NOW),
-                 guts.Card("Antigravity", guts.parse_antigravity(AGY_FIXTURE)[0], NOW), week("OpenAI Codex", 35), week("Codex METU", 38),
+        cards = [guts.Card("Claude plan", guts.parse_claude(CLAUDE_FIXTURE)[0], NOW), guts.Card("Claude Team", guts.parse_claude(quals.TEAM_FIXTURE)[0], NOW),
+                 guts.Card("Antigravity", guts.parse_antigravity(AGY_FIXTURE)[0], NOW), week("OpenAI Codex", 35), week("Codex Team", 38),
                  guts.Card("GitHub Copilot", guts.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW), guts.Card("Claude Duet", [guts.Window("credit", 43.9, None)], NOW)]
         today = int(NOW.timestamp() // 86400)
         waste = {c.service: {w.name: {today - 5: 0.1, today: 0.2} for w in c.windows if not w.burst} for c in cards[:-1]}
@@ -916,7 +916,7 @@ class DashboardQuals(unittest.TestCase):
         Expectata: a name can take several lines, but each of its words is in one piece.
         Resultata if red: "Antigravity" ends with a single letter on a line of its own."""
         cards = [guts.Card("Claude plan", guts.parse_claude(CLAUDE_FIXTURE)[0], NOW, benefits=guts.Benefits(extra="$27.75", cap=" / $100")),
-                 guts.Card("Claude METU", guts.parse_claude(quals.METU_FIXTURE)[0], NOW), quals.OutputQuals.codex_week("OpenAI Codex", 35),
+                 guts.Card("Claude Team", guts.parse_claude(quals.TEAM_FIXTURE)[0], NOW), quals.OutputQuals.codex_week("OpenAI Codex", 35),
                  guts.Card("Antigravity", guts.parse_antigravity(AGY_FIXTURE)[0], NOW),
                  guts.Card("GitHub Copilot", guts.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW)]
         words, broken = inspect_window(guts.html_page(cards, at=NOW), r"""
@@ -973,12 +973,12 @@ class DashboardQuals(unittest.TestCase):
             self.assertLess(row[1][1], 1)
 
     def test_only_the_bar_of_a_failed_row_has_a_dashed_frame(self):
-        """Replicata: both Codex weeks are 97% used. The personal account can't be read any more, METU can. Open the dashboard,
-        first as usual, and then with a high-contrast theme on, which replaces all colors by a few.
-        Expectata: Codex's bar has a dashed frame, both times, which neither the fill nor the five hours cover. METU Codex's never
+        """Replicata: both Codex weeks are 97% used. The personal account can't be read any more, the Team account can. Open the
+        dashboard, first as usual, and then with a high-contrast theme on, which replaces all colors by a few.
+        Expectata: Codex's bar has a dashed frame, both times, which neither the fill nor the five hours cover. Team Codex's never
         has.
         Resultata if red: an old reading looks like one that was just made."""
-        read = quals.OutputQuals.codex_week("Codex METU", 97)
+        read = quals.OutputQuals.codex_week("Codex Team", 97)
         page = guts.html_page([dataclasses.replace(read, service="OpenAI Codex", error="HTTP 500"), read], at=NOW)
         for flags in ([], ["--force-high-contrast"]):
             with self.subTest(flags=flags):
@@ -994,14 +994,14 @@ class DashboardQuals(unittest.TestCase):
                               borderTopStyle === 'dashed' || outlineStyle === 'dashed' && offset >= 0 && offset + line <= room];
                     }));
                   });
-                """, *flags), [{"Codex": True, "METU Codex": False}] * 2)
+                """, *flags), [{"Codex": True, "Team Codex": False}] * 2)
 
     def test_hatching_has_the_color_of_a_high_contrast_theme(self):
-        """Replicata: METU's week is 75.2% used, with Fable at 40% of its limit. Look at its two bars, first as usual, and then
+        """Replicata: Team's week is 75.2% used, with Fable at 40% of its limit. Look at its two bars, first as usual, and then
         with a high-contrast theme on, which replaces all colors by a few.
         Expectata: as usual, each bar's hatching has the other one's color. With the theme, both have the theme's.
         Resultata if red: on a theme's black, the hatching of one bar is dark orange and hard to see."""
-        page = guts.html_page([quals.OutputQuals.claude_card("Claude METU", 75.2, 40)], at=NOW)
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude Team", 75.2, 40)], at=NOW)
         usual, themed = ({*inspect_window(page, """
           return Array.from(doc.querySelectorAll('.row .clip'), track => view.getComputedStyle(track, '::before').backgroundImage);
         """, *flags)} for flags in ([], ["--force-high-contrast"]))
@@ -1009,13 +1009,13 @@ class DashboardQuals(unittest.TestCase):
         self.assertTrue(usual.isdisjoint(themed))
 
     def test_high_contrast_theme_fades_no_words(self):
-        """Replicata: Claude's week is used up. METU's login has ended. Codex has no five-hour limit. Turn a high-contrast theme on.
+        """Replicata: Claude's week is used up. Team's login has ended. Codex has no five-hour limit. Turn a high-contrast theme on.
         Expectata: all words and numbers in the rows are at full strength.
         Resultata if red: the name of the account that waits for a login is hard to read for someone who needs such a theme."""
         windows = [guts.Window("five_hour", 41, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
                    guts.Window("seven_day", 100, NOW + dt.timedelta(hours=36), 7 * 86400)]
         cards = [guts.Card("Claude plan", windows, NOW), quals.OutputQuals.codex_week("OpenAI Codex", 35),
-                 guts.Card("Claude METU", windows, NOW, error="401", sign_in="claude auth login")]
+                 guts.Card("Claude Team", windows, NOW, error="401", sign_in="claude auth login")]
         full, faded = inspect_window(guts.html_page(cards, at=NOW), """
           at(1280, 800);
           const words = Array.from(doc.querySelectorAll('.row *')).filter(
@@ -1027,14 +1027,14 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(faded, [])
 
     def test_dots_show_in_a_high_contrast_theme(self):
-        """Replicata: Claude and Codex have each lost quota, and Codex is signed in to METU. Turn on a high-contrast theme, which
+        """Replicata: Claude and Codex have each lost quota, and Codex is signed in to Team. Turn on a high-contrast theme, which
         replaces all colors by a few. Look at the list beside the graph of waste. Then put the mouse on the name of each row.
         Expectata: in the list, each account's dot has the same color as without the theme. On a name, the three dots of the handle
         contrast with what is behind them.
         Resultata if red: nobody can tell whose waste is whose, or nothing shows that a row can be dragged."""
-        cards = [quals.OutputQuals.claude_card("Claude plan", 75, 40), quals.OutputQuals.codex_week("Codex METU", 35)]
+        cards = [quals.OutputQuals.claude_card("Claude plan", 75, 40), quals.OutputQuals.codex_week("Codex Team", 35)]
         waste = {card.service: {card.windows[0].name: {int(NOW.timestamp() // 86400): 1.0}} for card in cards}
-        page = guts.html_page(cards, at=NOW, active={"Codex METU"}, waste=waste).replace(":hover", ".hovered")
+        page = guts.html_page(cards, at=NOW, active={"Codex Team"}, waste=waste).replace(":hover", ".hovered")
         (usual, _), (themed, handles) = (inspect_window(page, CONTRAST + """
           const look = element => view.getComputedStyle(element);
           const list = Array.from(doc.querySelectorAll('.waste .dot'), dot => look(dot).backgroundColor);
@@ -1078,14 +1078,14 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(hit, [True, True])
 
     def test_used_up_week_is_what_its_row_waits_for(self):
-        """Replicata: Claude's week is used up, with a day and a half to go. Its five hours are at 41%, with an hour to go. METU's are
+        """Replicata: Claude's week is used up, with a day and a half to go. Its five hours are at 41%, with an hour to go. Team's are
         used up as well as its week. Look at both rows in light and in dark mode.
         Expectata: their thin bars are as gray as the large ones, and the countdowns beside these look the same on both rows. The one
         to the end of the week is easier to read.
         Resultata if red: the only color and the clearest digits on a row say that the account is back in an hour."""
         cards = [guts.Card(service, [guts.Window("five_hour", used, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
                                      guts.Window("seven_day", 100, NOW + dt.timedelta(hours=36), 7 * 86400)], NOW)
-                 for service, used in (("Claude plan", 41), ("Claude METU", 100))]
+                 for service, used in (("Claude plan", 41), ("Claude Team", 100))]
         for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
               const page = getComputedStyle(document.body).backgroundColor;
               return [...document.querySelectorAll('.row')].map(row => {
@@ -1142,7 +1142,7 @@ class DashboardQuals(unittest.TestCase):
         whether it is there."""
         week = lambda quota: guts.Window(quota, 35, NOW + dt.timedelta(days=2), 7 * 86400)
         cards = [guts.Card(service, [week(quota)], NOW) for service, quota in (
-            ("OpenAI Codex", "168h"), ("Codex METU", "168h"), ("Claude plan", "seven_day"), ("Claude METU", "seven_day"),
+            ("OpenAI Codex", "168h"), ("Codex Team", "168h"), ("Claude plan", "seven_day"), ("Claude Team", "seven_day"),
             ("GitHub Copilot", "premium_interactions"))]
         page = guts.html_page(cards, at=NOW).replace("</script>", """
           let readings = 0;
@@ -1164,7 +1164,7 @@ class DashboardQuals(unittest.TestCase):
         the refresh icons of the three. The server takes the requests, but doesn't answer any more.
         Expectata: the word in the header says "dead" within seconds.
         Resultata if red: it says "truth" for as long as the icons turn, because the page has stopped asking."""
-        cards = [self.READ, *(quals.OutputQuals.claude_card(service, 20, 20) for service in ("Claude plan", "Claude METU"))]
+        cards = [self.READ, *(quals.OutputQuals.claude_card(service, 20, 20) for service in ("Claude plan", "Claude Team"))]
         page = guts.html_page(cards, at=NOW)
         self.assertEqual(page.count('data-refresh="'), 5)
         page = page.replace("</script>", """
@@ -1312,17 +1312,17 @@ class DashboardQuals(unittest.TestCase):
         self.assertTrue(later.startswith("1h"), later)
 
     def test_gray_bar_has_no_part_that_looks_left(self):
-        """Replicata: Codex can be used, and its five hours haven't begun. METU Codex and METU have used up theirs, with half of the
-        week left, and METU can't be read any more. Claude's week is used up. Copilot has no five-hour limit. Look at the bars in light
+        """Replicata: Codex can be used, and its five hours haven't begun. Team Codex and Team have used up theirs, with half of the
+        week left, and Team can't be read any more. Claude's week is used up. Copilot has no five-hour limit. Look at the bars in light
         and in dark mode.
-        Expectata: what METU Codex and METU have left of the week is easy to tell from what Codex has left, and Copilot's thin bar from
-        Codex's. The fill of METU Codex, which comes back within the hour, stands out from the page more than Claude's.
+        Expectata: what Team Codex and Team have left of the week is easy to tell from what Codex has left, and Copilot's thin bar from
+        Codex's. The fill of Team Codex, which comes back within the hour, stands out from the page more than Claude's.
         Resultata if red: quota that can't be used looks like quota that can, or like quota that is gone."""
         hour, day = dt.timedelta(hours=1), dt.timedelta(days=1)
         waits = lambda service, short, long: guts.Card(
             service, [guts.Window(short, 100, NOW + hour, 5 * 3600, burst=True), guts.Window(long, 50, NOW + 5 * day, 7 * 86400)], NOW, allowed=False)
         cards = [guts.Card("OpenAI Codex", [guts.Window("5h", 0, None, 5 * 3600, burst=True), guts.Window("168h", 50, NOW + 5 * day, 7 * 86400)], NOW),
-                 waits("Codex METU", "5h", "168h"), dataclasses.replace(waits("Claude METU", "five_hour", "seven_day"), error="HTTP 500"),
+                 waits("Codex Team", "5h", "168h"), dataclasses.replace(waits("Claude Team", "five_hour", "seven_day"), error="HTTP 500"),
                  guts.Card("Claude plan", [guts.Window("seven_day", 100, NOW + day, 7 * 86400)], NOW),
                  guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 50, NOW + 9 * day, 31 * 86400)], NOW)]
         for *different, waiting, used_up in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
@@ -1333,9 +1333,9 @@ class DashboardQuals(unittest.TestCase):
                 const e = rows[name].querySelector(part);
                 return [page, getComputedStyle(e).backgroundColor, `color-mix(in srgb, ${page} ${100 - 100 * strength(e)}%, transparent)`];
               };
-              return [contrast(looks('METU Codex', '.clip'), looks('Codex', '.clip')), contrast(looks('METU', '.clip'), looks('Codex', '.clip')),
+              return [contrast(looks('Team Codex', '.clip'), looks('Codex', '.clip')), contrast(looks('Team', '.clip'), looks('Codex', '.clip')),
                       contrast(looks('Copilot', '.burst i'), looks('Codex', '.burst i')),
-                      contrast([page], looks('METU Codex', '.fill')), contrast([page], looks('Claude', '.fill'))];
+                      contrast([page], looks('Team Codex', '.fill')), contrast([page], looks('Claude', '.fill'))];
             """):
             self.assertGreaterEqual(min(different), 1.3, different)
             self.assertGreater(waiting, 1.2 * used_up)
@@ -1361,13 +1361,13 @@ class DashboardQuals(unittest.TestCase):
             self.assertGreaterEqual(min(map(min, theme)), 2, theme)
 
     def test_countdown_is_quiet_once_the_wait_is_over(self):
-        """Replicata: Codex has used some of its five hours, METU Codex all of them. METU's are over in a minute. Leave the page open for
+        """Replicata: Codex has used some of its five hours, Team Codex all of them. Team's are over in a minute. Leave the page open for
         two minutes, without a new reading.
-        Expectata: at first METU's countdown stands out. Once its row has its color back, the countdown looks like that of Codex.
+        Expectata: at first Team's countdown stands out. Once its row has its color back, the countdown looks like that of Codex.
         Resultata if red: the boldest digits on the page belong to a wait that is over."""
         cards = [guts.Card(service, [guts.Window("5h", used, NOW + dt.timedelta(minutes=1), 5 * 3600, burst=True),
                                      guts.Window("168h", 40, NOW + dt.timedelta(days=3), 7 * 86400)], NOW, allowed=used < 100)
-                 for service, used in (("OpenAI Codex", 40), ("Codex METU", 100))]
+                 for service, used in (("OpenAI Codex", 40), ("Codex Team", 100))]
         before, after = inspect_window(guts.html_page(cards, at=NOW), """
           return [0, 120].map(seconds => {
             at(1280, 800, seconds);
@@ -1385,7 +1385,7 @@ class DashboardQuals(unittest.TestCase):
         colors, and with eyes that lack the cones for red, or for green, as those of 1 man in 50 do.
         Expectata: no two colors look alike.
         Resultata if red: for some eyes two models have the same bar."""
-        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 40), quals.OutputQuals.claude_card("Claude METU", 60, 40),
+        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 40), quals.OutputQuals.claude_card("Claude Team", 60, 40),
                  guts.Card("Antigravity", guts.parse_antigravity(AGY_FIXTURE)[0], NOW), guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 9, NOW + dt.timedelta(days=9), 31 * 86400)], NOW),
                  guts.Card("Claude Duet", [guts.Window("credit", 40, None)], NOW)]
         # On linear RGB: Machado, Oliveira and Fernandes (2009), https://www.inf.ufrgs.br/~oliveira/pubs_files/CVD_Simulation/CVD_Simulation.html
@@ -1410,16 +1410,16 @@ class DashboardQuals(unittest.TestCase):
                     self.assertGreaterEqual(min(math.dist(a, b) for a, b in itertools.combinations(seen, 2)), 0.05)
 
     def test_what_waits_to_be_used_is_no_empty_part(self):
-        """Replicata: nine tenths of each weekly quota are left halfway through its week. METU Codex can't be used for the next hour.
+        """Replicata: nine tenths of each weekly quota are left halfway through its week. Team Codex can't be used for the next hour.
         Look at the bars in light and in dark mode.
         Expectata: the pale stretch between the fill and the tick is easy to tell from the empty part behind the tick, and from the
         fill.
         Resultata if red: only the tick says how far the use is behind the time."""
         reset = NOW + dt.timedelta(hours=84)
         cards = [guts.Card("OpenAI Codex", [guts.Window("168h", 10, reset, 7 * 86400)], NOW),
-                 guts.Card("Claude METU", [guts.Window("seven_day", 10, reset, 7 * 86400), guts.Window("Fable weekly", 10, reset, 7 * 86400)], NOW),
+                 guts.Card("Claude Team", [guts.Window("seven_day", 10, reset, 7 * 86400), guts.Window("Fable weekly", 10, reset, 7 * 86400)], NOW),
                  guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 10, reset, 7 * 86400)], NOW),
-                 guts.Card("Codex METU", [guts.Window("5h", 100, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
+                 guts.Card("Codex Team", [guts.Window("5h", 100, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True),
                                           guts.Window("168h", 10, reset, 7 * 86400)], NOW, allowed=False)]
         for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
               return Array.from(document.querySelectorAll('.row'), row => {
@@ -1431,14 +1431,14 @@ class DashboardQuals(unittest.TestCase):
             self.assertGreaterEqual(min(map(min, theme)), 1.5, theme)
 
     def test_what_waits_to_be_used_shows_in_a_high_contrast_theme(self):
-        """Replicata: at least four fifths of every week are left halfway through, and neither METU Codex nor METU can be used for the
+        """Replicata: at least four fifths of every week are left halfway through, and neither Team Codex nor Team can be used for the
         next hour. Turn on a high-contrast theme, which replaces all colors by a few.
         Expectata: on all four bars, the stretch between the fill and the tick can be told from the fill and from the empty part.
         Resultata if red: with the theme, only the tick says how far the use is behind the time."""
         week = guts.Window("168h", 10, NOW + dt.timedelta(hours=84), 7 * 86400)
         short = lambda quota: guts.Window(quota, 100, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)
-        claude = quals.OutputQuals.claude_card("Claude METU", 20, 20)
-        cards = [guts.Card("OpenAI Codex", [week], NOW), guts.Card("Codex METU", [short("5h"), week], NOW, allowed=False),
+        claude = quals.OutputQuals.claude_card("Claude Team", 20, 20)
+        cards = [guts.Card("OpenAI Codex", [week], NOW), guts.Card("Codex Team", [short("5h"), week], NOW, allowed=False),
                  dataclasses.replace(claude, windows=[short("five_hour"), *claude.windows])]
         rows = inspect_window(guts.html_page(cards, at=NOW), CONTRAST + """
           return Array.from(doc.querySelectorAll('.row'), row => {
@@ -1451,14 +1451,14 @@ class DashboardQuals(unittest.TestCase):
 
     def test_figures_can_be_read_on_every_color(self):
         """Replicata: open the dashboard with every quota at 97%, in light and in dark mode. Do it again when Codex's week is used up and
-        METU Codex waits for its five hours.
+        Team Codex waits for its five hours.
         Expectata: the figures on a fill contrast with it, whatever its color, gray too.
         Resultata if red: in one of the two modes, a model's percentage and countdown are hard to read."""
         week = lambda used, quota="168h": guts.Window(quota, used, NOW + dt.timedelta(days=2), 7 * 86400)
         colored = [guts.Card(service, [week(97, quota) for owner, quota in guts.BAR_META if owner == service], NOW)
                    for service in dict.fromkeys(service for service, _ in guts.BAR_META)]
         short = guts.Window("5h", 100, NOW + dt.timedelta(hours=1), 5 * 3600, burst=True)
-        gray = [guts.Card("OpenAI Codex", [week(100)], NOW), guts.Card("Codex METU", [short, week(97)], NOW, allowed=False)]
+        gray = [guts.Card("OpenAI Codex", [week(100)], NOW), guts.Card("Codex Team", [short, week(97)], NOW, allowed=False)]
         for cards, bars in (colored, len(guts.BAR_META)), (gray, 2):
             for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
                   return Array.from(document.querySelectorAll('.row'), row => {
@@ -1474,7 +1474,7 @@ class DashboardQuals(unittest.TestCase):
         the scale are inside.
         Expectata: the "100%" at the top is in front of the hatching.
         Resultata if red: the hatching, which is not transparent, hides the number."""
-        page = guts.html_page([quals.OutputQuals.claude_card("Claude METU", 75.2, 40)], at=NOW).replace(
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude Team", 75.2, 40)], at=NOW).replace(
             "</head>", "<style>.plot::before, .plot .lost { pointer-events: auto !important; }</style></head>")
         self.assertEqual(inspect_window(page, """
           doc.querySelectorAll('.trend').forEach(trend => { trend.open = true; });
@@ -1493,7 +1493,7 @@ class DashboardQuals(unittest.TestCase):
         Expectata: on every row, what is between its lines has the color of the page, and not that of the empty part of the bar.
         Resultata if red: quota that is lost looks like quota that is left, or the same loss like two kinds of it."""
         cards = [quals.OutputQuals.claude_card(service, 75.2, 40) for service in guts.CLAUDE_LOGINS]
-        for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Claude METU"}), CONTRAST + """
+        for theme in inspect_themes(guts.html_page(cards, at=NOW, active={"Claude Team"}), CONTRAST + """
               const page = [getComputedStyle(document.body).backgroundColor];
               return Array.from(document.querySelectorAll('.row'), row => [['.clip', '::before'], ['.plot .lost']].map(
                 ([s, part]) => contrast(['red', getComputedStyle(row.querySelector(s), part).backgroundColor], page)));
@@ -1503,12 +1503,12 @@ class DashboardQuals(unittest.TestCase):
                 self.assertAlmostEqual(contrast, 1, places=2)
 
     def test_hatching_is_on_the_ground_of_a_high_contrast_theme(self):
-        """Replicata: METU's week is 75.2% used, with Fable at 40% of its limit, and Claude Code is signed in to METU. Turn on a
-        high-contrast theme, which replaces all colors by a few. Look at the hatched ends of METU's two bars, and at the hatched tops
+        """Replicata: Team's week is 75.2% used, with Fable at 40% of its limit, and Claude Code is signed in to Team. Turn on a
+        high-contrast theme, which replaces all colors by a few. Look at the hatched ends of Team's two bars, and at the hatched tops
         of their graphs.
         Expectata: between the lines is the theme's own background.
         Resultata if red: on a theme's black, the lost quota is the brightest part of the page."""
-        page = guts.html_page([quals.OutputQuals.claude_card("Claude METU", 75.2, 40)], at=NOW, active={"Claude METU"})
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude Team", 75.2, 40)], at=NOW, active={"Claude Team"})
         self.assertEqual(inspect_window(page, """
           const ground = (element, part) => view.getComputedStyle(element, part).backgroundColor;
           return Array.from(doc.querySelectorAll('.row'), row => [['.clip', '::before'], ['.plot .lost']].map(
@@ -1545,7 +1545,7 @@ class DashboardQuals(unittest.TestCase):
         Expectata: the ring around the countdown stands out from the bar. The thin bar above, which lies on the color of the row,
         covers no part of it.
         Resultata if red: Enter sets an alarm, and nothing shows for which row."""
-        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 97), ("Codex METU", 100))]
+        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 97), ("Codex Team", 100))]
         cards.append(guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1, NOW + dt.timedelta(days=9), 31 * 86400)], NOW))
         for theme in inspect_themes(guts.html_page(cards, at=NOW), CONTRAST + """
               return Array.from(document.querySelectorAll('.row'), row => {
@@ -1564,13 +1564,13 @@ class DashboardQuals(unittest.TestCase):
                 self.assertGreaterEqual(gap, 0, theme)
 
     def test_dots_are_cut_out_of_the_ground_of_their_graph(self):
-        """Replicata: Codex is signed in to an account that can't be read any more. METU Codex can be read. Put the mouse on the graph of
+        """Replicata: Codex is signed in to an account that can't be read any more. Team Codex can be read. Put the mouse on the graph of
         each, and on the graph of waste.
         Expectata: the ring around each dot has the color that is behind the lines there. Both accounts' graphs have the same ground.
         The waste lies right on the page.
         Resultata if red: a dull ring is around the dots, or the history of a failed account is on a ground as red as the failure."""
-        read = quals.OutputQuals.codex_week("Codex METU", 60)
-        waste = {"Codex METU": {"168h": {int(NOW.timestamp() // 86400) - 1: 0.5}}}
+        read = quals.OutputQuals.codex_week("Codex Team", 60)
+        waste = {"Codex Team": {"168h": {int(NOW.timestamp() // 86400) - 1: 0.5}}}
         cards = [dataclasses.replace(read, service="OpenAI Codex", error="HTTP 500"), read]
         for graphs in inspect_themes(guts.html_page(cards, at=NOW, active={"OpenAI Codex"}, waste=waste), CONTRAST + """
               const page = getComputedStyle(document.body).backgroundColor;
@@ -1588,13 +1588,13 @@ class DashboardQuals(unittest.TestCase):
                 self.assertAlmostEqual(contrast, 1, places=3)
 
     def test_used_up_bar_is_no_empty_one(self):
-        """Replicata: Codex's week is used up. METU Codex's is halfway through, and 10% of it is used. Look at both bars in light and
+        """Replicata: Codex's week is used up. Team Codex's is halfway through, and 10% of it is used. Look at both bars in light and
         in dark mode.
-        Expectata: the gray of the full bar is easy to tell from that of an empty one, and from the pale stretch between METU's fill
+        Expectata: the gray of the full bar is easy to tell from that of an empty one, and from the pale stretch between Team's fill
         and its tick.
         Resultata if red: in dark mode 100% looks like 0%, and in either mode like what waits to be used."""
         week = quals.OutputQuals.codex_week
-        half = guts.Card("Codex METU", [guts.Window("168h", 10, NOW + dt.timedelta(hours=84), 7 * 86400)], NOW)
+        half = guts.Card("Codex Team", [guts.Window("168h", 10, NOW + dt.timedelta(hours=84), 7 * 86400)], NOW)
         for empty, pale in inspect_themes(guts.html_page([half, week("OpenAI Codex", 100)], at=NOW), CONTRAST + """
               const color = s => getComputedStyle(document.querySelector(s)).backgroundColor;
               const full = [color('.is-exhausted .fill')], track = [color('.row:not(.is-exhausted) .clip')];
@@ -1607,7 +1607,7 @@ class DashboardQuals(unittest.TestCase):
         """Replicata: two accounts could not be read. Open the first one's row, in a wide window and on a phone.
         Expectata: the reason is closer to the bar above it than to the next row.
         Resultata if red: it looks like the next account's."""
-        cards = [guts.Card(service, [], NOW, error="HTTP 500") for service in ("OpenAI Codex", "Codex METU")]
+        cards = [guts.Card(service, [], NOW, error="HTTP 500") for service in ("OpenAI Codex", "Codex Team")]
         for above, below in inspect_window(guts.html_page(cards, at=NOW), """
           const box = e => e.getBoundingClientRect(), [row, next] = doc.querySelectorAll('.row');
           row.querySelector('.trend').open = true;
@@ -1654,7 +1654,7 @@ class DashboardQuals(unittest.TestCase):
         them, that of the bracket never, and no mark reaches the next row's five hours.
         Resultata if red: a mark looks like a notch in another bar, or runs through a countdown, or the bracket has lost an arm."""
         cards = [guts.Card(service, guts.parse_claude(fixture)[0], NOW - dt.timedelta(minutes=1))
-                 for service, fixture in (("Claude plan", CLAUDE_FIXTURE), ("Claude METU", quals.METU_FIXTURE))]
+                 for service, fixture in (("Claude plan", CLAUDE_FIXTURE), ("Claude Team", quals.TEAM_FIXTURE))]
         rows = inspect_window(guts.html_page(cards, at=NOW), """
           const box = e => e.getBoundingClientRect();
           // The bracket can be hit beside its line, too.
@@ -1705,7 +1705,7 @@ class DashboardQuals(unittest.TestCase):
         hides it. Neither is ever cut off by the window.
         Resultata if red: the readout hides the numbers that it belongs to, or can't be read itself."""
         week = quals.OutputQuals.codex_week
-        page = guts.html_page([week("OpenAI Codex", 35), week("Codex METU", 38)], at=NOW)
+        page = guts.html_page([week("OpenAI Codex", 35), week("Codex Team", 38)], at=NOW)
         checks = """
           const box = e => e.getBoundingClientRect(), row = doc.querySelector('.row'), plot = row.querySelector('.plot');
           const read = share => {
@@ -1779,10 +1779,10 @@ class DashboardQuals(unittest.TestCase):
             self.assertLessEqual(text, field)
 
     def test_used_up_bar_is_faded(self):
-        """Replicata: open the dashboard with Codex at 99% of its week, and METU Codex at 100%.
+        """Replicata: open the dashboard with Codex at 99% of its week, and Team Codex at 100%.
         Expectata: at 100% the bar's color is closer to that of an empty one. It's gray, too.
         Resultata if red: a quota that is used up looks like one that still has something left."""
-        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 99), ("Codex METU", 100))]
+        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 99), ("Codex Team", 100))]
         (usable, colored), (used_up, gray) = inspect_page(cards, CONTRAST + """
           const usable = '.row:not(.is-exhausted) ', style = s => getComputedStyle(document.querySelector(s));
           return [usable, '.is-exhausted '].map(row => [
@@ -1792,13 +1792,13 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual((colored, gray), ("none", "grayscale(1)"))
 
     def test_buttons_stay_legible_under_the_mouse(self):
-        """Replicata: METU's login has run out, and the personal account can be switched to. Move the mouse over the button that
-        signs METU in again and over the one that switches. Do it again after both have failed.
+        """Replicata: Team's login has run out, and the personal account can be switched to. Move the mouse over the button that
+        signs the Team account in again and over the one that switches. Do it again after both have failed.
         Expectata: both icons always contrast with what is behind them. The mouse changes the buttons, and so does the failure.
         Resultata if red: the icon that says what the button does vanishes just before the click. Or a button that failed looks as if
         nobody had clicked it (seen Dec 24)."""
-        cards = [guts.Card("Claude METU", [], NOW, error="401", sign_in="claude auth login"), quals.OutputQuals.codex_week("OpenAI Codex", 35)]
-        page = guts.html_page(cards, at=NOW, active={"Codex METU"}).replace(":hover", ".hovered")
+        cards = [guts.Card("Claude Team", [], NOW, error="401", sign_in="claude auth login"), quals.OutputQuals.codex_week("OpenAI Codex", 35)]
+        page = guts.html_page(cards, at=NOW, active={"Codex Team"}).replace(":hover", ".hovered")
         dom = browser_dom(page, NOW, "<output></output><script>" + CONTRAST + """
           const look = button => {
             const {color, backgroundColor} = getComputedStyle(button), page = getComputedStyle(document.body).backgroundColor;
@@ -1877,7 +1877,7 @@ class DashboardQuals(unittest.TestCase):
         """Replicata: go through the whole page with the Tab key, in a wide window and on a phone.
         Expectata: the ring around the current control is always completely inside the window.
         Resultata if red: the ring of a control at the edge of the window lacks a side."""
-        cards = [quals.OutputQuals.claude_card("Claude METU", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 35),
+        cards = [quals.OutputQuals.claude_card("Claude Team", 75.2, 40), quals.OutputQuals.codex_week("OpenAI Codex", 35),
                  guts.Card("Claude Duet", [guts.Window("credit", 43.9, None, edit_value="219.50/500")], NOW)]
         count, cut = inspect_window(guts.html_page(cards, at=NOW, active={"OpenAI Codex"}), """
           doc.querySelectorAll('details').forEach(d => d.open = true);
@@ -1926,7 +1926,7 @@ class DashboardQuals(unittest.TestCase):
         r = quals.CODEX_FIXTURE
         limits = r["rateLimits"]
         short = dict(limits["primary"], usedPercent=100)
-        other = quals.OutputQuals.codex_week("Codex METU", 90)
+        other = quals.OutputQuals.codex_week("Codex Team", 90)
         for allowed, reset in ((True, short["resetsAt"]), (False, None)):
             with self.subTest(allowed=allowed):
                 data = dict(r, ordinaryUsageAllowed=allowed,
@@ -2012,14 +2012,14 @@ class DashboardQuals(unittest.TestCase):
         ])
 
     def test_reject_wrong_account_before_renewal(self):
-        """Replicata: a personal Claude token in the METU folder expires.
+        """Replicata: a personal Claude token in the Team folder expires.
         Expectata: name the mismatch before invoking Claude. Resultata if red: the wrong login is
         refreshed, then the user is advised to renew an account they did not request."""
-        h = Home(metu=False)
-        h.write_login(".claude-metu", "WRONG", "Claude plan", 0)
+        h = Home(team=False)
+        h.write_login(".claude-team", "WRONG", "Claude plan", 0)
         h.fake_claude({})
         with h.env():
-            c = guts.claude_card("Claude METU")
+            c = guts.claude_card("Claude Team")
             self.assertIn(guts.CLAUDE_LOGINS["Claude plan"].org, c.error)
             self.assertFalse(os.path.exists(os.path.join(h.dir, "claude.log")))
 
@@ -2028,7 +2028,7 @@ class DashboardQuals(unittest.TestCase):
         Expectata: preserve it without inventing money or consuming a weekly budget.
         Resultata if red: real usage disappears behind an absent amount."""
         data = {"is_enabled": True, "used_credits": None, "utilization": 14.75}
-        c = guts.Card("Claude METU", [], NOW, benefits=guts.claude_benefits(data))
+        c = guts.Card("Claude Team", [], NOW, benefits=guts.claude_benefits(data))
         self.assertIn("14.75%", guts.benefits_html(c, NOW))
 
     def test_quota_without_a_sibling(self):
@@ -2039,12 +2039,12 @@ class DashboardQuals(unittest.TestCase):
             short = dict(quals.CODEX_FIXTURE["rateLimits"]["primary"], windowDurationMins=minutes)
             limits = dict(quals.CODEX_FIXTURE["rateLimits"], primary=short, secondary=None)
             windows, _ = guts.parse_codex(dict(quals.CODEX_FIXTURE, rateLimits=limits))
-            card = guts.Card("Codex METU", windows, NOW)
+            card = guts.Card("Codex Team", windows, NOW)
             self.assertFalse(guts.priority_rows([card], NOW)[0])
             with Home().env(), mock.patch.object(guts, "now", return_value=NOW):
                 page = guts.draw_dashboard([card])
-            [(label, row)] = quals.OutputQuals.service_rows(page, "Codex METU").items()
-            self.assertIn(guts.BAR_META["Codex METU", "168h"][0], label)
+            [(label, row)] = quals.OutputQuals.service_rows(page, "Codex Team").items()
+            self.assertIn(guts.BAR_META["Codex Team", "168h"][0], label)
             self.assertIn(">12%<", row)
 
     def test_account_with_credits_and_no_recurring_limit(self):
@@ -2072,7 +2072,7 @@ class DashboardQuals(unittest.TestCase):
         short, week = windows
         short.used_pct = 100
         card = guts.Card("OpenAI Codex", windows, NOW, allowed=False)
-        other = quals.OutputQuals.codex_week("Codex METU", 90)
+        other = quals.OutputQuals.codex_week("Codex Team", 90)
         other.allowed = False
         values = inspect_page([card, other], """
           const filters = () => Array.from(document.querySelectorAll('.row-meter'),
@@ -2291,12 +2291,12 @@ class DashboardQuals(unittest.TestCase):
         self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [True] * 4)
 
     def test_refresh_icon_says_why_a_reading_is_old(self):
-        """Replicata: Codex can't be read any more, METU Codex can. Move the mouse over their refresh icons. Then click Codex's while
+        """Replicata: Codex can't be read any more, Team Codex can. Move the mouse over their refresh icons. Then click Codex's while
         the dashboard's server is broken, and do it again.
-        Expectata: at first Codex's icon has a tooltip with the reason why it can't be read, and METU Codex's has none. In the end the
+        Expectata: at first Codex's icon has a tooltip with the reason why it can't be read, and Team Codex's has none. In the end the
         reason in Codex's is why the click failed.
         Resultata if red: whether to wait or to do something can only be read below the row's graph."""
-        page = guts.html_page([self.DOWN, dataclasses.replace(self.READ, service="Codex METU")], at=NOW).replace("</script>", """
+        page = guts.html_page([self.DOWN, dataclasses.replace(self.READ, service="Codex Team")], at=NOW).replace("</script>", """
           const seen = [], look = () => seen.push(Array.from(document.querySelectorAll("[data-refresh]"), b => b.dataset.tip));
           look();
           document.querySelector(".is-error [data-refresh]").click();
@@ -2340,7 +2340,7 @@ class DashboardQuals(unittest.TestCase):
         def waits(service, minutes):
             read = dataclasses.replace(quals.OutputQuals.codex_week(service, 35), as_of=NOW - dt.timedelta(minutes=minutes))
             return guts.merged(guts.merged(read, read), dataclasses.replace(self.DOWN, service=service), patient=True)
-        looks = inspect_page([waits("OpenAI Codex", 5), waits("Codex METU", 20),
+        looks = inspect_page([waits("OpenAI Codex", 5), waits("Codex Team", 20),
                               guts.Card("GitHub Copilot", guts.parse_copilot(quals.COPILOT_FIXTURE)[0], NOW)], """
           const style = e => getComputedStyle(e);
           document.body.style.color = 'var(--stale)';
@@ -2348,7 +2348,7 @@ class DashboardQuals(unittest.TestCase):
             style(row.querySelector('.refresh-btn svg')).animationName !== 'none',
             style(row.querySelector('.age')).color === style(document.body).color]]));
         """)
-        self.assertEqual(looks, {"Codex": [True, False], "METU Codex": [True, True], "Copilot": [False, False]})
+        self.assertEqual(looks, {"Codex": [True, False], "Team Codex": [True, True], "Copilot": [False, False]})
 
     def test_drawn_page_shows_what_was_recorded(self):
         """Replicata: Claude's week is 9% used, with Fable at 16%, and an Antigravity week ends in a day. Draw the
@@ -2495,7 +2495,7 @@ class DashboardQuals(unittest.TestCase):
         """Replicata: submit an incomplete Duet amount and simultaneously refresh Codex.
         Expectata: the incorrect value remains available for correction.
         Resultata if red: the successful response reloads away the input."""
-        cards = [quals.OutputQuals.codex_week("Codex METU", 20), guts.Card("Claude Duet", [], NOW, error="x")]
+        cards = [quals.OutputQuals.codex_week("Codex Team", 20), guts.Card("Claude Duet", [], NOW, error="x")]
         page = guts.html_page(cards, at=NOW).replace("</script>", """
           if (!history.state?.started) {
             history.replaceState({started:true}, "");
@@ -2607,7 +2607,7 @@ class DashboardQuals(unittest.TestCase):
         """Replicata: start a slow remote refresh and click the editable local Duet percentage.
         Expectata: Duet opens immediately while only the remote button is disabled.
         Resultata if red: waiting for a different service blocks the local entry or hides its draft."""
-        cards = [quals.OutputQuals.codex_week("Codex METU", 20), guts.Card("Claude Duet", [], NOW, error="x")]
+        cards = [quals.OutputQuals.codex_week("Codex Team", 20), guts.Card("Claude Duet", [], NOW, error="x")]
         page = guts.html_page(cards, at=NOW).replace("</script>", """
           window.fetch = () => new Promise(() => {});
           document.querySelector("[data-refresh]").click();
@@ -2739,7 +2739,7 @@ class ControlQuals(unittest.TestCase):
         a high-contrast theme.
         Expectata: each bell has the color that a digit has in its place: that of text on the fill, or beside it.
         Resultata if red: a black bell beside white digits, or none that anyone can see."""
-        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 98), quals.OutputQuals.codex_week("Codex METU", 4)]
+        cards = [quals.OutputQuals.codex_week("OpenAI Codex", 98), quals.OutputQuals.codex_week("Codex Team", 4)]
         for theme in ([], ["--force-high-contrast"]):
             with self.subTest(theme):
                 labels = inspect_window(guts.html_page(cards, at=NOW), """
@@ -3002,9 +3002,9 @@ class ControlQuals(unittest.TestCase):
         lower half of the second.
         Expectata: the line that shows where the row would go is as thick there as between two other rows.
         Resultata if red: the color of the last row covers half of the line."""
-        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 20), ("Codex METU", 90))]
+        cards = [quals.OutputQuals.codex_week(service, used) for service, used in (("OpenAI Codex", 20), ("Codex Team", 90))]
         cards.append(guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1, NOW + dt.timedelta(days=9), 31 * 86400)], NOW))
-        self.assertEqual(inspect_window(guts.html_page(cards, at=NOW, active={"Codex METU"}), """
+        self.assertEqual(inspect_window(guts.html_page(cards, at=NOW, active={"Codex Team"}), """
           at(1280, 800);
           const [first, second, last] = doc.querySelectorAll('.row'), grip = first.querySelector('.name'), {left, bottom} = second.getBoundingClientRect();
           view.Element.prototype.setPointerCapture = () => {};
@@ -3019,7 +3019,7 @@ class ControlQuals(unittest.TestCase):
         order, and add an account in the settings.
         Expectata: the row without that countdown comes last, and so does the new account's row.
         Resultata if red: they are in the middle, or in front."""
-        cards = [quals.OutputQuals.codex_week("Codex METU", 35), *self.cards()]
+        cards = [quals.OutputQuals.codex_week("Codex Team", 35), *self.cards()]
         page = guts.html_page(cards, at=NOW).replace("</script>", """
           const key = row => row.querySelector(".trend").dataset.trend, rows = () => [...document.querySelectorAll(".row")];
           if (!history.state.orders) {
@@ -3076,16 +3076,16 @@ class PreferenceQuals(unittest.TestCase):
             guts.configure_accounts(**quals.ACCOUNTS, prefer_fable=True)
 
     def test_no_separate_fable_bar_unless_fable_is_preferred(self):
-        """Replicata: set prefer_fable to false. METU's week is 75.2% used, with Fable at 40% of its limit, and
+        """Replicata: set prefer_fable to false. Team's week is 75.2% used, with Fable at 40% of its limit, and
         the other Claude login can't be read.
-        Expectata: one bar per Claude account, named for the account alone. METU's is at 75.2%, with no bracket.
+        Expectata: one bar per Claude account, named for the account alone. Team's is at 75.2%, with no bracket.
         Resultata if red: the page still steers by a Fable quota that nobody is saving."""
-        metu = quals.OutputQuals.claude_card("Claude METU", 75.2, 40)
+        team = quals.OutputQuals.claude_card("Claude Team", 75.2, 40)
         with self.prefer_fable(False):
-            rows = quals.OutputQuals.rows(guts.html_page([metu, guts.Card("Claude plan", [], NOW, error="HTTP 401")], at=NOW))
-        self.assertEqual(set(rows), {"METU", "Claude"})
-        self.assertIn(">75.2%<", rows["METU"])
-        self.assertNotIn("is-exhausted", rows["METU"])
+            rows = quals.OutputQuals.rows(guts.html_page([team, guts.Card("Claude plan", [], NOW, error="HTTP 401")], at=NOW))
+        self.assertEqual(set(rows), {"Team", "Claude"})
+        self.assertIn(">75.2%<", rows["Team"])
+        self.assertNotIn("is-exhausted", rows["Team"])
         self.assertNotIn("fable-limit", "".join(rows.values()))
 
     def test_graphs_outlive_a_change_of_preference(self):
@@ -3097,7 +3097,7 @@ class PreferenceQuals(unittest.TestCase):
                     for label, row in quals.OutputQuals.rows(page).items()}
         with Home().env():
             for minutes, total, fable in [(0, 10, 16), (5, 11, 18), (10, 12, 18)]:
-                card = quals.OutputQuals.claude_card("Claude METU", total, fable)
+                card = quals.OutputQuals.claude_card("Claude Team", total, fable)
                 card.as_of += dt.timedelta(minutes=minutes)
                 with self.prefer_fable(False):
                     pooled = points(guts.draw_dashboard([card]))
@@ -3105,8 +3105,8 @@ class PreferenceQuals(unittest.TestCase):
                 split = points(guts.draw_dashboard([card]))
             with self.prefer_fable(False):
                 self.assertEqual(points(guts.draw_dashboard([card])), pooled)
-        self.assertEqual(pooled, {"METU": 3})
-        self.assertEqual(split, {"METU Fable": 3, "METU non-Fable": 3})
+        self.assertEqual(pooled, {"Team": 3})
+        self.assertEqual(split, {"Team Fable": 3, "Team non-Fable": 3})
 
 
 class WasteQuals(unittest.TestCase):
@@ -3175,9 +3175,9 @@ class WasteQuals(unittest.TestCase):
         The second wasted 0.3 weeks of quota.
         Resultata if red: a gift of a new week counts as a loss of the old one."""
         def both(first, second, reset):
-            return [self.codex(first, reset), dataclasses.replace(self.codex(second, reset), service="Codex METU")]
+            return [self.codex(first, reset), dataclasses.replace(self.codex(second, reset), service="Codex Team")]
         total, parts = self.foot((0, both(0, 0, 168)), (83, both(60, 20, 168)), (84, both(0, 0, 252)))
-        self.assertEqual((total, parts), ("0.30", {"Codex": "0.00", "METU Codex": "0.30"}))
+        self.assertEqual((total, parts), ("0.30", {"Codex": "0.00", "Team Codex": "0.30"}))
 
     def test_only_quota_that_expires_is_counted(self):
         """Replicata: Claude's five hours are over three times with little used, while its week goes on. Codex's reset
@@ -3219,23 +3219,23 @@ class WasteQuals(unittest.TestCase):
         self.assertEqual(self.foot(*steps, between=as_it_was), ("0.30", {"Codex": "0.30"}))
 
     def test_waste_outlasts_a_failed_reading_and_a_change_of_preference(self):
-        """Replicata: METU's week ends at 80%, with Fable at 100% of its limit. Then restart the dashboard while METU
-        can't be read. Then set prefer_fable to true.
-        Expectata: 0.2 weeks of METU's quota went to waste, each time.
+        """Replicata: Team's week ends at 80%, with Fable at 100% of its limit. Then restart the dashboard while the Team
+        account can't be read. Then set prefer_fable to true.
+        Expectata: 0.2 weeks of Team's quota went to waste, each time.
         Resultata if red: the total drops when a login runs out, or depends on how the bars are divided."""
-        def metu(total, fable, hours):
-            card = quals.OutputQuals.claude_card("Claude METU", total, fable)
+        def team(total, fable, hours):
+            card = quals.OutputQuals.claude_card("Claude Team", total, fable)
             for w in card.windows:
                 w.resets_at = NOW + hours * self.HOUR
             return card
-        weeks = [(1, [metu(80, 100, 2)]), (3, [metu(0, 0, 170)])]
-        failed = (4, [guts.Card("Claude METU", [], NOW, error="HTTP 401")])
+        weeks = [(1, [team(80, 100, 2)]), (3, [team(0, 0, 170)])]
+        failed = (4, [guts.Card("Claude Team", [], NOW, error="HTTP 401")])
         for steps, preference in ((weeks, False), ([*weeks, failed], False), (weeks, True), ([*weeks, failed], True)):
             with self.subTest(failed=len(steps) > 2, prefer_fable=preference):
-                self.assertEqual(self.foot(*steps, prefer_fable=preference), ("0.20", {"METU": "0.20"}))
+                self.assertEqual(self.foot(*steps, prefer_fable=preference), ("0.20", {"Team": "0.20"}))
 
     def test_graph_shows_the_total_and_whose_it_is(self):
-        """Replicata: over four weeks METU leaves 40% each time and Codex 10%. Open the page on a phone and slide a finger
+        """Replicata: over four weeks Team leaves 40% each time and Codex 10%. Open the page on a phone and slide a finger
         along the graph at the foot.
         Expectata: the graph rises from nothing to the total, by the label on its axis, and fills a good part of its height.
         The finger reads the date, with its year, and the total then. Each account's part has the color of that account's
@@ -3243,13 +3243,13 @@ class WasteQuals(unittest.TestCase):
         another. Nothing sticks out of the foot except for half of the dot at the end of the line.
         Resultata if red: the graph can't be read, or blames the wrong account."""
         def cards(week, used):
-            claude = quals.OutputQuals.claude_card("Claude METU", used * 60, 0)
+            claude = quals.OutputQuals.claude_card("Claude Team", used * 60, 0)
             for w in claude.windows:
                 w.resets_at = NOW + week * self.WEEK
             return [claude, self.codex(used * 90, week * 168)]
         steps = [step for week in range(1, 6) for step in ((week * 168 - 167, cards(week, 0)), (week * 168 - 1, cards(week, 1)))][:9]
         total, parts = self.foot(*steps)
-        self.assertEqual((total, [*parts.items()]), ("2.00", [("METU", "1.60"), ("Codex", "0.40")]))
+        self.assertEqual((total, [*parts.items()]), ("2.00", [("Team", "1.60"), ("Codex", "0.40")]))
         at = NOW + steps[-1][0] * self.HOUR
         dom = browser_dom(self.page, at, """<output></output><script>
           document.body.style.width = '390px';
@@ -3273,7 +3273,7 @@ class WasteQuals(unittest.TestCase):
           const axis = [height, height / labeled * parseFloat(plot.dataset.level.replaceAll(',', ''))];
           document.querySelector('output').textContent = JSON.stringify([axis, reads, heights, seen,
             ['.area', 'li'].map(part => [...foot.querySelectorAll(part)].map(e => color(e, '--accent'))),
-            ['METU', 'Codex'].map(name => color([...document.querySelectorAll('.row')].find(r => r.querySelector('.name').textContent === name), '--accent')),
+            ['Team', 'Codex'].map(name => color([...document.querySelectorAll('.row')].find(r => r.querySelector('.name').textContent === name), '--accent')),
             foot.scrollWidth <= foot.clientWidth + foot.querySelector('.plot i').offsetWidth / 2]);
         </script>""")
         (height, end), reads, heights, seen, areas, rows, fits = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom, re.S)[1]))
@@ -3282,21 +3282,21 @@ class WasteQuals(unittest.TestCase):
         self.assertEqual((reads[0][1], reads[-1][1]), ("0.00", "2.00"))
         self.assertIn(str(at.year), reads[-1][0])
         self.assertTrue(0 < float(reads[1][1]) < 2, reads)
-        (metu, top), (codex, below) = heights
-        self.assertAlmostEqual(metu / codex, 4, places=3)
+        (team, top), (codex, below) = heights
+        self.assertAlmostEqual(team / codex, 4, places=3)
         self.assertLess(top, below)
         self.assertEqual(seen, [0, 1])
         self.assertEqual(areas, [rows, rows])
         self.assertTrue(fits)
 
     def test_each_loss_is_a_step(self):
-        """Replicata: Codex's week ends with 35% left, and a day later METU Codex's with 20% left. Open the page right after that
+        """Replicata: Codex's week ends with 35% left, and a day later Team Codex's with 20% left. Open the page right after that
         and slide a finger along the graph at the foot.
         Expectata: the line and the colored parts under it stay level except for one step per loss. The finger reads the levels one
         after the other, with a single one for each time.
         Resultata if red: two sudden losses look like quota that leaked away over two days, or one moment has two totals."""
         def cards(first, second):
-            return [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex METU")]
+            return [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex Team")]
         steps = [(1, cards((65, 2), (80, 26))), (3, cards((0, 170), (80, 26))), (27, cards((0, 170), (0, 194)))]
         self.assertEqual(self.foot(*steps)[0], "0.55")
         lines, reads = json.loads(html.unescape(re.search("<output>(.*?)</output>", browser_dom(self.page, NOW + 27 * self.HOUR, """<output></output><script>
@@ -3319,12 +3319,12 @@ class WasteQuals(unittest.TestCase):
         self.assertEqual([level for level, _ in itertools.groupby(levels)], ["0.00", "0.35", "0.55"])
 
     def test_day_of_a_loss_has_a_column(self):
-        """Replicata: Codex's week ends with 35% left, and a day later METU Codex's with 20% left. Open the page an hour after that, at
+        """Replicata: Codex's week ends with 35% left, and a day later Team Codex's with 20% left. Open the page an hour after that, at
         11:00 UTC.
         Expectata: in the graph at the foot, the line is as high as the total for the 11 hours that this day has lasted, and before that,
         as high as the first loss for a whole day.
         Resultata if red: what went to waste today is only a spike at the right edge."""
-        cards = lambda first, second: [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex METU")]
+        cards = lambda first, second: [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex Team")]
         self.foot((1, cards((65, 2), (80, 26))), (3, cards((0, 170), (80, 26))), (27, cards((0, 170), (0, 194))))
         foot = self.page.split('<section class="trend waste"')[1]
         line = [tuple(map(float, point.split(","))) for point in re.search(r'class="strokes" d="M([^"]*)"', foot)[1].split()]
@@ -3333,11 +3333,11 @@ class WasteQuals(unittest.TestCase):
         self.assertEqual([hours[y] for y in sorted(hours)[:2]], [11, 24])
 
     def test_pointer_on_the_waste_reads_the_day_under_it(self):
-        """Replicata: Codex's week ends with 35% left, and a day later METU Codex's with 20% left. Open the page half a day after that and
+        """Replicata: Codex's week ends with 35% left, and a day later Team Codex's with 20% left. Open the page half a day after that and
         slide a finger along the graph at the foot.
         Expectata: at each place it reads the total that is as high as the line there.
         Resultata if red: in half of a day's column, the number is that of the day before."""
-        cards = lambda first, second: [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex METU")]
+        cards = lambda first, second: [self.codex(*first), dataclasses.replace(self.codex(*second), service="Codex Team")]
         self.foot((1, cards((65, 2), (80, 26))), (3, cards((0, 170), (80, 26))), (38, cards((0, 170), (0, 194))))
         level, top, line, reads = json.loads(html.unescape(re.search("<output>(.*?)</output>", browser_dom(self.page, NOW + 38 * self.HOUR, """<output></output><script>
           const plot = document.querySelector('.waste .plot'), box = plot.getBoundingClientRect();

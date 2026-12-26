@@ -41,7 +41,7 @@ class GraphQuals(unittest.TestCase):
         """Replicata: poll both logins, redraw, hit an error, then roll one login over.
         Expectata: each graph has only that login's distinct readings in the current period.
         Resultata if red: another account, duplicate, invented zero or old quota enters a graph."""
-        a, b = reading(1, 7.35), reading(1, 15, service="Codex METU")
+        a, b = reading(1, 7.35), reading(1, 15, service="Codex Team")
         with tempfile.TemporaryDirectory() as d:
             guts.record_history(d, [a, b])
             guts.record_history(d, [a, b])
@@ -55,13 +55,13 @@ class GraphQuals(unittest.TestCase):
             self.assertEqual(sorted([p for _, p in seq] for seq in history.values()), [[2], [15]])
 
     def test_long_history_takes_no_more_than_its_share_of_work(self):
-        """Replicata: nobody has started this week of Codex and Claude METU yet. The dashboard has read both 500 times, then 2000
+        """Replicata: nobody has started this week of Codex and Claude Team yet. The dashboard has read both 500 times, then 2000
         times. Draw the page each time, and count SQLite's steps.
         Expectata: four times the readings take about four times the steps.
         Resultata if red: the steps grow with the square of the history, so after some months each redraw takes minutes."""
         def steps(readings):
             cards = [guts.Card(service, [guts.Window(quota, 0, None, 168 * 3600) for quota in quotas], START)
-                     for service, quotas in (("OpenAI Codex", ["168h"]), ("Claude METU", ["seven_day", "Fable weekly"]))]
+                     for service, quotas in (("OpenAI Codex", ["168h"]), ("Claude Team", ["seven_day", "Fable weekly"]))]
             count, connect = [], sqlite3.connect
             def counting(*args, **options):
                 db = connect(*args, **options)
@@ -240,7 +240,7 @@ class GraphQuals(unittest.TestCase):
         """Replicata: refresh with a different row first and the second graph previously open.
         Expectata: only the previously opened login expands.
         Resultata if red: reading order resets or moves the disclosure."""
-        a, b = piece(reading(2, 1)), piece(reading(2, 1, service="Codex METU"))
+        a, b = piece(reading(2, 1)), piece(reading(2, 1, service="Codex Team"))
         flags = inspect(a + b, """
             const main = document.querySelector("main"), [a, b] = main.children;
             a.querySelector("summary").click();
@@ -816,7 +816,7 @@ class PreviousWeekQuals(unittest.TestCase):
         """Replicata: collect part of last week across a DST boundary, then a single new reading.
         Expectata: the partial trace keeps its exact positions on both axes, behind the current week.
         Resultata if red: old points stretch to fill the plot, enter the slider, or cross accounts."""
-        old = [reading(-1, 91, reset=0), reading(42, 25), reading(84, 31, service="Codex METU"), reading(126, 90)]
+        old = [reading(-1, 91, reset=0), reading(42, 25), reading(84, 31, service="Codex Team"), reading(126, 90)]
         page = self.page(old, reading(210, 35, reset=336))
         self.assertEqual(self.traces(page), [[25, 75, 75, 10]])
         figure = re.search(r'<figure .*?</figure>', page)[0]

@@ -70,13 +70,11 @@ socket.getaddrinfo = local_only
 ACCOUNTS = dict(
     claude={
         "Claude plan": dict(config_dir=".claude-personal", org="org-personal", short="Claude"),
-        # See README about generalizing / not hardcoding these.
-        "Claude METU": dict(config_dir=".claude-metu", org="org-team", short="METU"),
+        "Claude Team": dict(config_dir=".claude-team", org="org-team", short="Team"),
     },
     codex={
         "OpenAI Codex": dict(home=".codex-personal", account="acct-personal", short="Codex"),
-        # See README about generalizing / not hardcoding these.
-        "Codex METU": dict(home=".codex-metu", account="acct-team", short="METU Codex"),
+        "Codex Team": dict(home=".codex-team", account="acct-team", short="Team Codex"),
     },
     other=[*guts.SINGLE_SERVICES])
 # The quals describe the view with separate Fable bars unless they say otherwise.
@@ -251,8 +249,8 @@ CLAUDE_FIXTURE = {
     "weekly_scoped_shares": [{"limit_index": 1, "used_percent_of_weekly": 36, "allowance_percent_of_weekly": 50}],
 }
 
-# The METU Atlas Group's Team-plan reply of Dec 16, trimmed, with its times moved relative to NOW.
-METU_FIXTURE = {
+# A Team-plan reply of Dec 16, trimmed, with its times moved relative to NOW.
+TEAM_FIXTURE = {
     "five_hour": {"utilization": 4.0, "utilization_precise": 4.0, "resets_at": iso(5), "limit_dollars": None,
                   "used_dollars": None, "remaining_dollars": None, "locked_reason": None},
     "seven_day": {"utilization": 1.0, "utilization_precise": 0.7, "resets_at": iso(20), "limit_dollars": None,
@@ -294,9 +292,9 @@ CODEX_FIXTURE = {
 # The app-server repeats each metered limit by id. Both real accounts had just "codex" on Dec 20.
 CODEX_FIXTURE["rateLimitsByLimitId"] = {"codex": CODEX_FIXTURE["rateLimits"]}
 
-# The METU seat's limits as its own login's app-server (codex 0.177.3) reported them on Dec 16, trimmed.
+# A workspace seat's limits as the app-server of codex 0.177.3 reported them on Dec 16, trimmed.
 # Both windows were at 0% then; here they are 3% and 7% so that a qual can tell them from nothing.
-CODEX_METU_FIXTURE = {
+CODEX_TEAM_FIXTURE = {
     "ordinaryUsageAllowed": True,
     "rateLimits": {
         "limitId": "codex",
@@ -311,7 +309,7 @@ CODEX_METU_FIXTURE = {
     "rateLimitResetCredits": {"availableCount": 0, "credits": []},
     "rateLimitUpsell": None,
 }
-CODEX_METU_FIXTURE["rateLimitsByLimitId"] = {"codex": CODEX_METU_FIXTURE["rateLimits"]}
+CODEX_TEAM_FIXTURE["rateLimitsByLimitId"] = {"codex": CODEX_TEAM_FIXTURE["rateLimits"]}
 
 
 def codex_reply(service, limits):
@@ -359,7 +357,7 @@ def next_month_first_utc(t):
 
 COPILOT_RESET = next_month_first_utc(NOW)
 COPILOT_FIXTURE = {
-    "login": "dreeves",
+    "login": "someone",
     "access_type_sku": "monthly_subscriber_quota",
     "copilot_plan": "individual",
     "quota_reset_date_utc": COPILOT_RESET.isoformat().replace("+00:00", ".000Z"),
@@ -438,19 +436,19 @@ print(json.dumps(RESULT))
 class Home:
     """A throwaway HOME and data_dir with whichever login files and fake CLIs a qual asks for."""
 
-    def __init__(self, claude=True, metu=True, codex=True, agy=True, gh=True, duet=None):
+    def __init__(self, claude=True, team=True, codex=True, agy=True, gh=True, duet=None):
         self.dir = tempfile.mkdtemp()
         self.bin = os.path.join(self.dir, "bin")
         os.makedirs(self.bin)
-        # The dashboard's own two logins, made with CLAUDE_CONFIG_DIR=~/.claude-personal and ~/.claude-metu.
+        # The dashboard's own two logins, made with CLAUDE_CONFIG_DIR=~/.claude-personal and ~/.claude-team.
         for wanted, folder, token, service in [(claude, ".claude-personal", "FAKE-CLAUDE", "Claude plan"),
-                                               (metu, ".claude-metu", "FAKE-METU", "Claude METU")]:
+                                               (team, ".claude-team", "FAKE-TEAM", "Claude Team")]:
             if wanted:
                 self.write_login(folder, token, service)
-        # The dashboard's own two Codex logins, made with CODEX_HOME=~/.codex-personal and ~/.codex-metu.
+        # The dashboard's own two Codex logins, made with CODEX_HOME=~/.codex-personal and ~/.codex-team.
         if codex:
             self.fake_codex({".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE),
-                             ".codex-metu": codex_reply("Codex METU", CODEX_METU_FIXTURE)})
+                             ".codex-team": codex_reply("Codex Team", CODEX_TEAM_FIXTURE)})
         if agy:
             self._write_bin("agy", FAKE_AGY.replace("PYTHON", sys.executable).replace("RESULT", repr(AGY_FIXTURE)))
         if gh:
@@ -524,7 +522,7 @@ class Home:
 def fake_fetch(url, headers):
     """Stands in for the network. Asserts each request is the one the real service expects."""
     if url == guts.CLAUDE_USAGE_URL:
-        plans = {"Bearer FAKE-CLAUDE": CLAUDE_FIXTURE, "Bearer FAKE-METU": METU_FIXTURE}
+        plans = {"Bearer FAKE-CLAUDE": CLAUDE_FIXTURE, "Bearer FAKE-TEAM": TEAM_FIXTURE}
         assert headers["Authorization"] in plans, headers
         assert headers["anthropic-beta"] == "oauth-2025-04-20", headers
         return plans[headers["Authorization"]]
@@ -751,37 +749,37 @@ class ClaudeQuals(unittest.TestCase):
 
     def test_each_login_has_its_own_card(self):
         """Replicata: HOME holds the logins made with CLAUDE_CONFIG_DIR=~/.claude-personal and
-        ~/.claude-metu, and the usage endpoint answers each token with its own plan.
-        Expectata: the Claude plan card shows the personal login's week (58%) and the Claude METU card
-        shows METU's (0.7%).
+        ~/.claude-team, and the usage endpoint answers each token with its own plan.
+        Expectata: the Claude plan card shows the personal login's week (58%) and the Claude Team card
+        shows Team's (0.7%).
         Resultata if red: one account's numbers appear under both names, hiding the other account's quota."""
         with Home().env(), mock.patch.object(guts, "fetch_json", fake_fetch):
-            cards = {s: guts.readers()[s]() for s in ("Claude plan", "Claude METU")}
+            cards = {s: guts.readers()[s]() for s in ("Claude plan", "Claude Team")}
         self.assertEqual({s: (c.error, by_name(c)["seven_day"].used_pct) for s, c in cards.items()},
-                         {"Claude plan": (None, 58.0), "Claude METU": (None, 0.7)})
+                         {"Claude plan": (None, 58.0), "Claude Team": (None, 0.7)})
 
     def test_missing_login_names_its_folder_and_spares_the_other(self):
-        """Replicata: the personal login exists but ~/.claude-metu holds none.
-        Expectata: only the Claude METU card fails, and its error names the METU folder's credentials file.
+        """Replicata: the personal login exists but ~/.claude-team holds none.
+        Expectata: only the Claude Team card fails, and its error names the Team folder's credentials file.
         Resultata if red: one missing login blanks both Claude rows, or the error doesn't say which login to fix."""
-        with Home(metu=False).env(), mock.patch.object(guts, "fetch_json", fake_fetch):
-            plan, metu = guts.readers()["Claude plan"](), guts.readers()["Claude METU"]()
+        with Home(team=False).env(), mock.patch.object(guts, "fetch_json", fake_fetch):
+            plan, team = guts.readers()["Claude plan"](), guts.readers()["Claude Team"]()
         self.assertIsNone(plan.error)
-        self.assertIn(os.path.join(".claude-metu", ".credentials.json"), metu.error)
+        self.assertIn(os.path.join(".claude-team", ".credentials.json"), team.error)
 
     def test_login_of_another_organization_is_an_error_card(self):
-        """Replicata: the personal folder's login belongs to the METU Atlas Group (the browser sign-in
-        picked the wrong organization), and the usage endpoint answers its token with METU's plan.
-        Expectata: the Claude plan card is an error with no windows. The Claude METU card reads METU's 0.7%.
-        Resultata if red: METU's numbers appear under the personal plan's labels, as reported on Dec 16,
+        """Replicata: the personal folder's login belongs to the Team organization (the browser sign-in
+        picked the wrong organization), and the usage endpoint answers its token with Team's plan.
+        Expectata: the Claude plan card is an error with no windows. The Claude Team card reads Team's 0.7%.
+        Resultata if red: Team's numbers appear under the personal plan's labels, as reported on Dec 16,
         when both accounts' non-Fable rows showed the same percentage."""
         h = Home(claude=False)
-        h.write_login(".claude-personal", "FAKE-METU", "Claude METU")
+        h.write_login(".claude-personal", "FAKE-TEAM", "Claude Team")
         with h.env(), mock.patch.object(guts, "fetch_json", fake_fetch):
-            plan, metu = guts.readers()["Claude plan"](), guts.readers()["Claude METU"]()
+            plan, team = guts.readers()["Claude plan"](), guts.readers()["Claude Team"]()
         self.assertTrue(plan.error)
         self.assertEqual(plan.windows, [])
-        self.assertEqual((metu.error, by_name(metu)["seven_day"].used_pct), (None, 0.7))
+        self.assertEqual((team.error, by_name(team)["seven_day"].used_pct), (None, 0.7))
 
     def test_login_goes_out_and_a_refusal_comes_back(self):
         """Replicata: ask a server for JSON with the right login, then with a wrong one.
@@ -826,7 +824,7 @@ class ClaudeQuals(unittest.TestCase):
         Resultata if red: a row reads the other account's login, VS Code's own, or finds no login at all."""
         items = []
         orgs = {"Claude Code-credentials-b3dbe950": guts.CLAUDE_LOGINS["Claude plan"].org,
-                "Claude Code-credentials-00d451fd": guts.CLAUDE_LOGINS["Claude METU"].org}
+                "Claude Code-credentials-00d451fd": guts.CLAUDE_LOGINS["Claude Team"].org}
 
         def security(cmd, **kwargs):
             assert cmd[:2] == ["security", "find-generic-password"], cmd
@@ -834,73 +832,76 @@ class ClaudeQuals(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout=json.dumps(
                 {"claudeAiOauth": {"accessToken": "FAKE-CLAUDE", "expiresAt": FRESH,
                                    "organizationUuid": orgs[items[-1]]}}))
-        # The names depend on this path. Nothing is made there.
+        # The names depend on the paths of the real folders. The personal one has the same name in the samples.
+        # Nothing is made there.
+        real = {"Claude Team": dataclasses.replace(guts.CLAUDE_LOGINS["Claude Team"], config_dir=".claude-metu")}
         with mock.patch.dict(os.environ, {"HOME": "/Users/dreeves"}), mock.patch.object(guts, "login_folder", guts.home), \
+                mock.patch.dict(guts.CLAUDE_LOGINS, real), \
                 mock.patch("platform.system", return_value="Darwin"), \
                 mock.patch.object(guts.subprocess, "run", security), \
                 mock.patch.object(guts, "fetch_json", fake_fetch):
-            cards = [guts.readers()[s]() for s in ("Claude plan", "Claude METU")]
+            cards = [guts.readers()[s]() for s in ("Claude plan", "Claude Team")]
         self.assertEqual([c.error for c in cards], [None, None])
         self.assertEqual(items, ["Claude Code-credentials-b3dbe950", "Claude Code-credentials-00d451fd"])
 
     def test_vs_code_login_is_never_read(self):
-        """Replicata: `/` → Switch account in VS Code puts a METU login in Claude Code's default folder,
+        """Replicata: `/` → Switch account in VS Code puts a Team login in Claude Code's default folder,
         ~/.claude, as on Dec 16. The dashboard's own two logins are as they were.
-        Expectata: both cards read their own logins: the personal week at 58% and METU's at 0.7%.
+        Expectata: both cards read their own logins: the personal week at 58% and Team's at 0.7%.
         Resultata if red: switching accounts in VS Code blanks the personal rows or fills them with
-        METU's numbers."""
+        Team's numbers."""
         h = Home()
-        h.write_login(".claude", "FAKE-METU", "Claude METU")
+        h.write_login(".claude", "FAKE-TEAM", "Claude Team")
         with h.env(), mock.patch.object(guts, "fetch_json", fake_fetch):
-            cards = {s: guts.readers()[s]() for s in ("Claude plan", "Claude METU")}
+            cards = {s: guts.readers()[s]() for s in ("Claude plan", "Claude Team")}
         self.assertEqual({s: (c.error, by_name(c)["seven_day"].used_pct) for s, c in cards.items()},
-                         {"Claude plan": (None, 58.0), "Claude METU": (None, 0.7)})
+                         {"Claude plan": (None, 58.0), "Claude Team": (None, 0.7)})
 
     def test_expired_login_is_refreshed_by_claude_code(self):
-        """Replicata: the METU login's access token expired (they last 8 hours and nothing else uses this
+        """Replicata: the Team login's access token expired (they last 8 hours and nothing else uses this
         login). Claude Code is on PATH and, asked for usage, refreshes the login in its config folder.
-        Expectata: the dashboard asks Claude Code once, with CLAUDE_CONFIG_DIR set to the METU folder,
-        then reads METU's 0.7% with the new token. The personal login, still fresh, costs no run.
-        Resultata if red: the METU rows turn into HTTP 401 errors 8 hours after their last refresh."""
-        h = Home(metu=False)
-        h.write_login(".claude-metu", "EXPIRED", "Claude METU", EXPIRED)
-        exe = h.fake_claude({"accessToken": "FAKE-METU", "expiresAt": FRESH})
+        Expectata: the dashboard asks Claude Code once, with CLAUDE_CONFIG_DIR set to the Team folder,
+        then reads Team's 0.7% with the new token. The personal login, still fresh, costs no run.
+        Resultata if red: the Team rows turn into HTTP 401 errors 8 hours after their last refresh."""
+        h = Home(team=False)
+        h.write_login(".claude-team", "EXPIRED", "Claude Team", EXPIRED)
+        exe = h.fake_claude({"accessToken": "FAKE-TEAM", "expiresAt": FRESH})
         with h.env(), mock.patch.object(guts, "fetch_json", fake_fetch):
-            cards = {s: guts.readers()[s]() for s in ("Claude plan", "Claude METU")}
+            cards = {s: guts.readers()[s]() for s in ("Claude plan", "Claude Team")}
             runs = h.claude_runs()
         self.assertEqual({s: (c.error, by_name(c)["seven_day"].used_pct) for s, c in cards.items()},
-                         {"Claude plan": (None, 58.0), "Claude METU": (None, 0.7)})
-        self.assertEqual(runs, [[exe, os.path.join(h.dir, ".claude-metu")]])
+                         {"Claude plan": (None, 58.0), "Claude Team": (None, 0.7)})
+        self.assertEqual(runs, [[exe, os.path.join(h.dir, ".claude-team")]])
 
     def test_login_claude_code_cannot_refresh_names_its_folder(self):
-        """Replicata: the METU login expired and Claude Code, asked for usage, leaves it expired (the
+        """Replicata: the Team login expired and Claude Code, asked for usage, leaves it expired (the
         whole login has run out and needs a new browser sign-in).
-        Expectata: only the Claude METU card fails, and its error names the METU folder's credentials file.
+        Expectata: only the Claude Team card fails, and its error names the Team folder's credentials file.
         Resultata if red: an HTTP 401 that doesn't say which login to sign in again, or both accounts' rows fail."""
-        h = Home(metu=False)
-        h.write_login(".claude-metu", "EXPIRED", "Claude METU", EXPIRED)
+        h = Home(team=False)
+        h.write_login(".claude-team", "EXPIRED", "Claude Team", EXPIRED)
         h.fake_claude({})
         with h.env(), mock.patch.object(guts, "fetch_json", fake_fetch):
-            plan, metu = guts.readers()["Claude plan"](), guts.readers()["Claude METU"]()
+            plan, team = guts.readers()["Claude plan"](), guts.readers()["Claude Team"]()
         self.assertIsNone(plan.error)
-        self.assertEqual(metu.windows, [])
-        self.assertIn(os.path.join(".claude-metu", ".credentials.json"), metu.error)
+        self.assertEqual(team.windows, [])
+        self.assertIn(os.path.join(".claude-team", ".credentials.json"), team.error)
 
     def test_claude_code_is_found_in_its_vs_code_extension(self):
         """Replicata: `claude` is not on PATH, as on the machine this runs on. The VS Code extension
-        folder holds versions 2.1.99 and 2.1.348 of Claude Code. The METU login has expired.
-        Expectata: the dashboard asks version 2.1.348 to refresh it and reads METU's 0.7%.
+        folder holds versions 2.1.99 and 2.1.348 of Claude Code. The Team login has expired.
+        Expectata: the dashboard asks version 2.1.348 to refresh it and reads Team's 0.7%.
         Resultata if red: with no `claude` on PATH an expired login is never refreshed, or a version left
         behind by an update runs."""
-        h = Home(metu=False)
-        h.write_login(".claude-metu", "EXPIRED", "Claude METU", EXPIRED)
-        old, new = (h.fake_claude({"accessToken": "FAKE-METU", "expiresAt": FRESH}, os.path.join(
+        h = Home(team=False)
+        h.write_login(".claude-team", "EXPIRED", "Claude Team", EXPIRED)
+        old, new = (h.fake_claude({"accessToken": "FAKE-TEAM", "expiresAt": FRESH}, os.path.join(
             ".vscode", "extensions", f"anthropic.claude-code-{v}-darwin-arm64", "resources", "native-binary"))
             for v in ("2.1.99", "2.1.348"))
         with h.env(), mock.patch.object(guts, "fetch_json", fake_fetch):
-            metu = guts.readers()["Claude METU"]()
+            team = guts.readers()["Claude Team"]()
             runs = h.claude_runs()
-        self.assertEqual((metu.error, by_name(metu)["seven_day"].used_pct), (None, 0.7))
+        self.assertEqual((team.error, by_name(team)["seven_day"].used_pct), (None, 0.7))
         self.assertEqual([exe for exe, _ in runs], [new])
 
 
@@ -986,78 +987,78 @@ class CodexQuals(unittest.TestCase):
         self.assertEqual(by_name(c)["168h"].used_pct, 44)
 
     def test_each_codex_login_has_its_own_card(self):
-        """Replicata: HOME holds the logins made with CODEX_HOME=~/.codex-personal and ~/.codex-metu, and
+        """Replicata: HOME holds the logins made with CODEX_HOME=~/.codex-personal and ~/.codex-team, and
         `codex app-server` answers from each folder with that account's limits.
-        Expectata: the OpenAI Codex card shows the personal login's week (44%) and the Codex METU card
-        shows METU's (7%).
+        Expectata: the OpenAI Codex card shows the personal login's week (44%) and the Codex Team card
+        shows Team's (7%).
         Resultata if red: one account's numbers appear under both names, hiding the other account's quota."""
         with Home().env():
-            cards = {s: guts.readers()[s]() for s in ("OpenAI Codex", "Codex METU")}
+            cards = {s: guts.readers()[s]() for s in ("OpenAI Codex", "Codex Team")}
         self.assertEqual({s: (c.error, by_name(c)["168h"].used_pct) for s, c in cards.items()},
-                         {"OpenAI Codex": (None, 44), "Codex METU": (None, 7)})
+                         {"OpenAI Codex": (None, 44), "Codex Team": (None, 7)})
 
     def test_codex_default_folder_is_never_read(self):
-        """Replicata: signing in to METU in the Codex CLI, its VS Code extension or the ChatGPT app puts a
-        METU login in Codex's default folder, ~/.codex. The dashboard's own two folders are as before.
+        """Replicata: signing in to Team in the Codex CLI, its VS Code extension or the ChatGPT app puts a
+        Team login in Codex's default folder, ~/.codex. The dashboard's own two folders are as before.
         Expectata: each card starts `codex` with its own folder as CODEX_HOME, and the personal card still
         shows the personal week (44%).
         Resultata if red: the personal bar follows whichever account Codex was last signed in to, the bug
         reported for Claude on Dec 16."""
         h = Home(codex=False)
-        h.fake_codex({".codex": codex_reply("Codex METU", CODEX_METU_FIXTURE),
+        h.fake_codex({".codex": codex_reply("Codex Team", CODEX_TEAM_FIXTURE),
                       ".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE),
-                      ".codex-metu": codex_reply("Codex METU", CODEX_METU_FIXTURE)})
+                      ".codex-team": codex_reply("Codex Team", CODEX_TEAM_FIXTURE)})
         with h.env():
-            own, metu = guts.readers()["OpenAI Codex"](), guts.readers()["Codex METU"]()
+            own, team = guts.readers()["OpenAI Codex"](), guts.readers()["Codex Team"]()
             runs = h.codex_runs()
-        self.assertEqual(runs, [".codex-personal", ".codex-metu"])
-        self.assertEqual([(c.error, by_name(c)["168h"].used_pct) for c in (own, metu)], [(None, 44), (None, 7)])
+        self.assertEqual(runs, [".codex-personal", ".codex-team"])
+        self.assertEqual([(c.error, by_name(c)["168h"].used_pct) for c in (own, team)], [(None, 44), (None, 7)])
 
     def test_codex_login_of_another_account_is_an_error_card(self):
-        """Replicata: the personal folder's login belongs to the METU account (the browser sign-in picked
-        the wrong one), so its app-server answers with METU's limits and METU's account id.
+        """Replicata: the personal folder's login belongs to the Team account (the browser sign-in picked
+        the wrong one), so its app-server answers with Team's limits and Team's account id.
         Expectata: the OpenAI Codex card is an error with no windows, and the error names the folder to
-        sign in to again. The Codex METU card reads METU's 7%.
-        Resultata if red: METU's numbers appear under the personal bar's label."""
+        sign in to again. The Codex Team card reads Team's 7%.
+        Resultata if red: Team's numbers appear under the personal bar's label."""
         h = Home(codex=False)
-        metu = codex_reply("Codex METU", CODEX_METU_FIXTURE)
-        h.fake_codex({".codex-personal": metu, ".codex-metu": metu})
+        team = codex_reply("Codex Team", CODEX_TEAM_FIXTURE)
+        h.fake_codex({".codex-personal": team, ".codex-team": team})
         with h.env():
-            own, other = guts.readers()["OpenAI Codex"](), guts.readers()["Codex METU"]()
+            own, other = guts.readers()["OpenAI Codex"](), guts.readers()["Codex Team"]()
         self.assertEqual(own.windows, [])
         self.assertIn(os.path.join(h.dir, ".codex-personal"), own.error)
         self.assertEqual((other.error, by_name(other)["168h"].used_pct), (None, 7))
 
     def test_missing_codex_login_folder_is_named_and_spares_the_other(self):
-        """Replicata: ~/.codex-personal holds a login but ~/.codex-metu was never made.
-        Expectata: only the Codex METU card fails, and its error names the missing folder.
+        """Replicata: ~/.codex-personal holds a login but ~/.codex-team was never made.
+        Expectata: only the Codex Team card fails, and its error names the missing folder.
         Resultata if red: one missing login blanks both Codex rows, or the error (codex refuses to start in a
         folder that doesn't exist, and doesn't say why) leaves open which login to make."""
         h = Home(codex=False)
         h.fake_codex({".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
         with h.env():
-            own, metu = guts.readers()["OpenAI Codex"](), guts.readers()["Codex METU"]()
+            own, team = guts.readers()["OpenAI Codex"](), guts.readers()["Codex Team"]()
         self.assertIsNone(own.error)
-        self.assertEqual(metu.windows, [])
-        self.assertIn(os.path.join(h.dir, ".codex-metu"), metu.error)
+        self.assertEqual(team.windows, [])
+        self.assertIn(os.path.join(h.dir, ".codex-team"), team.error)
 
     def test_signed_out_codex_folder_is_named_with_the_app_servers_words(self):
-        """Replicata: ~/.codex-metu exists but holds no login, so its app-server refuses the rate-limits
+        """Replicata: ~/.codex-team exists but holds no login, so its app-server refuses the rate-limits
         question the way codex 0.177.3 did on Dec 16: error -32600, "codex account authentication required
         to read rate limits".
-        Expectata: only the Codex METU card fails. Its error carries the app-server's words and names the
+        Expectata: only the Codex Team card fails. Its error carries the app-server's words and names the
         folder to sign in to.
         Resultata if red: the error doesn't say which of the two logins has lapsed."""
         said = "codex account authentication required to read rate limits"
         h = Home(codex=False)
         h.fake_codex({".codex-personal": codex_reply("OpenAI Codex", CODEX_FIXTURE),
-                      ".codex-metu": {"error": {"code": -32600, "message": said}}})
+                      ".codex-team": {"error": {"code": -32600, "message": said}}})
         with h.env():
-            own, metu = guts.readers()["OpenAI Codex"](), guts.readers()["Codex METU"]()
+            own, team = guts.readers()["OpenAI Codex"](), guts.readers()["Codex Team"]()
         self.assertIsNone(own.error)
-        self.assertEqual(metu.windows, [])
-        self.assertIn(said, metu.error)
-        self.assertIn(os.path.join(h.dir, ".codex-metu"), metu.error)
+        self.assertEqual(team.windows, [])
+        self.assertIn(said, team.error)
+        self.assertIn(os.path.join(h.dir, ".codex-team"), team.error)
 
     def test_no_silent_fallback_to_session_logs(self):
         """Replicata: no codex on PATH, but an old session log with rate limits exists.
@@ -1683,39 +1684,39 @@ class OutputQuals(unittest.TestCase):
         self.assertNotIn('class="fable-limit"', row)
 
     def test_each_claude_login_gets_its_own_split_bars(self):
-        """Replicata: the personal plan has used 9% of its week and 16% of Fable; METU 20% and 30%.
-        Expectata: two METU bars named apart from the personal plan's: non-Fable at 20 − 30 / 2 = 5.0%
+        """Replicata: the personal plan has used 9% of its week and 16% of Fable; Team 20% and 30%.
+        Expectata: two Team bars named apart from the personal plan's: non-Fable at 20 − 30 / 2 = 5.0%
         with the Fable bracket, and Fable at 30.0%. The personal bars stay at 1.0% and 16.0%.
-        Resultata if red: METU's weekly total shows as its non-Fable use (20%), or METU's bars are missing
+        Resultata if red: Team's weekly total shows as its non-Fable use (20%), or Team's bars are missing
         or share the personal plan's names."""
-        page = guts.html_page([self.claude_card("Claude plan", 9, 16), self.claude_card("Claude METU", 20, 30)], at=NOW)
-        plan, metu = self.service_rows(page, "Claude plan"), self.service_rows(page, "Claude METU")
+        page = guts.html_page([self.claude_card("Claude plan", 9, 16), self.claude_card("Claude Team", 20, 30)], at=NOW)
+        plan, team = self.service_rows(page, "Claude plan"), self.service_rows(page, "Claude Team")
         self.assertEqual(sorted(plan), sorted([NON_FABLE, "Claude Fable"]))
-        self.assertEqual(len(metu), 2)
-        self.assertFalse(plan.keys() & metu.keys())
-        [other] = [row for row in metu.values() if 'class="fable-limit"' in row]
-        [fable] = [row for row in metu.values() if 'class="fable-limit"' not in row]
+        self.assertEqual(len(team), 2)
+        self.assertFalse(plan.keys() & team.keys())
+        [other] = [row for row in team.values() if 'class="fable-limit"' in row]
+        [fable] = [row for row in team.values() if 'class="fable-limit"' not in row]
         self.assertIn(">5.0%<", other)
         self.assertIn(">30.0%<", fable)
         self.assertIn(">1.0%<", plan[NON_FABLE])
         self.assertIn(">16.0%<", plan["Claude Fable"])
 
     def test_claude_login_keeps_its_own_names_when_failed_or_unsplit(self):
-        """Replicata: METU's fetch fails; separately, METU reports a weekly total with no Fable limit.
-        Expectata: the failure marks METU's two bars, named as when it succeeds; the lone total is one
+        """Replicata: Team's fetch fails; separately, Team reports a weekly total with no Fable limit.
+        Expectata: the failure marks Team's two bars, named as when it succeeds; the lone total is one
         bar named apart from all four split bars.
-        Resultata if red: a failed or unsplit METU bar borrows the personal plan's name or the bare
+        Resultata if red: a failed or unsplit Team bar borrows the personal plan's name or the bare
         service name, so it can't be told apart."""
-        split = self.service_rows(guts.html_page([self.claude_card("Claude METU", 20, 30)], at=NOW), "Claude METU")
-        failed = self.service_rows(guts.html_page([guts.Card("Claude METU", [], NOW, error="HTTP 401")], at=NOW),
-                                   "Claude METU")
+        split = self.service_rows(guts.html_page([self.claude_card("Claude Team", 20, 30)], at=NOW), "Claude Team")
+        failed = self.service_rows(guts.html_page([guts.Card("Claude Team", [], NOW, error="HTTP 401")], at=NOW),
+                                   "Claude Team")
         self.assertEqual(sorted(failed), sorted(split))
         windows, _ = guts.parse_claude({"seven_day": {"utilization": 10, "utilization_precise": 10, "resets_at": iso(84)},
                                         "limits": None})
-        plan, metu = (self.service_rows(guts.html_page([guts.Card(s, windows, NOW)], at=NOW), s)
-                      for s in ("Claude plan", "Claude METU"))
-        self.assertEqual(len(metu), 1)
-        self.assertFalse(metu.keys() & (split.keys() | plan.keys() | {NON_FABLE, "Claude Fable"}))
+        plan, team = (self.service_rows(guts.html_page([guts.Card(s, windows, NOW)], at=NOW), s)
+                      for s in ("Claude plan", "Claude Team"))
+        self.assertEqual(len(team), 1)
+        self.assertFalse(team.keys() & (split.keys() | plan.keys() | {NON_FABLE, "Claude Fable"}))
 
     @staticmethod
     def codex_week(service, used):
@@ -1723,33 +1724,33 @@ class OutputQuals(unittest.TestCase):
         return guts.Card(service, [guts.Window("168h", used, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)], NOW)
 
     def test_each_codex_login_gets_its_own_bar(self):
-        """Replicata: the personal Codex week is 44% used and METU's 7%; separately, METU's read fails.
+        """Replicata: the personal Codex week is 44% used and Team's 7%; separately, Team's read fails.
         Expectata: one bar per login, named apart, each with its own whole-number percentage. The failed
         read marks a bar of the same name as the successful one.
-        Resultata if red: METU's bar is missing, shares the personal bar's name, or goes by its raw window
+        Resultata if red: Team's bar is missing, shares the personal bar's name, or goes by its raw window
         name (168h), so the two accounts can't be told apart."""
-        page = guts.html_page([self.codex_week("OpenAI Codex", 44), self.codex_week("Codex METU", 7)], at=NOW)
-        own, metu = self.service_rows(page, "OpenAI Codex"), self.service_rows(page, "Codex METU")
+        page = guts.html_page([self.codex_week("OpenAI Codex", 44), self.codex_week("Codex Team", 7)], at=NOW)
+        own, team = self.service_rows(page, "OpenAI Codex"), self.service_rows(page, "Codex Team")
         self.assertEqual(list(own), ["Codex"])
-        [(label, row)] = metu.items()
+        [(label, row)] = team.items()
         self.assertNotIn(label, {"Codex", "168h"})
         self.assertIn(">44%<", own["Codex"])
         self.assertIn(">7%<", row)
-        failed = self.service_rows(guts.html_page([guts.Card("Codex METU", [], NOW, error="HTTP 401")], at=NOW),
-                                   "Codex METU")
+        failed = self.service_rows(guts.html_page([guts.Card("Codex Team", [], NOW, error="HTTP 401")], at=NOW),
+                                   "Codex Team")
         self.assertEqual(list(failed), [label])
 
     def test_codex_accounts_keep_their_own_token_counts(self):
         """Replicata: compare two accounts with very different lifetime totals, one missing daily usage.
-        Expectata: METU leads on quota pace, each token total stays attached to its own account.
+        Expectata: Team leads on quota pace, each token total stays attached to its own account.
         Resultata if red: one login inherits another's totals or a lifetime count becomes a quota."""
-        own, metu = self.codex_week("OpenAI Codex", 50), self.codex_week("Codex METU", 40)
+        own, team = self.codex_week("OpenAI Codex", 50), self.codex_week("Codex Team", 40)
         own.tokens = guts.TokenUsage(123456789, {NOW.date() - dt.timedelta(days=1): 12345,
                                                  NOW.date() - dt.timedelta(days=7): 30,
                                                  NOW.date() - dt.timedelta(days=8): 40, NOW.date(): 50})
-        metu.tokens = guts.TokenUsage(0, None)
-        page = guts.html_page([own, metu], at=NOW)
-        [label] = self.service_rows(page, "Codex METU")
+        team.tokens = guts.TokenUsage(0, None)
+        page = guts.html_page([own, team], at=NOW)
+        [label] = self.service_rows(page, "Codex Team")
         self.assertEqual(list(self.rows(page)), [label, "Codex"])
         footer = page[page.index("<footer"):page.index("<script>")]
         counts = dict(re.findall(r'<tr[^>]*><th[^>]*>([^<]+)</th>(.*?)</tr>', footer))
@@ -1875,20 +1876,20 @@ class OutputQuals(unittest.TestCase):
 
     def test_imminent_window_outranks_distant_window(self):
         """Replicata: a half-finished week (50% left, 3.5d) vs a behind-pace month (60% left, 15d),
-        plus live-shaped Gemini (91.21% used, 19.8h left) vs METU Fable (7.4% used, 5.65d left) vs
+        plus live-shaped Gemini (91.21% used, 19.8h left) vs Team Fable (7.4% used, 5.65d left) vs
         Copilot (0.6% used, 12.8d left of 31d).
         Expectata: urgency (dp/dt = pace / days_left) ranks shorter remaining deadlines higher when
-        pace escalates faster: week beats distant month, and Gemini beats METU Fable beats Copilot.
+        pace escalates faster: week beats distant month, and Gemini beats Team Fable beats Copilot.
         Resultata if red: scale-free pace buries <24h resets beneath distant multi-day windows."""
         week = guts.Window("week", 50, NOW + dt.timedelta(days=3.5), duration_s=7 * 86400)
         month = guts.Window("month", 40, NOW + dt.timedelta(days=15), duration_s=30 * 86400)
         ranked, _ = guts.priority_rows([guts.Card("plan", [month, week], NOW)], NOW)
         self.assertEqual(ranked[0].window.name, week.name)
         gemini = guts.Window("gemini", 91.21, NOW + dt.timedelta(hours=19.83), duration_s=7 * 86400)
-        metu = guts.Window("metu", 7.4, NOW + dt.timedelta(days=5.65), duration_s=7 * 86400)
+        team = guts.Window("team", 7.4, NOW + dt.timedelta(days=5.65), duration_s=7 * 86400)
         copilot = guts.Window("copilot", 0.6, NOW + dt.timedelta(days=12.82), duration_s=31 * 86400)
-        ranked2, _ = guts.priority_rows([guts.Card("plan", [copilot, metu, gemini], NOW)], NOW)
-        self.assertEqual([r.window.name for r in ranked2], ["gemini", "metu", "copilot"])
+        ranked2, _ = guts.priority_rows([guts.Card("plan", [copilot, team, gemini], NOW)], NOW)
+        self.assertEqual([r.window.name for r in ranked2], ["gemini", "team", "copilot"])
 
     def test_count_refresh_changes_only_tokens(self):
         """Replicata: attach a new token reading to a half-spent Codex week alongside a Copilot month.
@@ -2027,7 +2028,7 @@ class OutputQuals(unittest.TestCase):
         Resultata if red: idle timer lacks copy/tooltip, or reset_tip is ignored."""
         future = guts.Window("168h", 20, NOW + dt.timedelta(hours=5), duration_s=7 * 86400)
         past = guts.Window("168h", 0, NOW - dt.timedelta(hours=3), duration_s=7 * 86400)
-        page = guts.html_page([guts.Card("OpenAI Codex", [future], NOW), guts.Card("Codex METU", [past], NOW)], at=NOW)
+        page = guts.html_page([guts.Card("OpenAI Codex", [future], NOW), guts.Card("Codex Team", [past], NOW)], at=NOW)
 
         def shown(page):
             """Each row's countdown and its tooltip, as the page's script leaves them."""
@@ -2039,7 +2040,7 @@ class OutputQuals(unittest.TestCase):
             return json.loads(html.unescape(re.search("<output>(.*?)</output>", dom, re.S)[1]))
 
         self.assertEqual(shown(page), {
-            "METU Codex": [f'−3h\u2009\u20070m\u2009\u20070s {guts.L["idle_suffix"]}'.rstrip(), reset_tooltip(past.resets_at, "idle_tip")],
+            "Team Codex": [f'−3h\u2009\u20070m\u2009\u20070s {guts.L["idle_suffix"]}'.rstrip(), reset_tooltip(past.resets_at, "idle_tip")],
             "Codex": [f'5h\u2009\u20070m\u2009\u20070s {guts.L["reset_suffix"]}'.rstrip(), reset_tooltip(future.resets_at, "reset_tip")]})
         with mock.patch.dict(guts.L, {"reset_tip": ""}):
             bare = shown(guts.html_page([guts.Card("OpenAI Codex", [future], NOW)], at=NOW))["Codex"]
@@ -2049,22 +2050,22 @@ class OutputQuals(unittest.TestCase):
         self.assertEqual(custom[1], f"{guts.local(future.resets_at)}\nCustom reset note.")
 
     def test_active_services_highlights_signed_in_multi_account_rows(self):
-        """Replicata: Claude Code's login in ~/.claude is Claude plan's and Codex's in ~/.codex/auth.json is Codex METU's.
-        ~/.claude.json, where Claude Code caches its account's profile, still names METU, as it does after a switch
+        """Replicata: Claude Code's login in ~/.claude is Claude plan's and Codex's in ~/.codex/auth.json is Codex Team's.
+        ~/.claude.json, where Claude Code caches its account's profile, still names Team, as it does after a switch
         until Claude Code next starts.
-        Expectata: active_services() returns {'Claude plan', 'Codex METU'}; draw_dashboard() adds is-active
-        only to Claude Fable, Claude non-Fable and METU Codex (not inactive siblings or single-account providers);
+        Expectata: active_services() returns {'Claude plan', 'Codex Team'}; draw_dashboard() adds is-active
+        only to Claude Fable, Claude non-Fable and Team Codex (not inactive siblings or single-account providers);
         a corrupt login fails loudly instead of silently swallowing JSON errors.
         Resultata if red: wrong rows are highlighted, single-account rows get highlighted, or errors vanish."""
         h = Home(duet={"used_usd": 100, "limit_usd": 500, "updated": NOW.isoformat()})
         h.write_login(".claude", "FAKE-CLAUDE", "Claude plan")
         with open(os.path.join(h.dir, ".claude.json"), "w", encoding="utf-8") as f:
-            json.dump({"oauthAccount": {"organizationUuid": guts.CLAUDE_LOGINS["Claude METU"].org}}, f)
+            json.dump({"oauthAccount": {"organizationUuid": guts.CLAUDE_LOGINS["Claude Team"].org}}, f)
         os.makedirs(os.path.join(h.dir, ".codex"), exist_ok=True)
         with open(os.path.join(h.dir, ".codex", "auth.json"), "w", encoding="utf-8") as f:
-            json.dump({"tokens": {"account_id": guts.CODEX_LOGINS["Codex METU"].account}}, f)
+            json.dump({"tokens": {"account_id": guts.CODEX_LOGINS["Codex Team"].account}}, f)
         with h.env(), mock.patch.object(guts, "fetch_json", lambda u, hdr: CLAUDE_FIXTURE):
-            self.assertEqual(guts.active_services(), {"Claude plan", "Codex METU"})
+            self.assertEqual(guts.active_services(), {"Claude plan", "Codex Team"})
             page = guts.draw_dashboard([read() for read in guts.readers().values()])
             with open(os.path.join(h.dir, ".claude", ".credentials.json"), "w", encoding="utf-8") as f:
                 f.write("{bad json")
@@ -2072,7 +2073,7 @@ class OutputQuals(unittest.TestCase):
                 guts.active_services()
         rows = self.rows(page)
         active = {label for label, html_row in rows.items() if re.match(r'[^"]*is-active', html_row)}
-        self.assertEqual(active, {"Claude Fable", NON_FABLE, "METU Codex"})
+        self.assertEqual(active, {"Claude Fable", NON_FABLE, "Team Codex"})
 
     def test_age_and_solid_tick_belong_to_the_reading(self):
         """Replicata: redraw a minute and three seconds after a 2-hour reading at halfway.
@@ -2197,7 +2198,7 @@ class OutputQuals(unittest.TestCase):
         Expectata: a five-hour bar still has an outline and shows how much is used, a triangle is still a triangle, and the
         switch that can be clicked has an edge like the other pills.
         Resultata if red: the thin bar is invisible, or both triangles are the same square, or the switch is loose text."""
-        card = guts.Card("Claude METU", guts.parse_claude(CLAUDE_FIXTURE)[0], NOW)
+        card = guts.Card("Claude Team", guts.parse_claude(CLAUDE_FIXTURE)[0], NOW)
         page = guts.html_page([card], at=NOW).replace("</body>", """<output></output><script>
           const [thin, used, mark, live] = [['.burst i'], ['.burst i', '::before'], ['summary', '::before'], ['button.switch']].map(
             ([s, part]) => getComputedStyle(document.querySelector(s), part));
@@ -2227,7 +2228,7 @@ class OutputQuals(unittest.TestCase):
         Resultata if red: some of the page's own colors are left, in the text of all places."""
         failed = guts.Card("Claude plan", [guts.Window("seven_day", 60, NOW + dt.timedelta(days=2), 7 * 86400)], NOW, error="HTTP 500")
         untimed = guts.Card("Claude Duet", [guts.Window("credit", 43.9, None)], NOW)
-        page = guts.html_page([self.codex_week("OpenAI Codex", 40), self.codex_week("Codex METU", 100), failed, untimed], at=NOW)
+        page = guts.html_page([self.codex_week("OpenAI Codex", 40), self.codex_week("Codex Team", 100), failed, untimed], at=NOW)
         page = page.replace("</body>", """<output></output><script>
           const canvas = document.createElement('canvas').getContext('2d');
           const drawn = color => {
@@ -2356,10 +2357,9 @@ class OutputQuals(unittest.TestCase):
             "Antigravity Opus/GPT": "--c-purple",
             "Claude Duet": "--c-yellow",
             "Copilot": "--c-teal",
-            # See README about generalizing these and not hardcoding them (see also CLAUDE_LOGINS and CODEX_LOGINS in guts.py).
-            "METU Fable": "--c-orange",
-            "METU non-Fable": "--c-pink",
-            "METU Codex": "--c-blue",
+            "Team Fable": "--c-orange",
+            "Team non-Fable": "--c-pink",
+            "Team Codex": "--c-blue",
         }
         for label, var in expected_models.items():
             self.assertRegex(
@@ -2406,7 +2406,7 @@ class OutputQuals(unittest.TestCase):
         # The graph of waste lists every account whose quota expires. Nothing has gone to waste yet. Dates have a year there.
         foot = VisibleText()
         foot.feed("<body>" + re.search('<section class="trend waste".*?</section>', dom, re.S)[0])
-        accounts = ["Claude", "METU", "Codex", "METU Codex", "Gemini", "Antigravity Opus/GPT", "Copilot"]
+        accounts = ["Claude", "Team", "Codex", "Team Codex", "Gemini", "Antigravity Opus/GPT", "Copilot"]
         dates = [text for text in foot.texts if re.fullmatch(r"\d\d/\d\d/\d{4}( \d\d:\d\d)?", text)]
         self.assertEqual(len(dates), 3)
         nothing = "0.00"
@@ -2426,7 +2426,7 @@ class OutputQuals(unittest.TestCase):
             vt.texts.remove(pill)
         percentages = {NON_FABLE: "22.0%", "Claude Fable": "72.0%", "Codex": "44%", "Gemini": "75.00%",
                        "Antigravity Opus/GPT": "30.00%", "Copilot": "0.6%", "Claude Duet": "43.80%",
-                       "METU non-Fable": "22.0%", "METU Fable": "72.0%", "METU Codex": "7%"}
+                       "Team non-Fable": "22.0%", "Team Fable": "72.0%", "Team Codex": "7%"}
         for label, pct in percentages.items():
             self.assertIn(f">{pct}<", rows[label])
             vt.texts.remove(pct)

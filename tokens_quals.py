@@ -18,17 +18,17 @@ class TokenQuals(unittest.TestCase):
         """Replicata: request both Codex cards, one with sparse daily buckets and one with none.
         Expectata: one app-server per account, its own lifetime and exact dates including a zero.
         Resultata if red: no tokens, mixed accounts, lost precision, or synthetic dates."""
-        from quals import Home, codex_reply, CODEX_FIXTURE, CODEX_METU_FIXTURE
+        from quals import Home, codex_reply, CODEX_FIXTURE, CODEX_TEAM_FIXTURE
         h = Home(codex=False)
         own = usage(2**53 + 1, [{"startDate": "2026-12-10", "tokens": 333},
                                 {"startDate": "2026-12-14", "tokens": 0}])
         h.fake_codex({
             ".codex-personal": dict(codex_reply("OpenAI Codex", CODEX_FIXTURE), usage={"result": own}),
-            ".codex-metu": dict(codex_reply("Codex METU", CODEX_METU_FIXTURE), usage={"result": usage(0, [])}),
+            ".codex-team": dict(codex_reply("Codex Team", CODEX_TEAM_FIXTURE), usage={"result": usage(0, [])}),
         })
         with h.env():
-            a, b = (guts.codex_card(s) for s in ("OpenAI Codex", "Codex METU"))
-            self.assertEqual(h.codex_runs(), [".codex-personal", ".codex-metu"])
+            a, b = (guts.codex_card(s) for s in ("OpenAI Codex", "Codex Team"))
+            self.assertEqual(h.codex_runs(), [".codex-personal", ".codex-team"])
         self.assertEqual((a.error, b.error, a.tokens.error, b.tokens.error), (None, None, None, None))
         self.assertEqual((a.tokens.lifetime, b.tokens.lifetime), (2**53 + 1, 0))
         self.assertEqual(a.tokens.daily, {dt.date(2026, 12, 10): 333, dt.date(2026, 12, 14): 0})

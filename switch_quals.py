@@ -199,55 +199,55 @@ class Keychain:
 
 class SwitchQuals(unittest.TestCase):
     def test_macos_switch_refreshes_a_parked_login_whose_folder_was_never_made(self):
-        """Replicata: on macOS, Claude Code is signed in to METU, in the Keychain item of its default
+        """Replicata: on macOS, Claude Code is signed in to Team, in the Keychain item of its default
         folder. The personal login is parked in the Keychain item of its parking folder, with an access
         token that expired hours ago, as a parked login's has after 8 hours. The parking folder itself
         was never made on disk. Switch to the personal account.
         Expectata: Claude Code refreshes the parked login in its parking folder, the default item then
-        holds that refreshed personal login, METU's login is in the item of METU's parking folder, and
+        holds that refreshed personal login, Team's login is in the item of Team's parking folder, and
         the personal parking item is gone.
         Resultata if red: on a Mac, switching to a login parked for more than 8 hours fails, because
         there is no folder to run Claude Code in."""
         h = Home()
         h._write_bin("claude", "#!/bin/sh\n")
         chain = Keychain(h.dir)
-        chain.items["Claude Code-credentials"] = json.dumps(claude_content("Claude METU", "ACTIVE-METU"))
+        chain.items["Claude Code-credentials"] = json.dumps(claude_content("Claude Team", "ACTIVE-TEAM"))
         chain.items[chain.item(".claude-personal-parked")] = json.dumps(
             claude_content("Claude plan", "PARKED-PERSONAL", EXPIRED))
         with chain.env(h):
             switch("Claude plan")
         self.assertEqual(chain.runs, [("refresh", ".claude-personal-parked")])
         self.assertEqual(chain.tokens(), {"Claude Code-credentials": "REFRESHED",
-                                          chain.item(".claude-metu-parked"): "ACTIVE-METU"})
+                                          chain.item(".claude-team-parked"): "ACTIVE-TEAM"})
 
     def test_macos_first_switch_signs_in_beside_the_login_in_use(self):
-        """Replicata: on macOS, Claude Code is signed in to METU and nothing is parked. Switch to the personal account and
+        """Replicata: on macOS, Claude Code is signed in to Team and nothing is parked. Switch to the personal account and
         sign in in the browser.
         Expectata: one sign-in, in the personal account's parking folder, which didn't exist. Claude Code's own item then
-        holds the new personal login, METU's login is parked, and no third item is left.
-        Resultata if red: on a Mac the first switch fails, or the sign-in overwrites METU's login."""
+        holds the new personal login, Team's login is parked, and no third item is left.
+        Resultata if red: on a Mac the first switch fails, or the sign-in overwrites Team's login."""
         h = Home()
         chain = Keychain(h.dir)
-        chain.items["Claude Code-credentials"] = json.dumps(claude_content("Claude METU", "ACTIVE-METU"))
+        chain.items["Claude Code-credentials"] = json.dumps(claude_content("Claude Team", "ACTIVE-TEAM"))
         with chain.env(h):
             switch("Claude plan")
         self.assertEqual(chain.runs, [("sign-in", ".claude-personal-parked")])
         self.assertEqual(chain.tokens(), {"Claude Code-credentials": "SIGNED-IN",
-                                          chain.item(".claude-metu-parked"): "ACTIVE-METU"})
+                                          chain.item(".claude-team-parked"): "ACTIVE-TEAM"})
 
     def test_macos_slot_too_long_to_write_is_left_alone(self):
-        """Replicata: on macOS, Claude Code is signed in to METU, and its Keychain item also holds 3 KB of an
+        """Replicata: on macOS, Claude Code is signed in to Team, and its Keychain item also holds 3 KB of an
         MCP server's tokens. The personal login is parked. Switch to the personal account. (`security -i`
         cuts a command at 4,096 characters. On Dec 21 a longer one failed and left cut-off hex in a scratch
         item.)
-        Expectata: the switch fails loudly. Claude Code's item still holds METU's login and the MCP tokens,
+        Expectata: the switch fails loudly. Claude Code's item still holds Team's login and the MCP tokens,
         the personal login is still parked, and there is no third item.
         Resultata if red: Claude Code's item is overwritten with garbage. It is signed out, the MCP tokens
-        are gone, and every later switch fails on the unreadable item. Or a second copy of METU's login is left behind,
+        are gone, and every later switch fails on the unreadable item. Or a second copy of Team's login is left behind,
         which stops working at the first refresh and later gets in the way of a new sign-in."""
         h = Home()
         chain = Keychain(h.dir)
-        before = {"Claude Code-credentials": json.dumps(claude_content("Claude METU", "A", mcpOAuth={"server": "x" * 3000})),
+        before = {"Claude Code-credentials": json.dumps(claude_content("Claude Team", "A", mcpOAuth={"server": "x" * 3000})),
                   chain.item(".claude-personal-parked"): json.dumps(claude_content("Claude plan", "P"))}
         chain.items.update(before)
         with chain.env(h), self.assertRaises(AssertionError):
@@ -269,14 +269,14 @@ class SwitchQuals(unittest.TestCase):
         self.assertIn("security find-generic-password: 36", said.getvalue())
 
     def test_macos_refusal_to_read_is_not_a_signed_out_tool(self):
-        """Replicata: on macOS, Claude Code is signed in to METU and the personal login is parked. The Keychain refuses
+        """Replicata: on macOS, Claude Code is signed in to Team and the personal login is parked. The Keychain refuses
         to read Claude Code's item: `security` exits with 36, as when the Keychain is locked and nobody answers its
         prompt. Switch to the personal account.
         Expectata: the switch fails loudly and no item changes.
-        Resultata if red: Claude Code passes for signed out, and METU's login is overwritten and lost."""
+        Resultata if red: Claude Code passes for signed out, and Team's login is overwritten and lost."""
         h = Home()
         chain = Keychain(h.dir)
-        before = {"Claude Code-credentials": json.dumps(claude_content("Claude METU", "ACTIVE-METU")),
+        before = {"Claude Code-credentials": json.dumps(claude_content("Claude Team", "ACTIVE-TEAM")),
                   chain.item(".claude-personal-parked"): json.dumps(claude_content("Claude plan", "PARKED-PERSONAL"))}
         chain.items.update(before)
         chain.refused.add("Claude Code-credentials")
@@ -285,17 +285,17 @@ class SwitchQuals(unittest.TestCase):
         self.assertEqual(chain.items, before)
 
     def test_macos_success_that_did_nothing_is_noticed(self):
-        """Replicata: on macOS, Claude Code is signed in to METU and the personal login is parked. `security` reports
+        """Replicata: on macOS, Claude Code is signed in to Team and the personal login is parked. `security` reports
         success for a write that it didn't make. Switch to the personal account. Start over, this time with a delete
         that it didn't make.
         Expectata: the switch fails loudly both times. After the lost write, both logins are where they were.
-        Resultata if red: METU's login is overwritten though it was never parked. Or the personal login stays in two
+        Resultata if red: Team's login is overwritten though it was never parked. Or the personal login stays in two
         places, where the first copy to be refreshed ends the other, and nothing says so."""
         for idle in ("write", "delete"):
             with self.subTest(idle=idle):
                 h = Home()
                 chain = Keychain(h.dir)
-                before = {"Claude Code-credentials": json.dumps(claude_content("Claude METU", "ACTIVE-METU")),
+                before = {"Claude Code-credentials": json.dumps(claude_content("Claude Team", "ACTIVE-TEAM")),
                           chain.item(".claude-personal-parked"): json.dumps(claude_content("Claude plan", "PARKED-PERSONAL"))}
                 chain.items.update(before)
                 chain.idle.add(idle)
@@ -305,38 +305,38 @@ class SwitchQuals(unittest.TestCase):
                     "write": before, "delete": {name: before[chain.item(".claude-personal-parked")] for name in before}}[idle])
 
     def test_missing_program_changes_nothing(self):
-        """Replicata: Claude Code and Codex are signed in to METU, and no personal login is parked for
+        """Replicata: Claude Code and Codex are signed in to Team, and no personal login is parked for
         either, so a switch needs a browser sign-in. Neither program can be found: `claude` is not on PATH
         and has no VS Code extension folder, and `codex` is not on PATH. Switch each to the personal account.
-        Expectata: both switches fail loudly and both tools stay signed in to METU.
+        Expectata: both switches fail loudly and both tools stay signed in to Team.
         Resultata if red: the click signs the tool out first and only then finds that it can't start a
         sign-in."""
         h = Home(codex=False)
-        metu = claude_login(h, ".claude", "Claude METU", "ACTIVE-METU")
-        codex_metu = codex_login(h, ".codex", "Codex METU", "ACTIVE-METU")
+        team = claude_login(h, ".claude", "Claude Team", "ACTIVE-TEAM")
+        codex_team = codex_login(h, ".codex", "Codex Team", "ACTIVE-TEAM")
         with h.env():
             for service in ("Claude plan", "OpenAI Codex"):
                 with self.subTest(service=service), self.assertRaises(AssertionError):
                     switch(service)
             found = stored(h, ".claude"), stored(h, ".codex", "auth.json")
-        self.assertEqual(found, (metu, codex_metu))
+        self.assertEqual(found, (team, codex_team))
 
     def test_login_a_running_session_refreshes_meanwhile_is_parked_as_refreshed(self):
-        """Replicata: Claude Code and Codex are signed in to METU with a session of each running, and both
+        """Replicata: Claude Code and Codex are signed in to Team with a session of each running, and both
         personal logins are parked. Switch each to the personal account. While the dashboard checks the
-        parked login, which can take a minute, the running session refreshes METU's login in the tool's
+        parked login, which can take a minute, the running session refreshes Team's login in the tool's
         own folder.
-        Expectata: the METU login that gets parked is the refreshed one.
+        Expectata: the Team login that gets parked is the refreshed one.
         Resultata if red: the copy from before the refresh is parked. Its refresh token no longer works, so
-        switching back to METU needs a browser sign-in."""
+        switching back to Team needs a browser sign-in."""
         h = Home(codex=False)
-        claude_login(h, ".claude", "Claude METU", "METU-1")
+        claude_login(h, ".claude", "Claude Team", "TEAM-1")
         claude_login(h, ".claude-personal-parked", "Claude plan", "PARKED-PERSONAL", EXPIRED)
-        codex_login(h, ".codex", "Codex METU", "METU-1")
+        codex_login(h, ".codex", "Codex Team", "TEAM-1")
         codex_login(h, ".codex-personal-parked", "OpenAI Codex", "PARKED-PERSONAL")
         h._write_bin("claude", f"""#!{sys.executable}
 import json, os
-for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.environ["HOME"] + "/.claude", "METU-2")):
+for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.environ["HOME"] + "/.claude", "TEAM-2")):
     path = os.path.join(folder, ".credentials.json")
     with open(path) as f:
         login = json.load(f)
@@ -347,50 +347,50 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         h.fake_codex({".codex-personal-parked": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
         real = os.path.join(h.bin, "codex-real")
         os.replace(os.path.join(h.bin, "codex"), real)
-        h._write_bin("codex", f'#!/bin/sh\nsed -i.bak s/METU-1/METU-2/ "$HOME/.codex/auth.json"\nexec "{real}" "$@"\n')
+        h._write_bin("codex", f'#!/bin/sh\nsed -i.bak s/TEAM-1/TEAM-2/ "$HOME/.codex/auth.json"\nexec "{real}" "$@"\n')
         with h.env():
             for service in ("Claude plan", "OpenAI Codex"):
                 switch(service)
-            claude, codex = stored(h, ".claude-metu-parked"), stored(h, ".codex-metu-parked", "auth.json")
+            claude, codex = stored(h, ".claude-team-parked"), stored(h, ".codex-team-parked", "auth.json")
         self.assertEqual((claude["claudeAiOauth"]["refreshToken"], codex["tokens"]["refresh_token"]),
-                         ("R-METU-2", "METU-2"))
+                         ("R-TEAM-2", "TEAM-2"))
 
     def test_login_refreshed_after_it_was_parked_is_not_overwritten(self):
-        """Replicata: Claude Code is signed in to METU with a session running, and the personal login is parked. Switch to
-        the personal account. Right after METU's login was parked, the session refreshes it in Claude Code's own folder,
+        """Replicata: Claude Code is signed in to Team with a session running, and the personal login is parked. Switch to
+        the personal account. Right after Team's login was parked, the session refreshes it in Claude Code's own folder,
         which ends the parked copy. Click again.
         Expectata: the first click fails loudly and leaves the refreshed login in use. The second one parks that.
-        Resultata if red: the switch reports success, but METU's only working login is gone, and switching back takes a
+        Resultata if red: the switch reports success, but Team's only working login is gone, and switching back takes a
         browser sign-in."""
         h = Home()
-        claude_login(h, ".claude", "Claude METU", "METU-1")
+        claude_login(h, ".claude", "Claude Team", "TEAM-1")
         claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
         write, tokens = guts.JsonFile.write, lambda: [(stored(h, f) or {}).get("claudeAiOauth", {}).get("accessToken")
-                                                      for f in (".claude", ".claude-metu-parked", ".claude-personal-parked")]
+                                                      for f in (".claude", ".claude-team-parked", ".claude-personal-parked")]
 
         def write_and_refresh(file, content):
             write(file, content)
-            if "metu-parked" in file.path:
-                claude_login(h, ".claude", "Claude METU", "METU-2")
+            if "team-parked" in file.path:
+                claude_login(h, ".claude", "Claude Team", "TEAM-2")
         with h.env(), mock.patch.object(guts.JsonFile, "write", write_and_refresh):
             with self.assertRaises(AssertionError):
                 switch("Claude plan")
             refused = tokens()
             switch("Claude plan")
-            self.assertEqual((refused[0], refused[2], tokens()), ("METU-2", "PERSONAL", ["PERSONAL", "METU-2", None]))
+            self.assertEqual((refused[0], refused[2], tokens()), ("TEAM-2", "PERSONAL", ["PERSONAL", "TEAM-2", None]))
 
     def test_claude_switch_swaps_the_parked_login_in(self):
-        """Replicata: Claude Code is signed in to METU. Its own folder, ~/.claude, also holds an MCP server's
+        """Replicata: Claude Code is signed in to Team. Its own folder, ~/.claude, also holds an MCP server's
         tokens. The personal account's login is parked. Switch to the personal account.
-        Expectata: Claude Code's folder holds the personal login and still the MCP tokens. METU's login is
-        parked, the personal parking spot is empty, and the page then highlights the personal rows instead of METU's.
-        ~/.claude.json, which Claude Code itself keeps up to date, stays as it was, naming METU.
+        Expectata: Claude Code's folder holds the personal login and still the MCP tokens. Team's login is
+        parked, the personal parking spot is empty, and the page then highlights the personal rows instead of Team's.
+        ~/.claude.json, which Claude Code itself keeps up to date, stays as it was, naming Team.
         Resultata if red: every switch needs a browser sign-in (as before Dec 20), a login is lost, exists
         in two places, the MCP tokens go, or the highlight stays put, as if the click had done nothing."""
         h = Home()
-        metu = claude_login(h, ".claude", "Claude METU", "ACTIVE-METU", mcpOAuth={"server": "kept"})
+        team = claude_login(h, ".claude", "Claude Team", "ACTIVE-TEAM", mcpOAuth={"server": "kept"})
         personal = claude_login(h, ".claude-personal-parked", "Claude plan", "PARKED-PERSONAL")
-        config = json.dumps({"numStartups": 7, "oauthAccount": {"organizationUuid": guts.CLAUDE_LOGINS["Claude METU"].org}})
+        config = json.dumps({"numStartups": 7, "oauthAccount": {"organizationUuid": guts.CLAUDE_LOGINS["Claude Team"].org}})
         Path(h.dir, ".claude.json").write_text(config)
         with h.env(), mock.patch.object(guts, "now", return_value=NOW):
             handler = golemetry.make_handler(cards(), NOW)
@@ -398,47 +398,47 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
             self.assertEqual(click(handler, "Claude plan"), (204, ""))
             after = highlighted(handler)
             active = stored(h, ".claude")
-            parked = stored(h, ".claude-metu-parked"), stored(h, ".claude-personal-parked")
+            parked = stored(h, ".claude-team-parked"), stored(h, ".claude-personal-parked")
             self.assertEqual(Path(h.dir, ".claude.json").read_text(), config)
         self.assertEqual(active, {**personal, "mcpOAuth": {"server": "kept"}})
-        self.assertEqual(parked, ({"claudeAiOauth": metu["claudeAiOauth"]}, None))
-        self.assertEqual((before, after), ({"METU Fable", "METU non-Fable"}, {"Claude Fable", "Claude non-Fable"}))
+        self.assertEqual(parked, ({"claudeAiOauth": team["claudeAiOauth"]}, None))
+        self.assertEqual((before, after), ({"Team Fable", "Team non-Fable"}, {"Claude Fable", "Claude non-Fable"}))
 
     def test_codex_switch_swaps_the_parked_login_in(self):
-        """Replicata: Codex is signed in to METU (~/.codex/auth.json) and the personal account's login is
+        """Replicata: Codex is signed in to Team (~/.codex/auth.json) and the personal account's login is
         parked. Its app-server answers for the personal account when started in the parking folder. Switch
         to the personal account.
-        Expectata: ~/.codex/auth.json is the personal login, METU's login is parked, and the personal
+        Expectata: ~/.codex/auth.json is the personal login, Team's login is parked, and the personal
         parking spot is empty. The parked login was checked with one app-server run in its own folder.
         Resultata if red: every switch needs a browser sign-in, or a login is lost or duplicated."""
         h = Home(codex=False)
         h.fake_codex({".codex-personal-parked": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
-        metu = codex_login(h, ".codex", "Codex METU", "ACTIVE-METU")
+        team = codex_login(h, ".codex", "Codex Team", "ACTIVE-TEAM")
         personal = codex_login(h, ".codex-personal-parked", "OpenAI Codex", "PARKED-PERSONAL")
         with h.env(), mock.patch.object(guts, "now", return_value=NOW):
             handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             self.assertEqual(click(handler, "OpenAI Codex"), (204, ""))
-            found = [stored(h, f, "auth.json") for f in (".codex", ".codex-metu-parked", ".codex-personal-parked")]
+            found = [stored(h, f, "auth.json") for f in (".codex", ".codex-team-parked", ".codex-personal-parked")]
             runs, after = h.codex_runs(), highlighted(handler)
-        self.assertEqual(found, [personal, metu, None])
-        self.assertEqual((runs, before, after), ([".codex-personal-parked"], {"METU Codex"}, {"Codex"}))
+        self.assertEqual(found, [personal, team, None])
+        self.assertEqual((runs, before, after), ([".codex-personal-parked"], {"Team Codex"}, {"Codex"}))
 
     def test_first_switch_signs_in_and_finishes_by_itself(self):
-        """Replicata: Claude Code and Codex are signed in to METU. Claude Code's own folder also holds an MCP server's
+        """Replicata: Claude Code and Codex are signed in to Team. Claude Code's own folder also holds an MCP server's
         tokens. No personal login is parked for either, and the parking folders don't exist. Click the switch on
         each personal row and sign in in the browser.
         Expectata: each sign-in is for the personal account alone (the sign-in page would otherwise offer both, which share
         an email address) and runs in that account's parking folder, which only its owner can look into, while the tool
-        still has METU's login. Then the tool has the new personal login, METU's is parked, the MCP tokens are still there,
+        still has Team's login. Then the tool has the new personal login, Team's is parked, the MCP tokens are still there,
         and the page highlights the personal rows.
         Resultata if red: the tool is signed out until the sign-in is done, or for good if it never is. Or the page
         doesn't notice when it is done, as if the click had done nothing."""
         h = Home(codex=False)
         codex_refusing(h, SIGNED_OUT)
         os.rmdir(os.path.join(h.dir, ".codex-personal-parked"))
-        metu = claude_login(h, ".claude", "Claude METU", "METU", mcpOAuth={"server": "kept"})
-        codex_metu = codex_login(h, ".codex", "Codex METU", "METU")
+        team = claude_login(h, ".claude", "Claude Team", "TEAM", mcpOAuth={"server": "kept"})
+        codex_team = codex_login(h, ".codex", "Codex Team", "TEAM")
         new, codex_new = claude_content("Claude plan", "NEW"), codex_content("OpenAI Codex", "NEW")
         logs = [sign_in_program(h, "claude", new), sign_in_program(h, "codex", codex_new)]
         with h.env(), mock.patch.object(guts, "now", return_value=NOW):
@@ -446,20 +446,20 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
             for service in ("Claude plan", "OpenAI Codex"):
                 self.assertEqual(click(handler, service), (204, ""))
             [[_, claude_args, *claude_seen]], [[_, codex_args, *codex_seen]] = (log() for log in logs)
-            found = [stored(h, f) for f in (".claude", ".claude-metu-parked", ".claude-personal-parked")]
-            codex_found = [stored(h, f, "auth.json") for f in (".codex", ".codex-metu-parked", ".codex-personal-parked")]
+            found = [stored(h, f) for f in (".claude", ".claude-team-parked", ".claude-personal-parked")]
+            codex_found = [stored(h, f, "auth.json") for f in (".codex", ".codex-team-parked", ".codex-personal-parked")]
             marked = highlighted(handler)
             modes = [stat.S_IMODE(os.stat(Path(h.dir, f + "-personal-parked")).st_mode) for f in (".claude", ".codex")]
         self.assertEqual(modes, [0o700] * 2)
-        self.assertEqual((claude_seen, codex_seen), ([".claude-personal-parked", metu], [".codex-personal-parked", codex_metu]))
+        self.assertEqual((claude_seen, codex_seen), ([".claude-personal-parked", team], [".codex-personal-parked", codex_team]))
         self.assertIn(guts.CLAUDE_LOGINS["Claude plan"].org, " ".join(claude_args))
         self.assertIn(guts.CODEX_LOGINS["OpenAI Codex"].account, " ".join(codex_args))
-        self.assertEqual(found, [{**new, "mcpOAuth": {"server": "kept"}}, {"claudeAiOauth": metu["claudeAiOauth"]}, None])
-        self.assertEqual(codex_found, [codex_new, codex_metu, None])
+        self.assertEqual(found, [{**new, "mcpOAuth": {"server": "kept"}}, {"claudeAiOauth": team["claudeAiOauth"]}, None])
+        self.assertEqual(codex_found, [codex_new, codex_team, None])
         self.assertEqual(marked, {"Claude Fable", "Claude non-Fable", "Codex"})
 
     def test_parked_login_that_no_longer_works_is_made_again(self):
-        """Replicata: Claude Code and Codex are signed in to METU. Both personal logins have been parked for more than four
+        """Replicata: Claude Code and Codex are signed in to Team. Both personal logins have been parked for more than four
         weeks and have run out. Claude Code stored its login's end date beside it. ChatGPT refuses the Codex one,
         which codex 0.177.3 reports as an internal error with a 401 in it. Click the switch on each personal row
         and sign in in the browser.
@@ -467,8 +467,8 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         Resultata if red: a switch back after a few weeks fails and has to be repaired in a terminal."""
         h = Home(codex=False)
         codex_refusing(h, RAN_OUT)
-        claude_login(h, ".claude", "Claude METU", "METU")
-        codex_login(h, ".codex", "Codex METU", "METU")
+        claude_login(h, ".claude", "Claude Team", "TEAM")
+        codex_login(h, ".codex", "Codex Team", "TEAM")
         claude_login(h, ".claude-personal-parked", "Claude plan", "OLD", EXPIRED, EXPIRED)
         codex_login(h, ".codex-personal-parked", "OpenAI Codex", "OLD")
         new, codex_new = claude_content("Claude plan", "NEW"), codex_content("OpenAI Codex", "NEW")
@@ -480,13 +480,13 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         self.assertEqual((found, sign_ins), ((new, codex_new), [1, 1]))
 
     def test_codex_sign_in_given_up_once_can_be_done_later(self):
-        """Replicata: Codex is signed in to METU. A sign-in for the personal account was given up, which left its parking
+        """Replicata: Codex is signed in to Team. A sign-in for the personal account was given up, which left its parking
         folder empty. Click the switch on the personal row and sign in this time.
         Expectata: one sign-in, after which Codex has the personal login.
         Resultata if red: a sign-in given up once has to be repaired in a terminal."""
         h = Home(codex=False)
         codex_refusing(h, SIGNED_OUT)
-        codex_login(h, ".codex", "Codex METU", "METU")
+        codex_login(h, ".codex", "Codex Team", "TEAM")
         new = codex_content("OpenAI Codex", "NEW")
         log = sign_in_program(h, "codex", new)
         with h.env():
@@ -495,7 +495,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         self.assertEqual((found, sign_ins), (new, 1))
 
     def test_unfinished_sign_in_changes_nothing_and_blocks_nothing(self):
-        """Replicata: Claude Code is signed in to METU and nothing is parked. Click the switch on the personal row and
+        """Replicata: Claude Code is signed in to Team and nothing is parked. Click the switch on the personal row and
         leave the sign-in page alone. Click it again, in another tab, and sign in this time.
         Expectata: the second click switches while the first is still waiting. When the time allowed for a sign-in is up,
         the first one's program is stopped, leaving no login behind, and its click fails. Claude Code keeps the login from
@@ -503,7 +503,7 @@ for folder, token in ((os.environ["CLAUDE_CONFIG_DIR"], "PERSONAL-2"), (os.envir
         Resultata if red: after an abandoned sign-in the switch does nothing for minutes, or a program waits for
         the browser forever."""
         h = Home()
-        claude_login(h, ".claude", "Claude METU", "METU")
+        claude_login(h, ".claude", "Claude Team", "TEAM")
         new = claude_content("Claude plan", "NEW")
         # The first sign-in waits, the second finds the mark that the first one left.
         log = sign_in_program(h, "claude", new, before=f"""
@@ -530,14 +530,14 @@ except FileExistsError:
 
     def test_moved_logins_are_private(self):
         """Replicata: new files are readable by everybody unless the program says otherwise (umask 022, the default).
-        Claude Code and Codex are signed in to METU and the personal logins are parked. Switch both.
+        Claude Code and Codex are signed in to Team and the personal logins are parked. Switch both.
         Expectata: only their owner can read the four login files the switches wrote, or look into the two parking
         folders they made.
         Resultata if red: other users of the computer can copy the logins."""
         h = Home(codex=False)
         h.fake_codex({".codex-personal-parked": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
-        claude_login(h, ".claude", "Claude METU", "METU")
-        codex_login(h, ".codex", "Codex METU", "METU")
+        claude_login(h, ".claude", "Claude Team", "TEAM")
+        codex_login(h, ".codex", "Codex Team", "TEAM")
         claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
         codex_login(h, ".codex-personal-parked", "OpenAI Codex", "PERSONAL")
         umask = os.umask(0o022)
@@ -546,8 +546,8 @@ except FileExistsError:
                 for service in ("Claude plan", "OpenAI Codex"):
                     switch(service)
                 modes = {p: stat.S_IMODE(os.stat(Path(h.dir, p)).st_mode) for p in (
-                    ".claude/.credentials.json", ".claude-metu-parked/.credentials.json", ".claude-metu-parked",
-                    ".codex/auth.json", ".codex-metu-parked/auth.json", ".codex-metu-parked")}
+                    ".claude/.credentials.json", ".claude-team-parked/.credentials.json", ".claude-team-parked",
+                    ".codex/auth.json", ".codex-team-parked/auth.json", ".codex-team-parked")}
         finally:
             os.umask(umask)
         self.assertEqual({p: oct(mode) for p, mode in modes.items()},
@@ -560,7 +560,7 @@ except FileExistsError:
         Resultata if red: a login with no parking spot of its own is overwritten and lost."""
         h = Home(codex=False)
         h.fake_codex({".codex-personal-parked": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
-        other = claude_content("Claude METU", "ACTIVE-OTHER")
+        other = claude_content("Claude Team", "ACTIVE-OTHER")
         other["claudeAiOauth"]["organizationUuid"] = "some-other-organization"
         store(h, ".claude", other)
         key = store(h, ".codex", {"OPENAI_API_KEY": "sk-not-real", "tokens": None}, "auth.json")
@@ -577,15 +577,15 @@ except FileExistsError:
         self.assertEqual((found, codex_found), ((other, parked), (key, codex_parked)))
 
     def test_login_that_cannot_be_parked_stays_in_use(self):
-        """Replicata: Claude Code and Codex are signed in to METU and the personal logins are parked. Where METU's two
+        """Replicata: Claude Code and Codex are signed in to Team and the personal logins are parked. Where Team's two
         parking folders would go there are files. Switch each to the personal account.
         Expectata: both switches fail loudly, and all four logins are where they were.
-        Resultata if red: METU's login is overwritten before its parked copy is safe, and is lost."""
+        Resultata if red: Team's login is overwritten before its parked copy is safe, and is lost."""
         h = Home(codex=False)
         h.fake_codex({".codex-personal-parked": codex_reply("OpenAI Codex", CODEX_FIXTURE)})
-        logins = [claude_login(h, ".claude", "Claude METU", "METU"), claude_login(h, ".claude-personal-parked", "Claude plan", "P"),
-                  codex_login(h, ".codex", "Codex METU", "METU"), codex_login(h, ".codex-personal-parked", "OpenAI Codex", "P")]
-        for name in (".claude-metu-parked", ".codex-metu-parked"):
+        logins = [claude_login(h, ".claude", "Claude Team", "TEAM"), claude_login(h, ".claude-personal-parked", "Claude plan", "P"),
+                  codex_login(h, ".codex", "Codex Team", "TEAM"), codex_login(h, ".codex-personal-parked", "OpenAI Codex", "P")]
+        for name in (".claude-team-parked", ".codex-team-parked"):
             Path(h.dir, name).touch()
         with h.env():
             for service in ("Claude plan", "OpenAI Codex"):
@@ -599,55 +599,55 @@ except FileExistsError:
         """Replicata: the parked personal login has expired, and Claude Code, asked in the parking folder,
         can't refresh it. Switch to the personal account.
         Expectata: the switch fails loudly, having asked Claude Code once in the parking folder. Claude
-        Code stays signed in to METU and nothing is moved.
+        Code stays signed in to Team and nothing is moved.
         Resultata if red: a dead login replaces the working one, and Claude Code is left signed out."""
         h = Home()
-        metu = claude_login(h, ".claude", "Claude METU", "ACTIVE-METU")
+        team = claude_login(h, ".claude", "Claude Team", "ACTIVE-TEAM")
         dead = claude_login(h, ".claude-personal-parked", "Claude plan", "PARKED-PERSONAL", EXPIRED)
         exe = h.fake_claude({})
         with h.env():
             with self.assertRaises(AssertionError):
                 switch("Claude plan")
-            found = stored(h, ".claude"), stored(h, ".claude-personal-parked"), stored(h, ".claude-metu-parked")
+            found = stored(h, ".claude"), stored(h, ".claude-personal-parked"), stored(h, ".claude-team-parked")
             runs = h.claude_runs()
-        self.assertEqual(found, (metu, dead, None))
+        self.assertEqual(found, (team, dead, None))
         self.assertEqual(runs, [[exe, os.path.join(h.dir, ".claude-personal-parked")]])
 
     def test_switch_to_the_account_already_in_use_is_refused(self):
-        """Replicata: Claude Code and Codex are signed in to METU, and a stale copy of each METU login sits in
-        METU's parking spot, Claude Code's due for a refresh. Switch each to METU.
+        """Replicata: Claude Code and Codex are signed in to Team, and a stale copy of each Team login sits in
+        Team's parking spot, Claude Code's due for a refresh. Switch each to Team.
         Expectata: both switches fail loudly, both tools' logins are untouched, and neither program was started on a
         stale copy.
         Resultata if red: the login in use is replaced by the stale copy, whose refresh token no longer
         works. Or using that token again ends the login in use too."""
         h = Home(codex=False)
-        h.fake_codex({".codex-metu-parked": codex_reply("Codex METU", CODEX_FIXTURE)})
-        h.fake_claude({".claude-metu-parked": "REFRESHED"})
-        metu = claude_login(h, ".claude", "Claude METU", "ACTIVE-METU")
-        codex_metu = codex_login(h, ".codex", "Codex METU", "ACTIVE-METU")
-        claude_login(h, ".claude-metu-parked", "Claude METU", "STALE-METU", EXPIRED)
-        codex_login(h, ".codex-metu-parked", "Codex METU", "STALE-METU")
+        h.fake_codex({".codex-team-parked": codex_reply("Codex Team", CODEX_FIXTURE)})
+        h.fake_claude({".claude-team-parked": "REFRESHED"})
+        team = claude_login(h, ".claude", "Claude Team", "ACTIVE-TEAM")
+        codex_team = codex_login(h, ".codex", "Codex Team", "ACTIVE-TEAM")
+        claude_login(h, ".claude-team-parked", "Claude Team", "STALE-TEAM", EXPIRED)
+        codex_login(h, ".codex-team-parked", "Codex Team", "STALE-TEAM")
         with h.env():
-            for service in ("Claude METU", "Codex METU"):
+            for service in ("Claude Team", "Codex Team"):
                 with self.subTest(service=service), self.assertRaises(AssertionError):
                     switch(service)
             found = stored(h, ".claude"), stored(h, ".codex", "auth.json")
             started = [name for name in ("claude.log", "codex.log") if Path(h.dir, name).exists()]
-        self.assertEqual((found, started), ((metu, codex_metu), []))
+        self.assertEqual((found, started), ((team, codex_team), []))
 
     def test_each_row_has_a_switch_and_only_the_other_accounts_are_live(self):
         """Replicata: a page with both Claude accounts, both Codex accounts and Copilot, where the tools
-        are on Claude METU and the personal Codex account. Separately, the public page of the same cards.
+        are on Claude Team and the personal Codex account. Separately, the public page of the same cards.
         Expectata: every row carries a switch. It posts to its own account's route on the rows of the
         accounts not in use, and posts nothing on the rows of the accounts in use and of Copilot, which
         has one account. The public page carries no switch.
         Resultata if red: there is nothing to click, a click switches to the wrong account, or a visitor
         to the public page can change which account the tools use."""
         week = quals.OutputQuals.codex_week
-        cards = [quals.OutputQuals.claude_card(s, 30, 10) for s in ("Claude plan", "Claude METU")]
-        cards += [week("OpenAI Codex", 5), week("Codex METU", 6),
+        cards = [quals.OutputQuals.claude_card(s, 30, 10) for s in ("Claude plan", "Claude Team")]
+        cards += [week("OpenAI Codex", 5), week("Codex Team", 6),
                   guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1.0, None)], NOW)]
-        active = {"Claude METU", "OpenAI Codex"}
+        active = {"Claude Team", "OpenAI Codex"}
         page = guts.html_page(cards, at=NOW, active=active)
         routes = {}
         for service in (c.service for c in cards):
@@ -657,21 +657,21 @@ except FileExistsError:
             for row in rows.values():
                 self.assertEqual(row.count('class="benefits-badge switch'), 1, service)
             routes[service] = {m for row in rows.values() for m in re.findall(r'data-switch="([^"]+)"', row)}
-        self.assertEqual(routes, {"Claude plan": {"/switch/Claude%20plan"}, "Claude METU": set(),
-                                  "OpenAI Codex": set(), "Codex METU": {"/switch/Codex%20METU"},
+        self.assertEqual(routes, {"Claude plan": {"/switch/Claude%20plan"}, "Claude Team": set(),
+                                  "OpenAI Codex": set(), "Codex Team": {"/switch/Codex%20Team"},
                                   "GitHub Copilot": set()})
         public = guts.html_page(cards, at=NOW, active=active, public_url="https://example.com/")
         self.assertNotIn("/switch/", public)
 
     def test_only_a_switch_that_does_something_stands_out(self):
-        """Replicata: Claude Code is signed in to METU. Look at the switches on the personal row, on METU's and on
+        """Replicata: Claude Code is signed in to Team. Look at the switches on the personal row, on Team's and on
         Copilot's, which has one account.
         Expectata: the personal row's, the one to click, has that row's color and bolder arrows. The other two are as gray as
         the row's other pills with nothing to report.
         Resultata if red: the most prominent switch is one that does nothing when clicked (as on Dec 21)."""
-        page = guts.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.claude_card("Claude METU", 30, 10),
+        page = guts.html_page([quals.OutputQuals.claude_card("Claude plan", 30, 10), quals.OutputQuals.claude_card("Claude Team", 30, 10),
                                guts.Card("GitHub Copilot", [guts.Window("premium_interactions", 1.0, None)], NOW)],
-                              at=NOW, active={"Claude METU"})
+                              at=NOW, active={"Claude Team"})
         # Served, not opened as a file, where no switch can be clicked.
         _, dom = quals.browser_session(page.replace("</script>", """
           const look = el => (({backgroundColor, color, opacity}) => [backgroundColor, color, opacity])(getComputedStyle(el));
@@ -682,7 +682,7 @@ except FileExistsError:
         rows = {label: looks for label, *looks in json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1]))}
         live, gray, dot, stroke = rows["Claude Fable"]
         self.assertEqual(live[1:], [dot, "1"])
-        for label in ("METU Fable", "METU non-Fable", "Copilot"):
+        for label in ("Team Fable", "Team non-Fable", "Copilot"):
             self.assertEqual(rows[label][0], gray, label)
             self.assertGreater(stroke, rows[label][3], label)
 
@@ -694,14 +694,14 @@ except FileExistsError:
                          [2, 2])
 
     def test_switch_route_needs_the_local_header_and_redraws(self):
-        """Replicata: Claude Code is signed in to METU and the personal login is parked. POST /switch/Claude%20plan to the
+        """Replicata: Claude Code is signed in to Team and the personal login is parked. POST /switch/Claude%20plan to the
         local server without its X-Refresh header, then with it, then POST a route for a service that has one account.
         Expectata: 403 and no switch, then 204 after a switch to Claude plan, which the page then shows, then 404.
         Resultata if red: any web page open in the browser could switch the tools' account, or the click
         does nothing."""
         send = quals.OutputQuals.send_bytes
         h = Home()
-        claude_login(h, ".claude", "Claude METU", "METU")
+        claude_login(h, ".claude", "Claude Team", "TEAM")
         claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
         token = lambda: stored(h, ".claude")["claudeAiOauth"]["accessToken"]
         with h.env(), mock.patch.object(guts, "now", return_value=NOW):
@@ -709,7 +709,7 @@ except FileExistsError:
             bare = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\n\r\n")[0], token(), highlighted(handler)
             ok = send(handler, b"POST /switch/Claude%20plan HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")[0], token(), highlighted(handler)
             other = send(handler, b"POST /switch/GitHub%20Copilot HTTP/1.0\r\nX-Refresh: 1\r\n\r\n")[0]
-        self.assertEqual(bare, (403, "METU", {"METU Fable", "METU non-Fable"}))
+        self.assertEqual(bare, (403, "TEAM", {"Team Fable", "Team non-Fable"}))
         self.assertEqual(ok, (204, "PERSONAL", {"Claude Fable", "Claude non-Fable"}))
         self.assertEqual(other, 404)
 
@@ -717,13 +717,13 @@ except FileExistsError:
         """Replicata: Claude Code is signed out and both its logins are parked, long enough that Claude Code has to refresh
         them, which takes it a while. Click the switch on the row of one account, and on another account's row (or
         in a second tab) before the first switch is done.
-        Expectata: the second switch starts only once the first is over. Each login ends up in one place: METU's, the last
+        Expectata: the second switch starts only once the first is over. Each login ends up in one place: Team's, the last
         one asked for, in Claude Code's own folder, and the personal one parked.
         Resultata if red: two switches move the same tool's logins at once, and one login ends up lost or
         in two places."""
         h = Home()
         for folder, service, token in ((".claude-personal-parked", "Claude plan", "PERSONAL"),
-                                       (".claude-metu-parked", "Claude METU", "METU")):
+                                       (".claude-team-parked", "Claude Team", "TEAM")):
             claude_login(h, folder, service, token, EXPIRED)
         log, go = Path(h.dir, "refreshes"), Path(h.dir, "go")
         log.touch()
@@ -744,7 +744,7 @@ with open(path, "w") as f:
         replies = []
         with h.env():
             handler = golemetry.make_handler()
-            clicks = [threading.Thread(target=lambda s=s: replies.append(click(handler, s))) for s in ("Claude plan", "Claude METU")]
+            clicks = [threading.Thread(target=lambda s=s: replies.append(click(handler, s))) for s in ("Claude plan", "Claude Team")]
             try:
                 clicks[0].start()
                 wait_for(log.read_text)
@@ -755,17 +755,17 @@ with open(path, "w") as f:
                 go.touch()
                 for thread in clicks:
                     thread.join()
-            folders = (".claude", ".claude-personal-parked", ".claude-metu-parked")
+            folders = (".claude", ".claude-personal-parked", ".claude-team-parked")
             tokens = [(stored(h, f) or {"claudeAiOauth": {"accessToken": None}})["claudeAiOauth"]["accessToken"] for f in folders]
-        self.assertEqual((replies, tokens), ([(204, "")] * 2, ["METU", "PERSONAL", None]))
+        self.assertEqual((replies, tokens), ([(204, "")] * 2, ["TEAM", "PERSONAL", None]))
 
     def test_click_in_the_browser_switches_and_shows_it(self):
-        """Replicata: Claude Code is signed in to METU and the personal login is parked. Open the dashboard in a browser
+        """Replicata: Claude Code is signed in to Team and the personal login is parked. Open the dashboard in a browser
         and click the switch on a personal row.
         Expectata: Claude Code has the personal login, and the page comes to mark the personal rows as the ones in use.
         Resultata if red: the click does nothing that anybody can see (as reported on Dec 21)."""
         h = Home()
-        claude_login(h, ".claude", "Claude METU", "METU")
+        claude_login(h, ".claude", "Claude Team", "TEAM")
         personal = claude_login(h, ".claude-personal-parked", "Claude plan", "PERSONAL")
         plain = guts.html_page
 
@@ -784,7 +784,7 @@ with open(path, "w") as f:
             with quals.serving(handler) as url:
                 dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
             found = stored(h, ".claude")
-        self.assertEqual(before, {"METU Fable", "METU non-Fable"})
+        self.assertEqual(before, {"Team Fable", "Team non-Fable"})
         self.assertEqual((found, marked(dom)), (personal, {"Claude Fable", "Claude non-Fable"}))
 
     def test_refused_switch_says_why(self):
@@ -794,7 +794,7 @@ with open(path, "w") as f:
         and the page then shows it in the clicked button's tooltip.
         Resultata if red: the button turns red and nothing anywhere says why."""
         h = Home()
-        other = claude_login(h, ".claude", "Claude METU", "ACTIVE-OTHER")
+        other = claude_login(h, ".claude", "Claude Team", "ACTIVE-OTHER")
         other["claudeAiOauth"]["organizationUuid"] = "some-other-organization"
         Path(h.dir, ".claude", ".credentials.json").write_text(json.dumps(other))
         card = quals.OutputQuals.claude_card("Claude plan", 30, 10)
@@ -894,11 +894,11 @@ with open(path, "w") as f:
 
     def test_reason_for_a_refusal_goes_with_its_switch(self):
         """Replicata: a switch to the personal account is refused, because Claude Code is signed in to an unknown one. Sign in
-        to the personal account in Claude Code itself, so that its row has no live switch any more. Then switch to METU.
+        to the personal account in Claude Code itself, so that its row has no live switch any more. Then switch to Team.
         Expectata: the personal row's switch is an ordinary one.
         Resultata if red: it is red again, with a reason that no longer holds."""
         both = [quals.OutputQuals.claude_card(s, 30, 10) for s in guts.CLAUDE_LOGINS]
-        steps = [guts.html_page(both, at=NOW, active=active) for active in ((), {"Claude plan"}, {"Claude METU"})]
+        steps = [guts.html_page(both, at=NOW, active=active) for active in ((), {"Claude plan"}, {"Claude Team"})]
         script = """
           const step = history.state?.step ?? 0;
           history.replaceState({...history.state, step: step + 1}, "");
@@ -929,19 +929,19 @@ with open(path, "w") as f:
         self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [False, guts.L["switch_to"]])
 
     def lapsed(self):
-        """A home in which the dashboard's own METU logins, for Claude and for Codex, have run out, while Claude Code and Codex
+        """A home in which the dashboard's own Team logins, for Claude and for Codex, have run out, while Claude Code and Codex
         have personal ones. Also what reads the log of each tool's browser sign-ins, which work."""
-        h = Home(codex=False, metu=False)
-        h.write_login(guts.CLAUDE_LOGINS["Claude METU"].config_dir, "OLD", "Claude METU", EXPIRED, EXPIRED)
-        codex_refusing(h, RAN_OUT, "Codex METU", guts.CODEX_LOGINS["Codex METU"].home)
-        codex_login(h, guts.CODEX_LOGINS["Codex METU"].home, "Codex METU", "OLD")
+        h = Home(codex=False, team=False)
+        h.write_login(guts.CLAUDE_LOGINS["Claude Team"].config_dir, "OLD", "Claude Team", EXPIRED, EXPIRED)
+        codex_refusing(h, RAN_OUT, "Codex Team", guts.CODEX_LOGINS["Codex Team"].home)
+        codex_login(h, guts.CODEX_LOGINS["Codex Team"].home, "Codex Team", "OLD")
         claude_login(h, ".claude", "Claude plan", "IN-USE")
         codex_login(h, ".codex", "OpenAI Codex", "IN-USE")
-        return h, [sign_in_program(h, "claude", claude_content("Claude METU", "FAKE-METU")),
-                   sign_in_program(h, "codex", codex_content("Codex METU", "NEW"))]
+        return h, [sign_in_program(h, "claude", claude_content("Claude Team", "FAKE-TEAM")),
+                   sign_in_program(h, "codex", codex_content("Codex Team", "NEW"))]
 
     def test_login_that_ran_out_offers_the_command_that_renews_it(self):
-        """Replicata: the dashboard's own METU logins, for Claude and for Codex, have run out since their last reading.
+        """Replicata: the dashboard's own Team logins, for Claude and for Codex, have run out since their last reading.
         Refresh both rows. Open the page in a browser 390 pixels wide. Click the command on each, run what that copies in
         a terminal, sign in in the browser, and refresh again.
         Expectata: both entries are gray, with one command on top of each, as wide as the bar, and no other row affected.
@@ -951,8 +951,8 @@ with open(path, "w") as f:
         and no command.
         Resultata if red: the way to get a row back has to be dug out of an error message, or doesn't work."""
         h, logs = self.lapsed()
-        lapsed = ("Claude METU", "Codex METU")
-        labels = {"METU Fable", "METU non-Fable", "METU Codex"}
+        lapsed = ("Claude Team", "Codex Team")
+        labels = {"Team Fable", "Team non-Fable", "Team Codex"}
         with h.env(), mock.patch.object(guts, "now", return_value=NOW), mock.patch.object(guts, "fetch_json", fake_fetch):
             handler = golemetry.make_handler(cards(), NOW)
             page = lambda: quals.OutputQuals().send(handler, b"GET / HTTP/1.0\r\n\r\n")[2]
@@ -1002,7 +1002,7 @@ with open(path, "w") as f:
             self.assertNotIn("sign-in", rows[label])
 
     def test_click_renews_a_login_that_ran_out(self):
-        """Replicata: the dashboard's own METU logins, for Claude and for Codex, have run out. Open the page in a browser. On one
+        """Replicata: the dashboard's own Team logins, for Claude and for Codex, have run out. Open the page in a browser. On one
         row of each account, click the button at the left end of the command, and sign in in the browser.
         Expectata: one sign-in per click, for that account alone, in the dashboard's own folder for it. The page comes to show
         new readings, and no command. Claude Code and Codex still have the logins they had.
@@ -1024,7 +1024,7 @@ with open(path, "w") as f:
                 mock.patch.object(guts, "html_page", clicking):
             in_use = stored(h, ".claude"), stored(h, ".codex", "auth.json")
             handler = golemetry.make_handler(cards(), NOW)
-            for service in ("Claude METU", "Codex METU"):
+            for service in ("Claude Team", "Codex Team"):
                 self.assertEqual(post(handler, guts.refresh_path(service)), (204, ""))
             with quals.serving(handler) as url:
                 dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
@@ -1032,12 +1032,12 @@ with open(path, "w") as f:
             claude, codex = (log() for log in logs)
         self.assertEqual((len(claude), len(codex)), (1, 1))
         [[_, claude_args, claude_folder, _]], [[_, codex_args, codex_folder, _]] = claude, codex
-        self.assertIn(guts.CLAUDE_LOGINS["Claude METU"].org, " ".join(claude_args))
-        self.assertIn(guts.CODEX_LOGINS["Codex METU"].account, " ".join(codex_args))
+        self.assertIn(guts.CLAUDE_LOGINS["Claude Team"].org, " ".join(claude_args))
+        self.assertIn(guts.CODEX_LOGINS["Codex Team"].account, " ".join(codex_args))
         self.assertEqual((claude_folder, codex_folder),
-                         (guts.CLAUDE_LOGINS["Claude METU"].config_dir, guts.CODEX_LOGINS["Codex METU"].home))
+                         (guts.CLAUDE_LOGINS["Claude Team"].config_dir, guts.CODEX_LOGINS["Codex Team"].home))
         rows = quals.OutputQuals.rows(dom)
-        for label in ("METU Fable", "METU non-Fable", "METU Codex"):
+        for label in ("Team Fable", "Team non-Fable", "Team Codex"):
             self.assertNotIn("is-error", rows[label])
             self.assertNotIn("sign-in", rows[label])
 
@@ -1046,7 +1046,7 @@ with open(path, "w") as f:
         Expectata: until the click, the button's tooltip says what the button does. After the failure it has the reason, and the
         button can be clicked again.
         Resultata if red: the tooltip is that of another button, or nothing tells why the row is still gray."""
-        card = dataclasses.replace(quals.OutputQuals.claude_card("Claude METU", 30, 10), error="ran out", sign_in="claude auth login")
+        card = dataclasses.replace(quals.OutputQuals.claude_card("Claude Team", 30, 10), error="ran out", sign_in="claude auth login")
         page = guts.html_page([card], at=NOW).replace("</script>", """
           const [button] = document.querySelectorAll("[data-switch^='/sign-in/']"), before = button.dataset.tip;
           window.fetch = async () => new Response("no such luck", {status: 500});

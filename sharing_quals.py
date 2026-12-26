@@ -93,20 +93,20 @@ class SharingQuals(unittest.TestCase):
         self.assertIn(f'data-resets-at="{int(reset.timestamp() * 1000)}"', rows["Antigravity Opus/GPT"])
 
     def test_rows_are_in_the_laptops_order(self):
-        """Replicata: Codex's week ends in 100 hours and METU Codex's in 50, but Codex has a free reset that runs out in 24.
+        """Replicata: Codex's week ends in 100 hours and Team Codex's in 50, but Codex has a free reset that runs out in 24.
         Copilot reports nothing but a five-hour limit, which ends in one. Upload.
         Expectata: the page lists them as the laptop does, Codex first and Copilot last.
         Resultata if red: visitors see another quota on top than the one that is up next."""
         def card(service, name, used, hours, period, **more):
             return guts.Card(service, [guts.Window(name, used, NOW + dt.timedelta(hours=hours), period * 3600, burst=period == 5)], NOW, **more)
         soon = guts.Benefits(1, (NOW + dt.timedelta(hours=24),))
-        cards = [card("GitHub Copilot", "5h", 10, 1, 5), card("Codex METU", "168h", 50, 50, 168),
+        cards = [card("GitHub Copilot", "5h", 10, 1, 5), card("Codex Team", "168h", 50, 50, 168),
                  card("OpenAI Codex", "168h", 44, 100, 168, benefits=soon)]
         with mock.patch.object(guts, "now", return_value=NOW):
             self.assertEqual(self.request("/", guts.packet(cards), self.keys[""])[0], 204)
         laptop, public = (list(quals.OutputQuals.rows(page)) for page in (guts.html_page(cards, NOW), self.request("/")[1]))
         self.assertEqual(public, laptop)
-        self.assertEqual(laptop, ["Codex", "METU Codex", "5h"])
+        self.assertEqual(laptop, ["Codex", "Team Codex", "5h"])
 
     def test_bars_read_as_on_the_laptop(self):
         """Replicata: Claude reports tenths. Its week is at 80%, with Fable at 50% of its half and the five-hour limit at 31%.
