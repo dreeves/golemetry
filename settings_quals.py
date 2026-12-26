@@ -134,7 +134,7 @@ def rows(handler):
 def browse(handler, seconds=5):
     """The page's DOM once a browser has had it open for `seconds`, and what its scripts passed to `see`."""
     with quals.serving(handler) as url:
-        dom = quals.chrome_dom(url, f"--virtual-time-budget={seconds * 1000}")
+        dom = quals.chrome_dom(url, seconds=seconds)
     seen = re.search(r'<html [^>]*data-seen="([^"]*)"', dom)
     return dom, seen and json.loads(html.unescape(seen[1]))
 
@@ -350,11 +350,11 @@ def draw_dashboard(cards, **kwargs):
             save();
             type(form.elements.config_dir, ".claude-new");
           }
-          setTimeout(() => see([JSON.parse(localStorage.settings ?? null), form.elements.config_dir.value]), 6500);
+          setTimeout(() => see([JSON.parse(localStorage.settings ?? null), form.elements.config_dir.value]), 15000);
         """) as (handler, _, shared):
             request(handler, "POST /settings", settings(claude=[HOME]))
             request(handler, "POST /poll")
-            _, seen = browse(handler, 8)
+            _, seen = browse(handler, 16)
         self.assertEqual(seen, [json.loads(settings(claude=[HOME], prefer_fable=True)), ".claude-new"])
 
     def test_accounts_added_and_removed_on_the_page(self):
@@ -456,9 +456,9 @@ def draw_dashboard(cards, **kwargs):
                      after=FORM + """
           setTimeout(() => see([form.parentElement.open, form.parentElement.innerText,
                                 Object.fromEntries([...form.elements.codex.querySelectorAll("input")].map(e => [e.name, e.value])),
-                                [...form.querySelectorAll("[name=other]:checked")].map(e => e.value)]), 2000);
+                                [...form.querySelectorAll("[name=other]:checked")].map(e => e.value)]), 10000);
         """) as (handler, _, shared):
-            dom, (opened, said, account, other) = browse(handler)
+            dom, (opened, said, account, other) = browse(handler, 11)
         self.assertEqual((opened, quals.OutputQuals.rows(dom)), (False, {}))
         self.assertIn("nickname", said)
         self.assertEqual((account, other), (WORK, ["Antigravity"]))

@@ -782,7 +782,7 @@ with open(path, "w") as f:
             handler = golemetry.make_handler(cards(), NOW)
             before = highlighted(handler)
             with quals.serving(handler) as url:
-                dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
+                dom = quals.chrome_dom(url, seconds=3)
             found = stored(h, ".claude")
         self.assertEqual(before, {"Team Fable", "Team non-Fable"})
         self.assertEqual((found, marked(dom)), (personal, {"Claude Fable", "Claude non-Fable"}))
@@ -923,9 +923,9 @@ with open(path, "w") as f:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-        with quals.once_focused(quals.freeze_clock(steps[0].replace("</script>", script), NOW)) as first, quals.serving(Handler) as url:
-            pages = [first, *(quals.freeze_clock(step.replace("</script>", script), NOW) for step in steps[1:])]
-            dom = quals.chrome_dom(url, "--virtual-time-budget=2000")
+        pages = [quals.freeze_clock(step.replace("</script>", script), NOW) for step in steps]
+        with quals.serving(Handler) as url:
+            dom = quals.chrome_dom(url, seconds=2)
         self.assertEqual(json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1])), [False, guts.L["switch_to"]])
 
     def lapsed(self):
@@ -1027,7 +1027,7 @@ with open(path, "w") as f:
             for service in ("Claude Team", "Codex Team"):
                 self.assertEqual(post(handler, guts.refresh_path(service)), (204, ""))
             with quals.serving(handler) as url:
-                dom = quals.chrome_dom(url, "--virtual-time-budget=3000")
+                dom = quals.chrome_dom(url, seconds=3)
             self.assertEqual((stored(h, ".claude"), stored(h, ".codex", "auth.json")), in_use)
             claude, codex = (log() for log in logs)
         self.assertEqual((len(claude), len(codex)), (1, 1))

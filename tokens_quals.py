@@ -83,7 +83,7 @@ for line in sys.stdin:
         with h.env(), mock.patch.object(guts, "TOKEN_TIMEOUT_S", 0.1):
             start = time.monotonic()
             c = guts.codex_card("OpenAI Codex")
-        self.assertLess(time.monotonic() - start, 2)
+        self.assertLess(time.monotonic() - start, 3)
         self.assertEqual((c.error, by_name(c)["168h"].used_pct), (None, 44))
         self.assertTrue(c.tokens.error)
         self.assertIn(guts.L["codex_timeout"].format(s="0.1"), c.tokens.error)

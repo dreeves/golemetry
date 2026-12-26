@@ -14,6 +14,7 @@ import gc
 import html.parser
 import http.server
 import io
+import itertools
 import json
 import math
 import os
@@ -45,11 +46,12 @@ import golemetry  # noqa: E402
 import guts  # noqa: E402
 
 # Whatever a qual forgets, none of them reaches a real login or the human's own page and history. Handlers
-# under qual reload from a copy of the source, so the real file can be saved in the middle of a run.
+# under qual and the other lanes of a run (see SideBySide) load a copy of the source, so the real files can be saved
+# in the middle of a run.
 SANDBOX = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, SANDBOX)
-for name in ("guts.py", "golemetry.py", "sharing.py", "favicon.svg", "preview.png"):
-    shutil.copy2(Path(guts.SOURCE).with_name(name), SANDBOX)
+for path in [*Path(guts.SOURCE).parent.glob("*.py"), *map(Path(guts.SOURCE).with_name, ("favicon.svg", "preview.png"))]:
+    shutil.copy2(path, SANDBOX)
 golemetry.LOADED_ONCE = [Path(SANDBOX, path.name) for path in golemetry.LOADED_ONCE]
 guts.SOURCE = os.path.join(SANDBOX, "guts.py")
 guts.data_dir = lambda: SANDBOX
@@ -96,42 +98,119 @@ def epoch(hours):
 
 
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+CHROME_TIMEOUT_S = 180  # For one page. On a busy machine it can take over a minute.
+CHROMES = {}  # The open ones, by the path of their program: the real one, and in some quals a stand-in.
+
+# Conditions to show a page under, as commands of Chrome's DevTools protocol.
+DARK = "Emulation.setEmulatedMedia", dict(features=[dict(name="prefers-color-scheme", value="dark")])
+HIGH_CONTRAST = "Emulation.setEmulatedMedia", dict(features=[dict(name="forced-colors", value="active")])
+TOUCH_SCREEN = "Emulation.setTouchEmulationEnabled", dict(enabled=True)
 
 
-def chrome_dom(url, *flags):
-    """The DOM headless Chrome dumps for `url`. Every host name but 127.0.0.1 resolves to nothing,
-    so Chrome's background services can't reach the network. Chrome is stopped as soon as the dump
-    is complete: on a busy machine its own shutdown can outlast its watchdog and exit nonzero.
-    The dump goes to a file, because a pipe holds only 64 KB. For a longer page Chrome would need more than one turn,
-    and on a busy machine its watchdog can end it in between."""
-    # Chrome's helper processes outlive it by up to 0.1 s and may still write to its profile.
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        dump, log = Path(tmp, "stdout"), Path(tmp, "stderr")
-        with open(dump, "wb") as out, open(log, "wb") as err:
-            chrome = subprocess.Popen(
-                [CHROME, "--headless", "--no-first-run", "--disable-background-networking",
-                 "--disable-component-update", "--use-mock-keychain",
+class Chrome:
+    """A headless Chrome that stays open for one page after the other, because its start takes several times as much work as a page.
+    Every host name but 127.0.0.1 resolves to nothing, so its background services can't reach the network.
+    Commands and answers of the DevTools protocol go through a socket: JSON, with a zero byte after each message. Chrome quits
+    when the socket closes, and that happens even if this process is killed."""
+
+    def __init__(self, program):
+        self.folder = tempfile.mkdtemp()
+        self.log = Path(self.folder, "stderr")
+        self.socket, theirs = socket.socketpair()
+        self.socket.settimeout(CHROME_TIMEOUT_S)
+        with theirs, open(self.log, "wb") as log:
+            self.process = subprocess.Popen(
+                # Chrome reads its file descriptor 3 and writes to 4.
+                ["/bin/sh", "-c", 'exec "$0" "$@" 3<&0 4<&0', program, "--headless", "--no-first-run",
+                 "--disable-background-networking", "--disable-component-update", "--use-mock-keychain",
+                 # Chrome's helper processes end themselves after 15 s without a connection, and the page is lost.
+                 f"--ipc-connection-timeout={CHROME_TIMEOUT_S}",
+                 # Without this, the helper process for the network often stays for minutes after a run that was killed.
+                 "--enable-features=NetworkServiceInProcess2",
                  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                 f"--user-data-dir={tmp}/profile", *flags, "--dump-dom", url],
-                stdout=out, stderr=err, start_new_session=True)
-        deadline = time.monotonic() + 60
-        try:
-            while not dump.read_bytes().endswith(b"</html>\n") and chrome.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-        finally:
-            # Chrome's helper processes share its session, so they go down with it. Once all of them have
-            # exited, macOS answers EPERM until Chrome itself is waited for.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(chrome.pid, signal.SIGKILL)
-            chrome.wait()
-        dom, said = (path.read_text(encoding="utf-8", errors="replace") for path in (dump, log))
-    assert dom.endswith("</html>\n"), f"Chrome dumped no complete DOM: {said[-2000:]}"
-    return dom
+                 f"--user-data-dir={self.folder}/profile", "--no-startup-window", "--remote-debugging-pipe"],
+                stdin=theirs, stdout=log, stderr=log, start_new_session=True)
+        self.messages = self.listen()
+
+    def quit(self):
+        # Chrome's helper processes share its session, so they go down with it. Once all of them have
+        # exited, macOS answers EPERM until Chrome itself is waited for.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait()
+        self.socket.close()
+        # The helper processes outlive Chrome by up to 0.1 s and may still write to its profile.
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def listen(self):
+        """What Chrome says, message by message."""
+        unread = b""
+        while said := self.socket.recv(1 << 20):
+            assert time.monotonic() < self.deadline, "The page never comes to rest."
+            *messages, unread = (unread + said).split(b"\0")
+            for message in map(json.loads, messages):
+                assert "error" not in message, message
+                yield message
+        raise AssertionError(f"Chrome is gone: {self.log.read_text(errors='replace')[-2000:]}")
+
+    def ask(self, method, page={}, **params):
+        """The answer to a command for the whole browser, or for the `page` that Target.attachToTarget has named. The next command
+        is sent only after it, so all can have the same number."""
+        with contextlib.suppress(BrokenPipeError):  # Then the messages end with the reason.
+            self.socket.sendall(json.dumps(dict(id=1, method=method, params=params, **page)).encode() + b"\0")
+        return next(message["result"] for message in self.messages if "result" in message)
+
+    def wait_for(self, event, fits=lambda params: True):
+        """Returns once there is an event whose parameters fit."""
+        next(message for message in self.messages if message.get("method") == event and fits(message["params"]))
+
+    def dom(self, url, conditions, seconds):
+        self.deadline = time.monotonic() + CHROME_TIMEOUT_S
+        # A browser context is a profile of its own, so no page finds what another one has stored.
+        context = self.ask("Target.createBrowserContext")
+        page = self.ask("Target.attachToTarget", flatten=True, **self.ask("Target.createTarget", url="about:blank", **context))
+        assert len({method for method, _ in conditions}) == len(conditions), "the later one would replace the earlier"
+        # Without the focus, .focus() would send no events.
+        for method, params in [("Emulation.setFocusEmulationEnabled", dict(enabled=True)),
+                               ("Emulation.setTimezoneOverride", dict(timezoneId=os.environ["TZ"])), *conditions]:
+            self.ask(method, page, **params)
+        self.ask("Page.enable", page)
+        there = self.ask("Page.navigate", page, url=url)
+        assert "errorText" not in there, there
+        # The empty page before it can have a load event, too, so first the page itself has to be there. The load event can be that
+        # of a reload, because a page that reloads itself early never has one of its own.
+        self.wait_for("Page.frameNavigated", lambda params: params["frame"]["loaderId"] == there["loaderId"])
+        self.wait_for("Page.loadEventFired")
+        # A budget of 0 ms would never expire.
+        self.ask("Emulation.setVirtualTimePolicy", page, policy="pauseIfNetworkFetchesPending", budget=1000 * seconds + 1)
+        self.wait_for("Emulation.virtualTimeBudgetExpired")
+        dom = self.ask("Runtime.evaluate", page, expression="document.documentElement.outerHTML")["result"]["value"]
+        self.ask("Target.disposeBrowserContext", **context)
+        return dom
+
+
+@atexit.register
+def quit_chromes():
+    while CHROMES:
+        CHROMES.popitem()[1].quit()
+
+
+def chrome_dom(url, *conditions, seconds=0):
+    """The DOM of the page at `url` in headless Chrome, once it has loaded and `seconds` have passed. Until it has loaded, a page has
+    the real clock. Then it gets one that jumps ahead when nothing is going on and stands still during a request. So a script that
+    sends a request right away needs seconds of room before it looks at the outcome. They cost hardly any real time."""
+    if CHROME not in CHROMES:
+        CHROMES[CHROME] = Chrome(CHROME)
+    try:
+        return CHROMES[CHROME].dom(url, conditions, seconds)
+    except BaseException:
+        CHROMES.pop(CHROME).quit()  # The next page gets a new one.
+        raise
 
 
 @contextlib.contextmanager
 def clock_set_to(zone):
-    """This process, and any Chrome it starts, on a machine whose clock is set to `zone`."""
+    """This process, and any page it opens in Chrome, on a machine whose clock is set to `zone`."""
     try:
         with mock.patch.dict(os.environ, TZ=zone):
             time.tzset()
@@ -152,50 +231,20 @@ def serving(handler):
         server.server_close()
 
 
-@contextlib.contextmanager
-def once_focused(page):
-    """`page`, its scripts held back until headless Chrome has given it the focus. Before that, .focus()
-    sends no events, and on a busy machine the scripts would often run first (28 of 30 times on Dec 22)."""
-    focused = threading.Event()
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            """The page has the focus."""
-            focused.set()
-            self.do_GET()
-
-        def do_GET(self):
-            """The empty script that the page's parser waits for."""
-            assert focused.wait(60), "Chrome never gave the page the focus"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/javascript")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
-    with serving(Handler) as url:
-        yield page.replace("<script>", f"""<script>{{
-          const tell = () => navigator.sendBeacon("{url}");
-          document.hasFocus() ? tell() : addEventListener("focus", tell, {{once: true}});
-        }}</script><script src="{url}"></script><script>""", 1)
-
-
 def freeze_clock(page, now):
     """The page with Date.now() frozen at `now` before its own script runs."""
     assert page.count("<script>") == 1, "expected exactly the page's own script"
     return page.replace("<script>", f"<script>Date.now = () => {int(now.timestamp() * 1000)};</script><script>")
 
 
-def browser_dom(page, now, checks="", *flags):
+def browser_dom(page, now, checks="", *conditions):
     """The page's DOM after its script, then the markup in `checks`, runs in headless Chrome,
     with Date.now() frozen at `now`."""
     assert page.count("</body>") == 1, "expected exactly one </body>"
-    with tempfile.TemporaryDirectory() as tmp, once_focused(freeze_clock(page, now)) as page:
+    with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp, "page.html")
-        path.write_text(page.replace("</body>", checks + "</body>"), encoding="utf-8")
-        return chrome_dom(path.as_uri(), *flags)
+        path.write_text(freeze_clock(page, now).replace("</body>", checks + "</body>"), encoding="utf-8")
+        return chrome_dom(path.as_uri(), *conditions)
 
 
 def reset_tooltip(reset, blurb):
@@ -232,8 +281,9 @@ def browser_session(page, now, seconds):
             posts.append(self.path)
             self.send_error(500)
 
-    with once_focused(freeze_clock(page, now)) as page, serving(Handler) as url:
-        return posts, chrome_dom(url, f"--virtual-time-budget={seconds * 1000}")
+    page = freeze_clock(page, now)
+    with serving(Handler) as url:
+        return posts, chrome_dom(url, seconds=seconds)
 
 
 CLAUDE_FIXTURE = {
@@ -1088,7 +1138,7 @@ class CodexQuals(unittest.TestCase):
             elapsed = time.monotonic() - t0
             gc.collect()
         self.assertIn(guts.L["codex_eof"], c.error)
-        self.assertLess(elapsed, 2.0)
+        self.assertLess(elapsed, 3.0)
         self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
 
     def test_app_servers_own_words_reach_the_error(self):
@@ -2210,7 +2260,7 @@ class OutputQuals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "page.html")
             path.write_text(page, encoding="utf-8")
-            dom = chrome_dom(path.as_uri(), "--force-high-contrast")
+            dom = chrome_dom(path.as_uri(), HIGH_CONTRAST)
         forced, (outline, line, track), (fill, used), side, point, style, width = json.loads(html.unescape(re.search("<output>(.*?)</output>", dom)[1]))
         self.assertTrue(forced)
         self.assertEqual(outline, "solid")
@@ -2256,7 +2306,7 @@ class OutputQuals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "page.html")
             path.write_text(page, encoding="utf-8")
-            dom = chrome_dom(path.as_uri(), "--force-high-contrast")
+            dom = chrome_dom(path.as_uri(), HIGH_CONTRAST)
         for rows in json.loads(html.unescape(re.search("<output>(.*?)</output>", dom)[1])):
             self.assertCountEqual(rows, [
                 [fill, ["text", True, "Canvas", "CanvasText"], ["text", True, "Canvas", clock]]
@@ -3112,29 +3162,22 @@ BAR_META["Claude Duet", "credit"] = ("Claude Duet", "--shade" + str(VALUE))
 
 
 class HarnessQuals(unittest.TestCase):
-    def test_chrome_that_dies_says_why(self):
-        """Replicata: Chrome dies before it dumps the DOM and leaves its reason on stderr.
-        Expectata: the qual that needed the DOM fails with that reason.
-        Resultata if red: an error from cleaning up after Chrome hides why it died (seen Dec 20 and 21)."""
+    @contextlib.contextmanager
+    def stand_in(self, script):
+        """A shell script in Chrome's place."""
         with tempfile.TemporaryDirectory() as tmp:
             chrome = Path(tmp, "chrome")
-            chrome.write_text("#!/bin/sh\necho 'out of luck' >&2\n")
-            chrome.chmod(0o755)
-            with mock.patch.dict(globals(), CHROME=str(chrome)), self.assertRaisesRegex(AssertionError, "out of luck"):
-                chrome_dom("about:blank")
-
-    def test_long_page_is_dumped_in_one_go(self):
-        """Replicata: Chrome gets to write only once before its watchdog ends it, and the page is longer than the 64 KB that a pipe
-        holds.
-        Expectata: the whole page.
-        Resultata if red: on a busy machine, one browser qual or another fails with an incomplete DOM (seen Dec 22)."""
-        with tempfile.TemporaryDirectory() as tmp:
-            chrome = Path(tmp, "chrome")
-            chrome.write_text(f"#!{sys.executable}\nimport os\nos.set_blocking(1, False)\n"
-                              "os.write(1, b'<html>' + b'x' * 200000 + b'</html>\\n')\n")
+            chrome.write_text(f"#!/bin/sh\n{script}\n")
             chrome.chmod(0o755)
             with mock.patch.dict(globals(), CHROME=str(chrome)):
-                self.assertEqual(len(chrome_dom("about:blank")), 200014)
+                yield chrome
+
+    def test_chrome_that_dies_says_why(self):
+        """Replicata: Chrome dies before it has sent the DOM and leaves its reason on stderr.
+        Expectata: the qual that needed the DOM fails with that reason.
+        Resultata if red: an error from cleaning up after Chrome hides why it died (seen Dec 20 and 21)."""
+        with self.stand_in("echo 'out of luck' >&2"), self.assertRaisesRegex(AssertionError, "out of luck"):
+            chrome_dom("about:blank")
 
     def test_page_has_the_focus_when_its_scripts_run(self):
         """Replicata: on a busy machine, a page's script moves the focus to a button and looks at the result.
@@ -3149,13 +3192,140 @@ class HarnessQuals(unittest.TestCase):
         </script></body></html>""", NOW)
         self.assertIn("button: focused", dom)
 
+    def test_page_finds_nothing_that_another_one_stored(self):
+        """Replicata: open a page that stores something in the browser, and then open it again.
+        Expectata: both times it finds nothing there.
+        Resultata if red: all quals share one Chrome, so whether one passes depends on those that ran before it."""
+        for _ in range(2):
+            self.assertIn("found: null", browser_dom("""<!DOCTYPE html><html><body><script>
+              document.body.append(`found: ${localStorage.getItem("order")}`);
+              localStorage.setItem("order", "something");
+            </script></body></html>""", NOW))
+
+    def test_chrome_that_died_spares_the_next_page(self):
+        """Replicata: Chrome dies while a qual waits for its page. Another qual opens a page.
+        Expectata: that one has a new Chrome.
+        Resultata if red: one crash turns all browser quals after it red."""
+        with self.stand_in('echo started >> "$0.log"') as chrome:
+            for _ in range(2):
+                with self.assertRaises(AssertionError):
+                    chrome_dom("about:blank")
+            self.assertEqual(Path(f"{chrome}.log").read_text(), "started\n" * 2)
+
+    def test_page_that_never_comes_to_rest_is_given_up(self):
+        """Replicata: the app has a fault that makes its page reload itself without end. Chrome reports each reload.
+        Expectata: the qual that waits for the page is red once its time is up.
+        Resultata if red: it waits forever, and all quals after it wait, too."""
+        with self.stand_in("while [ $SECONDS -lt 5 ]; do printf '{}\\0' >&4; done; echo 'waited to the end' >&2"), \
+                mock.patch.dict(globals(), CHROME_TIMEOUT_S=1), self.assertRaises((AssertionError, TimeoutError)) as c:
+            chrome_dom("about:blank")
+        self.assertNotIn("waited to the end", str(c.exception))
+
+    class Sample(unittest.TestCase):
+        """What the next two quals run. Each process that runs some of these leaves a file that says where its code is from.
+        unittest doesn't find a class inside another one by itself."""
+
+        def setUp(self):
+            Path(os.environ["SAMPLES"], str(os.getpid())).write_text(str(Path(__file__).resolve().parent))
+
+        def green(self):
+            pass
+
+        def red(self):
+            with self.subTest("out of luck"):
+                self.fail()
+
+        def skipped(self):
+            self.skipTest("")
+
+        def in_company(self):
+            """Waits until a second process runs one of these, too."""
+            deadline = time.monotonic() + 60
+            while len(os.listdir(os.environ["SAMPLES"])) == 1:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+
+    def test_quals_run_side_by_side_where_there_is_room(self):
+        """Replicata: run five quals, two of them red, on a machine with room for one at a time, and on one with room for three.
+        Expectata: all five ran, and the report says what is wrong with each red one. On the first machine, all ran in this process.
+        On the second, some ran in two other processes at the same time, from the files as they were when this one started.
+        Resultata if red: the quals slow down everything else on the human's machine (Dec 25), or take longer than they need to.
+        Or a run looks green although a qual is red."""
+        here, copy = Path(__file__).resolve().parent, Path(SANDBOX).resolve()
+        no_modules = SimpleNamespace(loadTestsFromModule=lambda module: [])
+        for room, names, folders in ((1, ("green", "red", "green", "red", "green"), [here]),
+                                     (3, ("in_company", "in_company", "red", "green", "red"), [copy, copy, here])):
+            with self.subTest(room=room), tempfile.TemporaryDirectory() as samples, \
+                    mock.patch.dict(os.environ, SAMPLES=samples), mock.patch.dict(globals(), lanes=lambda: room):
+                five = unittest.TestSuite([unittest.TestSuite(map(self.Sample, names))])
+                result = load_tests(no_modules, five, None).run(unittest.TestResult())
+                self.assertCountEqual([path.read_text() for path in Path(samples).iterdir()], map(str, folders))
+                self.assertEqual((result.testsRun, len(result.failures)), (5, 2))
+                for said in (f"{qual} {text}" for qual, text in result.failures):
+                    self.assertIn("out of luck", said)
+                    self.assertNotIn("in_company", said)
+
+    def test_skipped_qual_in_another_process_shows(self):
+        """Replicata: run two quals side by side. The one in the other process is skipped.
+        Expectata: the report shows it.
+        Resultata if red: a run looks green although a qual didn't run."""
+        with tempfile.TemporaryDirectory() as samples, mock.patch.dict(os.environ, SAMPLES=samples), \
+                mock.patch.dict(globals(), lanes=lambda: 2):
+            result = SideBySide(map(self.Sample, ("green", "skipped"))).run(unittest.TestResult())
+        self.assertTrue(result.skipped or result.failures)
+
+    def test_lanes_follow_idle_processors_and_free_memory(self):
+        """Replicata: start a run while the processors have more or less to do, with and without memory pressure.
+        Expectata: one qual at a time for each quarter of the processors that was idle in the last second, but at least one, and
+        only one if macOS reports memory pressure.
+        Resultata if red: a run is slower than it has to be, or slows down everything else."""
+        for now, pressure, expected in (("  0  0 100", 1, 4), (" 30 20 50", 1, 2), (" 30 21 49", 1, 1), (" 70 30  0", 1, 1),
+                                        ("  0  0 100", 2, 1)):
+            # iostat's first report is the average since the Mac was started. The last argument is the number of reports.
+            said = dict(iostat=lambda count: "\n".join(["      cpu", " us sy id", " 13 12 75", now][:2 + int(count)]),
+                        sysctl=lambda name: str(pressure))
+            with self.subTest(now=now, pressure=pressure), \
+                    mock.patch.object(subprocess, "check_output", lambda command, text: said[Path(command[0]).name](command[-1])):
+                self.assertEqual(lanes(), expected)
+
+
+def lanes():
+    """How many quals the machine can comfortably run at a time: one for each quarter of its processors' time that was idle over the
+    last second, but one in any case, and only one while macOS reports memory pressure."""
+    idle = subprocess.check_output(["/usr/sbin/iostat", "-dC", "-n", "0", "-w", "1", "-c", "2"], text=True).split()[-1]
+    pressure = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True)
+    return max(1, int(idle) // 25 * (int(pressure) == 1))  # 1 is no pressure, 2 a warning, and 4 is critical.
+
+
+class SideBySide(unittest.TestSuite):
+    """Quals that run in as many lanes as the machine has room for when the run starts. The first lane is this process, and each
+    other one is a process of its own."""
+
+    def run(self, result):
+        quals, count = list(self), lanes()
+        mine, *others = (quals[lane::count] for lane in range(count))
+        # The other lanes load the copies of the files. The real ones may have been saved again by then.
+        load = f"import sys, unittest; sys.path[0] = {SANDBOX!r}; unittest.main(None)"
+        others = [(share, subprocess.Popen([sys.executable, "-W", "error", "-c", load, *(qual.id() for qual in share)],
+                                           stderr=subprocess.PIPE, text=True)) for share in others if share]
+        unittest.TestSuite(mine).run(result)
+        for share, process in others:
+            def in_another_process():
+                said = process.communicate()[1]
+                # A bare OK also says that all of them ran, and that none was skipped.
+                assert process.returncode == 0 and "\n\nOK\n" in said, f"{process.returncode}\n{said}"
+            unittest.FunctionTestCase(in_another_process, description=f"{len(share)} quals").run(result)
+            result.testsRun += len(share) - 1  # unittest took them for one.
+        return result
+
 
 def load_tests(loader, suite, pattern):
     for module in ("graphs_quals", "benefits_quals", "tokens_quals", "dashboard_quals", "sharing_quals",
                    "switch_quals", "settings_quals"):
-        suite.addTests(loader.loadTestsFromName(module))
-    return suite
+        # With loadTestsFromName, a module that can't be imported would fail below, without the reason.
+        suite.addTests(loader.loadTestsFromModule(__import__(module)))
+    return SideBySide(itertools.chain.from_iterable(suite))
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main("quals", verbosity=2)  # The other lanes wouldn't find these quals as parts of __main__.

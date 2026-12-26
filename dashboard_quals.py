@@ -32,7 +32,7 @@ def inspect_page(cards, checks):
     return json.loads(html.unescape(re.search(r'<output>(.*?)</output>', dom, re.S)[1]))
 
 
-def inspect_window(page, checks, *flags):
+def inspect_window(page, checks, *conditions):
     """Like inspect_page, but `checks` can change the window's size and the time. The page is in a frame, `view` is that
     frame's window, and `at(width, height, seconds)` sets its size and the seconds that have passed since NOW."""
     script = """<iframe></iframe><output></output><script>
@@ -50,15 +50,15 @@ def inspect_window(page, checks, *flags):
     at(760, 800);
     document.querySelector('output').textContent = JSON.stringify((() => {""" + checks + """})());
     </script>"""
-    dom = browser_dom("<!doctype html><html><head><script></script></head><body></body></html>", NOW, script, *flags)
+    dom = browser_dom("<!doctype html><html><head><script></script></head><body></body></html>", NOW, script, *conditions)
     return json.loads(html.unescape(re.search(r'<output>(.*?)</output>', dom, re.S)[1]))
 
 
 def inspect_themes(page, checks):
     """What inspect_page's kind of `checks` returns for a page in light mode, and in dark mode."""
     script = "<output></output><script>document.querySelector('output').textContent = JSON.stringify((() => {" + checks + "})());</script>"
-    return [json.loads(html.unescape(re.search("<output>(.*?)</output>", browser_dom(page, NOW, script, *flags), re.S)[1]))
-            for flags in ([], ["--blink-settings=preferredColorScheme=0"])]
+    return [json.loads(html.unescape(re.search("<output>(.*?)</output>", browser_dom(page, NOW, script, *theme), re.S)[1]))
+            for theme in ([], [quals.DARK])]
 
 
 # For the scripts of inspect_window: the left, top, right and bottom end of what an element paints, its shadows included.
@@ -746,7 +746,7 @@ class DashboardQuals(unittest.TestCase):
         rows = inspect_window(guts.html_page(cards, at=NOW, active={"Codex Team"}), """
           return [...doc.querySelectorAll('.row')].map(row =>
             [view.getComputedStyle(row).borderImageSource, view.getComputedStyle(row.querySelector('.name')).backgroundColor]);
-        """, "--force-high-contrast")
+        """, quals.HIGH_CONTRAST)
         tints, backgrounds = zip(*rows)
         self.assertEqual((set(tints), len(set(backgrounds))), ({"none"}, 2))
 
@@ -980,8 +980,8 @@ class DashboardQuals(unittest.TestCase):
         Resultata if red: an old reading looks like one that was just made."""
         read = quals.OutputQuals.codex_week("Codex Team", 97)
         page = guts.html_page([dataclasses.replace(read, service="OpenAI Codex", error="HTTP 500"), read], at=NOW)
-        for flags in ([], ["--force-high-contrast"]):
-            with self.subTest(flags=flags):
+        for theme in ([], [quals.HIGH_CONTRAST]):
+            with self.subTest(theme):
                 self.assertEqual(inspect_window(page, """
                   return [1280, 390].map(width => {
                     at(width, 800);
@@ -994,7 +994,7 @@ class DashboardQuals(unittest.TestCase):
                               borderTopStyle === 'dashed' || outlineStyle === 'dashed' && offset >= 0 && offset + line <= room];
                     }));
                   });
-                """, *flags), [{"Codex": True, "Team Codex": False}] * 2)
+                """, *theme), [{"Codex": True, "Team Codex": False}] * 2)
 
     def test_hatching_has_the_color_of_a_high_contrast_theme(self):
         """Replicata: Team's week is 75.2% used, with Fable at 40% of its limit. Look at its two bars, first as usual, and then
@@ -1004,7 +1004,7 @@ class DashboardQuals(unittest.TestCase):
         page = guts.html_page([quals.OutputQuals.claude_card("Claude Team", 75.2, 40)], at=NOW)
         usual, themed = ({*inspect_window(page, """
           return Array.from(doc.querySelectorAll('.row .clip'), track => view.getComputedStyle(track, '::before').backgroundImage);
-        """, *flags)} for flags in ([], ["--force-high-contrast"]))
+        """, *theme)} for theme in ([], [quals.HIGH_CONTRAST]))
         self.assertEqual((len(usual), len(themed)), (2, 1))
         self.assertTrue(usual.isdisjoint(themed))
 
@@ -1022,7 +1022,7 @@ class DashboardQuals(unittest.TestCase):
             e => e.checkVisibility() && Array.from(e.childNodes).some(n => n.nodeType === 3 && n.data.trim()));
           const strength = e => e ? view.getComputedStyle(e).opacity * strength(e.parentElement) : 1;
           return [true, false].map(full => words.filter(e => (strength(e) === 1) === full).map(e => e.outerHTML));
-        """, "--force-high-contrast")
+        """, quals.HIGH_CONTRAST)
         self.assertGreater(len(full), 12)
         self.assertEqual(faded, [])
 
@@ -1045,7 +1045,7 @@ class DashboardQuals(unittest.TestCase):
             const behind = [doc.body, name].map(element => look(element).backgroundColor);
             return [visibility, [backgroundColor, ...colors(boxShadow)].map(dot => contrast([...behind, dot], behind))];
           })];
-        """, *flags) for flags in ([], ["--force-high-contrast"]))
+        """, *theme) for theme in ([], [quals.HIGH_CONTRAST]))
         self.assertEqual(len(set(usual)), 2)
         self.assertEqual(themed, usual)
         self.assertEqual([(visibility, len(contrasts)) for visibility, contrasts in handles], [("visible", 3)] * 3)
@@ -1445,7 +1445,7 @@ class DashboardQuals(unittest.TestCase):
             const [track, due, fill] = ['.clip', '.due', '.fill'].map(s => view.getComputedStyle(row.querySelector(s)).backgroundColor);
             return [contrast([track, due], [track]), contrast([track, due], [fill])];
           });
-        """, "--force-high-contrast")
+        """, quals.HIGH_CONTRAST)
         self.assertEqual(len(rows), 4)
         self.assertGreaterEqual(min(map(min, rows)), 1.5, rows)
 
@@ -1513,7 +1513,7 @@ class DashboardQuals(unittest.TestCase):
           const ground = (element, part) => view.getComputedStyle(element, part).backgroundColor;
           return Array.from(doc.querySelectorAll('.row'), row => [['.clip', '::before'], ['.plot .lost']].map(
             ([s, part]) => ground(row.querySelector(s), part) === ground(doc.body)));
-        """, "--force-high-contrast"), [[True, True]] * 2)
+        """, quals.HIGH_CONTRAST), [[True, True]] * 2)
 
     def test_list_of_waste_takes_no_room_from_the_bars(self):
         """Replicata: some of Antigravity's quota, whose name is the longest, went to waste. Open the dashboard 1280 pixels wide.
@@ -1726,9 +1726,8 @@ class DashboardQuals(unittest.TestCase):
           view.scrollTo(0, box(plot).top);
           return [free, above, [...fits, visible(), view.scrollY > 0]];
         """
-        # Chrome's name for a screen whose main pointer can't hover.
         (mouse_free, _, mouse_fits), (_, finger_above, finger_fits) = (
-            inspect_window(page, checks, *flags) for flags in ([], ["--blink-settings=primaryHoverType=1"]))
+            inspect_window(page, checks, *screen) for screen in ([], [quals.TOUCH_SCREEN]))
         self.assertTrue(mouse_free)
         self.assertTrue(finger_above)
         self.assertEqual((mouse_fits, finger_fits), ([True] * 4, [True] * 4))
@@ -2544,14 +2543,14 @@ class DashboardQuals(unittest.TestCase):
                     press("Escape");
                     look();
                     document.body.dataset.seen = JSON.stringify([...seen, document.contains(input)]);
-                  }, 500);
+                  }, 10000);
                 </script>""" % json.dumps(amount)), NOW)
             return page
         for amount, wrong in (("47/", "47/"), ("600/0", "600"), ("", "0")):
             with self.subTest(amount), Home().env(), mock.patch.object(guts, "now", return_value=NOW), \
                     mock.patch.object(guts, "readers", return_value={"Claude Duet": guts.duet_card}), mock.patch.object(guts, "html_page", typing(amount)):
                 with quals.serving(golemetry.make_handler([guts.duet_card()], NOW)) as url:
-                    dom = quals.chrome_dom(url, "--virtual-time-budget=2000")
+                    dom = quals.chrome_dom(url, seconds=11)
                 before, reason, *still, cursor, closed, left = json.loads(html.unescape(re.search(r'<body [^>]*data-seen="([^"]*)"', dom)[1]))
                 self.assertEqual((before, still, cursor, closed, left), (False, [reason] * 3, "text", False, False))
                 self.assertIn(wrong, reason)
@@ -2740,7 +2739,7 @@ class ControlQuals(unittest.TestCase):
         Expectata: each bell has the color that a digit has in its place: that of text on the fill, or beside it.
         Resultata if red: a black bell beside white digits, or none that anyone can see."""
         cards = [quals.OutputQuals.codex_week("OpenAI Codex", 98), quals.OutputQuals.codex_week("Codex Team", 4)]
-        for theme in ([], ["--force-high-contrast"]):
+        for theme in ([], [quals.HIGH_CONTRAST]):
             with self.subTest(theme):
                 labels = inspect_window(guts.html_page(cards, at=NOW), """
                   return Array.from(doc.querySelectorAll('.reset'), label => {
