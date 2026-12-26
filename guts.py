@@ -266,6 +266,7 @@ class Benefits:
     expiries: tuple[dt.datetime, ...] = ()  # Earliest first. Codex can return fewer dates than resets.
     extra: str = ""  # Amount spent, with its unit.
     cap: str = ""  # Cap and fraction spent when known.
+    billable: bool = False  # Whether use goes on for money once the quota is used up. Looked up for Claude only.
 
 
 @dataclasses.dataclass
@@ -794,9 +795,11 @@ def claude_benefits(eu):
     if eu is None or not (eu["is_enabled"] or eu.get("used_credits") or eu.get("utilization")):
         return Benefits()
     pct = eu.get("utilization")
+    # At the cap, Claude refuses further use instead.
+    billable = eu["is_enabled"] and (pct or 0) < 100
     fraction = f"{used_2dp(pct):g}%" if pct is not None else ""
     if eu.get("used_credits") is None:
-        return Benefits(extra=fraction if pct else "")
+        return Benefits(extra=fraction if pct else "", billable=billable)
     dp = eu.get("decimal_places")
     # A currency code alone cannot tell us how this response encodes minor units.
     scaled = dp is not None and eu.get("currency") is not None
@@ -815,7 +818,7 @@ def claude_benefits(eu):
         cap += f" / {limit}"
     if fraction:
         cap += f" · {fraction}"
-    return Benefits(extra=spent, cap=cap)
+    return Benefits(extra=spent, cap=cap, billable=billable)
 
 
 def claude_card(service):
@@ -1392,7 +1395,7 @@ def benefits_html(card, at):
 
     extra_text = b.extra or "$0"
     extra_tip = L["extra"].format(amount=extra_text + b.cap)
-    extra_cls = "extra-usage" if b.extra else "extra-usage is-muted"
+    extra_cls = "extra-usage" + " is-muted" * (not b.extra) + " is-billable" * b.billable
     extra_pill = pill(extra_cls, extra_text, extra_tip, href=url)
     return reset_pill + extra_pill
 
@@ -2633,6 +2636,8 @@ html, body {{
 .benefits-badge.is-urgent {{ color: var(--err); font-weight: 600; }}
 .benefits-badge.is-muted {{ color: var(--text-muted); opacity: 0.5; }}
 .benefits-badge.is-muted:is(:hover, :focus-visible) {{ opacity: 1; }}
+/* Further use costs money now: the quota or the five hours of a row in use are used up, but the account goes on with extra usage. */
+.row.is-active:is(.is-exhausted, .waiting) .is-billable {{ color: var(--err); opacity: 1; }}
 a.benefits-badge:hover {{ text-decoration: underline; }}
 a.benefits-badge {{ cursor: pointer; }}
 /* The switch that can be clicked has the row's color and bolder arrows. */
@@ -3064,6 +3069,7 @@ footer tbody {{ color: var(--text); }}
   .row:has(.sign-in) :is(.row-head, .burst > *), .is-exhausted > .burst > * {{ opacity: 1; color: GrayText; }}
   .benefits-badge.is-soon {{ border-width: 2px; }}
   .benefits-badge.is-urgent {{ border-width: 2px; border-style: dashed; }}
+  .row.is-active:is(.is-exhausted, .waiting) .is-billable {{ border: 2px dashed; padding-inline: 2px; }}
   .now, .row.is-exhausted .now {{ forced-color-adjust: none; background: CanvasText; box-shadow: 1.5px 0 Canvas, -1.5px 0 Canvas; }}
   .ghost {{ forced-color-adjust: none; background: CanvasText; }}
   .duet-input:focus {{ outline: 2px solid Highlight; outline-offset: 1px; }}

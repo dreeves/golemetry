@@ -1185,7 +1185,8 @@ class DashboardQuals(unittest.TestCase):
         Expectata: the icon says what went wrong. The word in the header keeps its first letter.
         Resultata if red: the word says "dead" until the page's next check, although the server has just answered."""
         page = guts.html_page([self.READ], at=NOW).replace("</script>", """
-          window.fetch = async () => new Response("readonly database", {status: 500});
+          // The page's own check stays without an answer: on a busy machine it can come before the look.
+          window.fetch = async path => path === "/revision" ? new Promise(() => {}) : new Response("readonly database", {status: 500});
           document.querySelector("[data-refresh]").click();
         </script>""")
         _, dom = quals.browser_session(page, NOW, 1)
@@ -1440,7 +1441,9 @@ class DashboardQuals(unittest.TestCase):
         claude = quals.OutputQuals.claude_card("Claude Team", 20, 20)
         cards = [guts.Card("OpenAI Codex", [week], NOW), guts.Card("Codex Team", [short("5h"), week], NOW, allowed=False),
                  dataclasses.replace(claude, windows=[short("five_hour"), *claude.windows])]
-        rows = inspect_window(guts.html_page(cards, at=NOW), CONTRAST + """
+        # GrayText is a dark red in the theme that Chrome emulates. A lighter gray is harder to tell from the empty part.
+        page = guts.html_page(cards, at=NOW).replace("GrayText", "#808080")
+        rows = inspect_window(page, CONTRAST + """
           return Array.from(doc.querySelectorAll('.row'), row => {
             const [track, due, fill] = ['.clip', '.due', '.fill'].map(s => view.getComputedStyle(row.querySelector(s)).backgroundColor);
             return [contrast([track, due], [track]), contrast([track, due], [fill])];
@@ -1726,8 +1729,9 @@ class DashboardQuals(unittest.TestCase):
           view.scrollTo(0, box(plot).top);
           return [free, above, [...fits, visible(), view.scrollY > 0]];
         """
-        (mouse_free, _, mouse_fits), (_, finger_above, finger_fits) = (
-            inspect_window(page, checks, *screen) for screen in ([], [quals.TOUCH_SCREEN]))
+        # For the finger, (hover: none) is true and (hover: hover) isn't, as on a tablet with a mouse. Chrome can emulate only one without it.
+        finger = page.replace("(hover: none)", "(hover)").replace("(hover: hover)", "(hover: none)")
+        (mouse_free, _, mouse_fits), (_, finger_above, finger_fits) = (inspect_window(screen, checks) for screen in (page, finger))
         self.assertTrue(mouse_free)
         self.assertTrue(finger_above)
         self.assertEqual((mouse_fits, finger_fits), ([True] * 4, [True] * 4))

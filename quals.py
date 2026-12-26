@@ -101,10 +101,9 @@ CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CHROME_TIMEOUT_S = 180  # For one page. On a busy machine it can take over a minute.
 CHROMES = {}  # The open ones, by the path of their program: the real one, and in some quals a stand-in.
 
-# Conditions to show a page under, as commands of Chrome's DevTools protocol.
-DARK = "Emulation.setEmulatedMedia", dict(features=[dict(name="prefers-color-scheme", value="dark")])
-HIGH_CONTRAST = "Emulation.setEmulatedMedia", dict(features=[dict(name="forced-colors", value="active")])
-TOUCH_SCREEN = "Emulation.setTouchEmulationEnabled", dict(enabled=True)
+# Conditions to show a page under: the media features that its CSS should find.
+DARK = dict(name="prefers-color-scheme", value="dark")
+HIGH_CONTRAST = dict(name="forced-colors", value="active")
 
 
 class Chrome:
@@ -149,7 +148,7 @@ class Chrome:
             assert time.monotonic() < self.deadline, "The page never comes to rest."
             *messages, unread = (unread + said).split(b"\0")
             for message in map(json.loads, messages):
-                assert "error" not in message, message
+                assert "error" not in message and message.get("method") != "Inspector.targetCrashed", message
                 yield message
         raise AssertionError(f"Chrome is gone: {self.log.read_text(errors='replace')[-2000:]}")
 
@@ -169,11 +168,9 @@ class Chrome:
         # A browser context is a profile of its own, so no page finds what another one has stored.
         context = self.ask("Target.createBrowserContext")
         page = self.ask("Target.attachToTarget", flatten=True, **self.ask("Target.createTarget", url="about:blank", **context))
-        assert len({method for method, _ in conditions}) == len(conditions), "the later one would replace the earlier"
-        # Without the focus, .focus() would send no events.
-        for method, params in [("Emulation.setFocusEmulationEnabled", dict(enabled=True)),
-                               ("Emulation.setTimezoneOverride", dict(timezoneId=os.environ["TZ"])), *conditions]:
-            self.ask(method, page, **params)
+        self.ask("Emulation.setFocusEmulationEnabled", page, enabled=True)  # Without the focus, .focus() would send no events.
+        self.ask("Emulation.setTimezoneOverride", page, timezoneId=os.environ["TZ"])
+        self.ask("Emulation.setEmulatedMedia", page, features=conditions)
         self.ask("Page.enable", page)
         there = self.ask("Page.navigate", page, url=url)
         assert "errorText" not in there, there
@@ -3184,13 +3181,13 @@ class HarnessQuals(unittest.TestCase):
         Expectata: the button's focus handler has run.
         Resultata if red: Chrome gives the page the focus later, so quals about focus fail or pass by luck
         (seen Dec 21, when no tooltip opened)."""
-        dom = browser_dom("""<!DOCTYPE html><html><body><button></button><script>
-          const button = document.querySelector("button");
-          button.onfocus = () => button.textContent = "focused";
-          button.focus();
-          document.body.append(`button: ${button.textContent}`);
-        </script></body></html>""", NOW)
-        self.assertIn("button: focused", dom)
+        for _ in range(5):  # Without the emulation of the focus, about one page in three would still have it in time.
+            self.assertIn("button: focused", browser_dom("""<!DOCTYPE html><html><body><button></button><script>
+              const button = document.querySelector("button");
+              button.onfocus = () => button.textContent = "focused";
+              button.focus();
+              document.body.append(`button: ${button.textContent}`);
+            </script></body></html>""", NOW))
 
     def test_page_finds_nothing_that_another_one_stored(self):
         """Replicata: open a page that stores something in the browser, and then open it again.
@@ -3211,6 +3208,14 @@ class HarnessQuals(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     chrome_dom("about:blank")
             self.assertEqual(Path(f"{chrome}.log").read_text(), "started\n" * 2)
+
+    def test_page_that_crashes_is_given_up_at_once(self):
+        """Replicata: the process that draws a page dies while a qual waits for the page. Chrome itself goes on, and reports it.
+        Expectata: the qual is red at once and says why.
+        Resultata if red: it is red only after three minutes, and says no more than "timed out"."""
+        with self.stand_in("""printf '{"method": "Inspector.targetCrashed"}\\0' >&4"""), \
+                self.assertRaisesRegex(AssertionError, "targetCrashed"):
+            chrome_dom("about:blank")
 
     def test_page_that_never_comes_to_rest_is_given_up(self):
         """Replicata: the app has a fault that makes its page reload itself without end. Chrome reports each reload.

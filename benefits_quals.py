@@ -5,8 +5,8 @@ import re
 import unittest
 from unittest import mock
 
-from dashboard_quals import inspect_page
-from quals import NOW, epoch, CODEX_FIXTURE, CLAUDE_FIXTURE, COPILOT_FIXTURE, Home, codex_reply
+from dashboard_quals import inspect_page, inspect_window
+from quals import HIGH_CONTRAST, NOW, epoch, iso, CODEX_FIXTURE, CLAUDE_FIXTURE, COPILOT_FIXTURE, Home, codex_reply
 import guts
 
 
@@ -20,10 +20,13 @@ class BenefitsQuals(unittest.TestCase):
             return guts.codex_card("OpenAI Codex")
 
     @staticmethod
-    def claude(extra):
-        with mock.patch.object(guts, "claude_token", return_value="FAKE"), \
-                mock.patch.object(guts, "fetch_json", return_value=dict(CLAUDE_FIXTURE, extra_usage=extra)):
-            return guts.dashboard_card(guts.claude_card("Claude plan"))
+    def reading(service, extra, **usage):
+        with mock.patch.object(guts, "claude_token", return_value="FAKE"), mock.patch.object(guts, "now", return_value=NOW), \
+                mock.patch.object(guts, "fetch_json", return_value=dict(CLAUDE_FIXTURE, extra_usage=extra, **usage)):
+            return guts.claude_card(service)
+
+    def claude(self, extra):
+        return guts.dashboard_card(self.reading("Claude plan", extra))
 
     @staticmethod
     def resets(*hours):
@@ -199,6 +202,75 @@ class BenefitsQuals(unittest.TestCase):
         self.assertIn(">$0<", pill)
         self.assertIn("is-muted", pill)
         self.assertTrue(self.codex(None, individualLimit={"unit": "usd", "limit": "100", "used": None}).error)
+
+    # $27.75 of $100 spent on extra usage, which is switched on.
+    SPENDING = dict(is_enabled=True, used_credits=2775, monthly_limit=10000, utilization=27.75, currency="USD", decimal_places=2)
+
+    def used(self, extra, hours, week, fable):
+        """The page while Claude Code is signed in to the personal account. This account and Team have both used so much, in percent,
+        of their five hours, which end in two hours, of the week, and of Fable's half of it."""
+        part = lambda used, reset: dict(utilization=used, utilization_precise=used, resets_at=iso(reset))
+        scoped = dict(group="weekly", percent=fable, percent_precise=fable, resets_at=iso(70), scope={"model": {"display_name": "Fable"}})
+        shares = dict(limit_index=0, used_percent_of_weekly=fable / 2, allowance_percent_of_weekly=50)
+        cards = [self.reading(service, extra, five_hour=part(hours, 2), seven_day=part(week, 70), limits=[scoped],
+                              weekly_scoped_shares=[shares]) for service in ("Claude plan", "Claude Team")]
+        return guts.html_page(cards, at=NOW, active={"Claude plan"})
+
+    def test_amount_is_red_while_further_use_costs_money(self):
+        """Replicata: use up Claude's week, only Fable's half of it, or only the five hours, with extra usage switched on. Look at the
+        dollar amounts, and again three hours later.
+        Expectata: the amount is red on each row that can only be used for money now, even if nothing was spent so far. It isn't if no tool
+        is signed in to the account, if only the five hours were used up and are over, if extra usage is off, or if it has reached its cap.
+        Resultata if red: money goes out unnoticed, or the page warns of it when nothing can be spent."""
+        on, fable, both = self.SPENDING, ["Claude Fable"], ["Claude Fable", "Claude non-Fable"]
+        for used, extra, now, later in (((31, 100, 72), on, both, both),
+                                        ((31, 100, 72), dict(on, used_credits=0, utilization=0), both, both),
+                                        ((31, 100, 72), dict(on, monthly_limit=None, utilization=None), both, both),
+                                        ((31, 100, 72), dict(on, used_credits=None), both, both),
+                                        ((31, 70, 100), on, fable, fable),
+                                        ((100, 58, 72), on, both, []),
+                                        ((31, 58, 72), on, [], []),
+                                        ((31, 100, 72), dict(on, used_credits=10000, utilization=100), [], []),
+                                        ((31, 100, 72), dict(on, is_enabled=False), [], [])):
+            with self.subTest(used=used, extra=extra):
+                self.assertEqual(inspect_window(self.used(extra, *used), """
+                  const probe = doc.body.appendChild(doc.createElement('i'));
+                  probe.style.color = 'var(--err)';
+                  return [0, 3 * 3600].map(seconds => {
+                    at(1280, 800, seconds);
+                    return Array.from(doc.querySelectorAll('.row')).filter(row => {
+                      const {color, opacity} = view.getComputedStyle(row.querySelector('.extra-usage'));
+                      return color === view.getComputedStyle(probe).color && opacity === '1';
+                    }).map(row => row.querySelector('.name').innerText.trim()).sort();
+                  });
+                """), [now, later])
+
+    def test_red_amount_has_its_own_edge_in_a_high_contrast_theme(self):
+        """Replicata: use up the week of two Claude accounts, or only their five hours, with extra usage switched on. Claude Code is
+        signed in to one of them. Turn on a high-contrast theme, which replaces all colors by a few. Look at the amounts, and again three
+        hours later. Do that with extra usage switched off, too.
+        Expectata: while further use costs money, that account's amounts have another edge than those of the other one, even if nothing
+        was spent so far. The bars don't move when that changes.
+        Resultata if red: with the theme, nothing tells that further use costs money, or the page warns of it when nothing can be spent,
+        or it jumps sideways by itself."""
+        on = self.SPENDING
+        for used, extra, *costly in (((31, 100, 72), dict(on, used_credits=0, utilization=0), True, True),
+                                     ((100, 58, 72), on, True, False),
+                                     ((31, 100, 72), dict(on, is_enabled=False), False, False)):
+            with self.subTest(used=used, extra=extra):
+                looks = inspect_window(self.used(extra, *used), """
+                  const edges = rows => Array.from(doc.querySelectorAll(rows + ' .extra-usage'), amount => {
+                    const {borderTopStyle, borderTopWidth} = view.getComputedStyle(amount);
+                    return `${borderTopWidth} ${borderTopStyle}`;
+                  });
+                  return [0, 3 * 3600].map(seconds => {
+                    at(1280, 800, seconds);
+                    return [edges('.row.is-active'), edges('.row:not(.is-active)'), doc.querySelector('.row-meter').getBoundingClientRect().left];
+                  });
+                """, HIGH_CONTRAST)
+                self.assertEqual([(len(in_use), len(others)) for in_use, others, _ in looks], [(2, 2)] * 2)
+                self.assertEqual([set(in_use).isdisjoint(others) for in_use, others, _ in looks], costly)
+                self.assertEqual(looks[0][2], looks[1][2])
 
     def test_codex_spending_in_credits(self):
         """Replicata: a workspace caps what each member may use beyond the quota. It counts in credits, as Codex does when
